@@ -100,6 +100,12 @@ def allowance(calls):
     return total([c["quota_units"] for c in calls if c["outcome"] in WORKED])
 
 
+def summaries(calls):
+    # Only accepted calls. A program that nobody can tell it from has no mark.
+    marks = [c.get("summary") for c in calls if c["outcome"] == "accepted"]
+    return total([dict(value=None, reason="unsupported") if m is None else dict(value=int(m), reason=None) for m in marks])
+
+
 def answers(calls):
     outcomes = Counter(c["outcome"] for c in calls)
     names = Counter(c["model"]["value"] for c in calls if c["outcome"] in WORKED)
@@ -114,7 +120,7 @@ def used(rows):
     calls = [call for record in raw for call in record["calls"]]
     return dict(second_attempts=sum(record["retry_of"] is not None for record in raw),
                 waiting_ms=total([record["allowance_wait_ms"] for record in raw]), quota_units=allowance(calls),
-                **tokens(calls), **answers(calls))
+                summary_calls=summaries(calls), **tokens(calls), **answers(calls))
 
 
 def elapsed_time(evidence):
@@ -122,6 +128,20 @@ def elapsed_time(evidence):
     paused = [e["paused_ms"] for e in evidence]
     return dict(ms=None if None in ms else sum(ms), reason="coordinator_lost" if None in ms else None,
                 paused_ms=None if None in paused else sum(paused), pause_reason=evidence[-1]["pause_reason"])
+
+
+def outside(grades, grade):
+    # What other programs used up, from the raw observations of this grade.
+    source = grade["adjudication_digest"] or grade["checks"][0]["evidence_digest"]
+    seen = [get(grades, call["seen_digest"])["seen"] for call in get(grades, source)["calls"] or []]
+    kinds = [what["outside"] for what in seen if isinstance(what, dict) and "outside" in what]
+    return next(("memory" if kind == "memory" else "processors" for kind in kinds), None)
+
+
+def disturbed(rows):
+    grading = [a["grading"] for row in rows for a in row["attempts"] if "grading" in a]
+    return {"grading": dict(graded_again=sum(g["grades"] > 1 for g in grading),
+                            without_verdict=sum(g["disturbed_by"] is not None for g in grading))} if grading else {}
 
 
 def schedule(plan, run, grades, sealed, key, agent=None):
@@ -138,7 +158,7 @@ def schedule(plan, run, grades, sealed, key, agent=None):
                                "JOIN activity USING(record) WHERE cell=? ORDER BY result.rowid", (i,)).fetchall()
         assert len(launches) <= 1 + subscription
         if subscription:
-            row["tokens"] = tokens([])
+            row.update(tokens=tokens([]), provisional=False)
         if not launches:
             row.update(status="unrun" if sealed else "not_run_yet", reason="cancelled" if sealed else "pending",
                        drift="unknown", regression="unknown", cost_usd_micros=dict(value=0, reason=None),
@@ -168,7 +188,14 @@ def schedule(plan, run, grades, sealed, key, agent=None):
                 assert grade["outcome"]["drift"] == min(found, default="unknown"), found
                 shown["provider"] = dict(elapsed=elapsed_time([evidence]), gap_ms=evidence["gap_ms"],
                                          waiting_ms=evidence["allowance_wait_ms"], limit=evidence["provider_limit"],
-                                         quota_units=allowance(evidence["calls"]), **answers(evidence["calls"]))
+                                         quota_units=allowance(evidence["calls"]),
+                                         summary_calls=summaries(evidence["calls"]), **answers(evidence["calls"]))
+                count, = grades.execute("SELECT count(*) FROM grade WHERE attempt=? AND original IS NULL", (record,)).fetchone()
+                reason = outside(grades, grade)
+                assert count <= 3 and (reason is None or grade["outcome"]["reason"] == "grader")
+                if sealed and not key:
+                    shown["grading"] = dict(grades=count, disturbed_by=reason)
+                row["provisional"] |= not sealed and count < 3 and reason is not None
             row["attempts"].append(shown)
             row["raw"].append(evidence)
         row["elapsed"] = elapsed_time(row["raw"])
@@ -269,13 +296,14 @@ def expected(plan, run, grades, mode, agent):
     arms = [arm(name, values, select(values, pairs), select(values, shared)) for name, values in zip(names, by_arm)]
     if agent:
         for shown, values in zip(arms, by_arm):
-            shown["provider"] = used(values)
+            shown.update(provider=used(values), **disturbed(values))
     for row in rows:
         del row["raw"]
     # The program of these examples is no approved build, and nobody knows how its provider counts.
     more = dict(tasks=len({r["task"] for r in places}),
                 agent=dict(harness_id=agent["harness"], harness_version=None, harness_version_source=None,
-                           model=agent["model"], effort=agent["effort"], provider=agent["subscription"]["provider"],
+                           model=agent["model"], effort=agent["effort"],
+                           context_tokens=agent["context_tokens"], provider=agent["subscription"]["provider"],
                            account=agent["subscription"]["account"], quota_unit=None)) if agent else {}
     return dict(more, format="private-report-2" if agent else "private-report-1", reducer=plan["reducer"], run_id="run_"+setup["setup"]["stamp"]["namespace"],
                 plan_digest=setup["plan_digest"], sealed=sealed, secondary=mode == "secondary", regrade=key,
@@ -325,7 +353,7 @@ def check(folder, run, grades, plan, agent=None):
         assert metadata["elapsed"] == elapsed_property(row["elapsed"])
         verdict = row["status"].replace("_", " ")
         if row["attempts"]:
-            verdict += " (" + row["reason"].replace("_", " ") + ")"
+            verdict += " (" + row["reason"].replace("_", " ") + (", not final" if row.get("provisional") else "") + ")"
         assert metadata["verdict"] == verdict
         assert (case.find("error") is not None) == (row["status"] not in ("pass", "fail"))
         assert (case.find("failure") is not None) == (row["status"] == "fail")
@@ -340,7 +368,8 @@ def check(folder, run, grades, plan, agent=None):
         for change in [lambda p: p.pop("tokens"), lambda p: p["attempts"][0].pop("provider"),
                        lambda p: p["attempts"].extend(attempts * 2), lambda p: p["tokens"].update(cost=1),
                        lambda p: p["tokens"]["input_tokens"].update(value=1, reason="partial"),
-                       lambda p: p["attempts"][0]["provider"].pop("quota_units")]:
+                       lambda p: p["attempts"][0]["provider"].pop("quota_units"),
+                       lambda p: p["attempts"][0]["provider"].pop("summary_calls")]:
             wrong = deepcopy(report)
             change(wrong["places"][0])
             assert not reader.is_valid(wrong)
@@ -354,7 +383,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subscription = Path(tmp) / "subscription"
     subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "modernflowbench", "--lib", "--",
                     "trial::grading::cells::tests::report_", "workflow::run::tests::report::a_report_counts_",
-                    "workflow::run::tests::other::a_report_says_"],
+                    "workflow::run::tests::other::a_report_says_", "workflow::run::tests::again::a_report_compares_"],
                    env={**os.environ, "MFB_REPORT_EXAMPLES": tmp, "MFB_SUBSCRIPTION_EXAMPLE": str(subscription)},
                    cwd=ROOT, check=True)
     examples = Path(tmp) / "examples"
@@ -370,9 +399,11 @@ with tempfile.TemporaryDirectory() as tmp:
         with sqlite3.connect(directory / "run.sqlite3") as run, sqlite3.connect(directory / "grades.sqlite3") as grades:
             for mode in modes:
                 check(directory / mode, run, grades, plan)
-    # Two runs through a subscription. The third place of the first one got a
-    # second attempt. Another model answered at the last place of the other.
-    for root, before, last in [(subscription, ["open"], ["closed", "secondary"]), (subscription / "other", [], ["open"])]:
+    # Three runs through a subscription. The third place of the first one got a
+    # second attempt. Another model answered at the last place of the second.
+    # Other programs got in the way of some grades of the third.
+    for root, before, last in [(subscription, ["open"], ["closed", "secondary"]), (subscription / "other", [], ["open"]),
+                               (subscription / "again", ["open"], ["closed", "secondary"])]:
         plan = json.loads((root / "plan.json").read_bytes())
         launch, = (root / "state").glob("stage_launch_*.json")
         agent = json.loads(launch.read_bytes())["record"]["agent"]
@@ -387,5 +418,8 @@ with tempfile.TemporaryDirectory() as tmp:
     places = json.loads((subscription / "other/open/report.json").read_text())["places"]
     used = [p["drift"] for p in places if p["attempts"]]
     assert used.count("mismatch") == 1 and used[-1] == "mismatch", used
+    opened, closed = (json.loads((subscription / "again" / mode / "report.json").read_text()) for mode in ["open", "closed"])
+    assert sum(p["provisional"] for p in opened["places"]) == 2 and not any(p["provisional"] for p in closed["places"])
+    assert [a["grading"] for a in closed["arms"]] == [dict(graded_again=1, without_verdict=n) for n in [1, 0]]
 assert not validate.is_valid(json.loads((ROOT / "plan/m0/examples/report.json").read_text()))
-print("All nineteen reports agree with an independent calculation from the stored grades.")
+print("All twenty-two reports agree with an independent calculation from the stored grades.")

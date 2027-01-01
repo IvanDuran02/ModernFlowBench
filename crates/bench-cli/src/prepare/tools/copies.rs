@@ -275,8 +275,10 @@ impl Copies {
         for n in 1..=FOLDERS {
             let root = self.base.join(format!("{}-{n}", self.name));
             let made = DirBuilder::new().mode(0o700).create(&root);
-            if made.is_err_and(|error| error.kind() != io::ErrorKind::AlreadyExists) {
-                return Err(Error::Storage);
+            if let Err(error) = made
+                && error.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(storage(error));
             }
             let folder = fs::symlink_metadata(&root).map_err(storage)?;
             if (self.owner)(&folder) == rustix::process::geteuid().as_raw() {
@@ -412,8 +414,12 @@ fn size(folder: &Path, skipped: &impl Fn(&Path) -> bool) -> Result<u64> {
     Ok(total)
 }
 
-fn storage(_: io::Error) -> Error {
-    Error::Storage
+/// Something else can use up the space after the look at it.
+fn storage(error: io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Error::Space(0),
+        _ => Error::Storage,
+    }
 }
 
 /// The same contents need one copy, however many places they have.
@@ -435,13 +441,24 @@ fn copy(from: &Path, to: &Path, approved: &Tool, place: &str) -> Result<()> {
         .mode(0o600)
         .open(to)
         .map_err(storage)?;
-    match read(from, approved.bytes, false, &mut file) {
-        Ok((_, pin)) if pin == *approved => {}
-        // The source is still fine, so it was the disk.
-        _ if check(from, approved).is_some() => return Err(Error::Storage),
-        _ => return Err(Error::Tool(place.into())),
-    }
+    let read = read(from, approved.bytes, false, &mut file);
+    copied(read, place, approved, || check(from, approved).is_some())?;
     mode(to, if approved.executable { 0o555 } else { 0o444 })
+}
+
+/// Whether a copy is complete, or what was in the way.
+fn copied(
+    read: io::Result<(Identity, Tool)>,
+    place: &str,
+    approved: &Tool,
+    fine: impl FnOnce() -> bool,
+) -> Result<()> {
+    match read {
+        Ok((_, pin)) if pin == *approved => Ok(()),
+        // The source is still fine, so it was the disk.
+        Err(error) if fine() => Err(storage(error)),
+        _ => Err(Error::Tool(place.into())),
+    }
 }
 
 fn mode(path: &Path, mode: u32) -> Result<()> {

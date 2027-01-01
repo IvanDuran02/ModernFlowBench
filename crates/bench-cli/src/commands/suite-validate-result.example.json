@@ -24,6 +24,15 @@
       "reason": "regression_missed"
     }
   ],
+  "tight": [
+    {
+      "candidate_id": "candidate1_cccccccccccccccccccccccccccccccc",
+      "kind": "question",
+      "took_ms": 900,
+      "limit_seconds": 2,
+      "better_seconds": 3
+    }
+  ],
   "files": [],
   "next": [
     "freeze_suite"

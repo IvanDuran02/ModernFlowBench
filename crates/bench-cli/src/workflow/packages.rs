@@ -3,7 +3,7 @@
 use super::prepare::{path, shown};
 use crate::{
     broker::Id,
-    prepare::{Budget, Cache, Error, Found, Proposal, Unusable},
+    prepare::{Budget, Cache, Error, Found, Proposal, Recipe, Unusable},
 };
 use modernflowbench_core::suite::{
     Tree,
@@ -38,11 +38,91 @@ pub enum Problem {
     Folder,
     /// Files that are missing in the folder or not the right ones.
     Unusable(Vec<Unusable>),
-    /// All archives together take more than a suite can hold.
+    /// The right archive, but nothing here can unpack it.
+    Refused(Unusable),
+    /// All packages together take more than a suite can hold.
     Large,
     Busy,
     /// The folder with the private copies is unusable, or its disk is full.
     Copies,
+}
+
+/// The `bench prepare` that made a build. With the same archives it makes the
+/// private copy and the IDs of that build usable again.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Again {
+    pub inventory: String,
+    /// `Cargo.toml` and `lib:NAME` or `bin:NAME`. The command always has them,
+    /// so nobody has to know whether the project has several.
+    pub entry: String,
+    pub target: String,
+    pub toolchain: Option<PathBuf>,
+    pub limits: Limits,
+}
+
+impl Again {
+    pub(super) fn new(
+        inventory: &str,
+        recipe: &Recipe,
+        toolchain: Option<PathBuf>,
+        limits: Limits,
+    ) -> Self {
+        let file = &*recipe.artifact;
+        let file = file.strip_prefix("debug/").unwrap_or(file);
+        let library = file.strip_prefix("lib");
+        let library = library.and_then(|name| name.strip_suffix(".rlib"));
+        Self {
+            inventory: inventory.into(),
+            entry: match &*recipe.root {
+                "" => "Cargo.toml".into(),
+                root => format!("{root}/Cargo.toml"),
+            },
+            target: library.map_or_else(|| format!("bin:{file}"), |name| format!("lib:{name}")),
+            toolchain,
+            limits,
+        }
+    }
+
+    /// Names and folders are private, so a log gets only their options. So does
+    /// the terminal if it cannot show one as it is.
+    #[must_use]
+    pub fn command(&self, attended: bool) -> String {
+        let word = |text: Option<&str>, place: &str| {
+            let word = text.filter(|_| attended).and_then(quoted);
+            word.unwrap_or_else(|| place.into())
+        };
+        let mut command = format!(
+            "bench prepare --inventory {} --entry {} --target {}",
+            self.inventory,
+            word(Some(&self.entry), "FILE"),
+            word(Some(&self.target), "KIND:NAME")
+        );
+        if let Some(folder) = &self.toolchain {
+            command.push_str(&format!(" --toolchain {}", word(folder.to_str(), "DIR")));
+        }
+        command.push_str(" --packages DIR");
+        let Limits {
+            memory_bytes,
+            timeout_seconds,
+            ..
+        } = self.limits;
+        if memory_bytes != LIMITS.memory_bytes {
+            command.push_str(&format!(" --memory-mib {}", memory_bytes >> 20));
+        }
+        if timeout_seconds != LIMITS.timeout_seconds {
+            command.push_str(&format!(" --timeout-seconds {timeout_seconds}"));
+        }
+        command
+    }
+}
+
+/// This as one word for a shell, or `None` if a terminal cannot show it as it is.
+fn quoted(text: &str) -> Option<String> {
+    let printed = |c: char| "\"'\\".contains(c) || c.escape_debug().eq([c]);
+    text.chars().all(printed).then(|| match shown(text) {
+        simple if simple == text => simple,
+        _ => format!("'{}'", text.replace('\'', r"'\''")),
+    })
 }
 
 impl From<Error> for Problem {
@@ -54,6 +134,15 @@ impl From<Error> for Problem {
             Error::Busy => Self::Busy,
             _ => Self::Copies,
         }
+    }
+}
+
+/// Why unpacking stopped, if that is because of the packages.
+pub(super) fn refused(error: Error) -> Result<Problem, Error> {
+    match error {
+        Error::Archive(file) => Ok(Problem::Refused(file)),
+        Error::Limit("packages") => Ok(Problem::Large),
+        other => Err(other),
     }
 }
 
@@ -361,10 +450,15 @@ pub fn answer(problem: &Problem) -> (u8, &'static str, &'static str) {
             CONFIG,
             "Some archives in the folder given with --packages are missing or not the ones that Cargo.lock names. Nothing was stored or built. In a terminal this command names them.",
         ),
+        Problem::Refused(_) => (
+            2,
+            "unsupported",
+            "This version cannot unpack one of the registry packages. It takes only archives like those that cargo package writes. Nothing was built. Another version of that package may work. In a terminal this command names it.",
+        ),
         Problem::Large => (
             2,
             "unsupported",
-            "The archives of all registry packages take more than 96 MiB together. This version cannot prepare such a project.",
+            "All registry packages together take more than 96 MiB, packed or unpacked, or have more than 20,000 files. This version cannot prepare such a project.",
         ),
         Problem::Busy => (
             2,
@@ -384,13 +478,12 @@ pub fn answer(problem: &Problem) -> (u8, &'static str, &'static str) {
 #[must_use]
 pub fn listed(problem: &Problem, attended: bool) -> Vec<String> {
     const LISTED: usize = 20;
+    let row = |file: &Unusable| format!("{}   {}", shown(&file.file), file.why);
     let rows: Vec<_> = match problem {
         _ if !attended => vec![],
         Problem::Unknown(files) => files.iter().map(|file| shown(file)).collect(),
-        Problem::Unusable(files) => {
-            let row = |file: &Unusable| format!("{}   {}", shown(&file.file), file.why);
-            files.iter().map(row).collect()
-        }
+        Problem::Unusable(files) => files.iter().map(row).collect(),
+        Problem::Refused(file) => vec![row(file)],
         _ => vec![],
     };
     let more = rows.len().saturating_sub(LISTED);
@@ -456,6 +549,13 @@ mod tests {
         ] {
             assert_eq!(Problem::from(error), problem);
         }
+        // The build that comes next has limits of its own.
+        let one = || list().remove(0);
+        assert_eq!(refused(Error::Archive(one())), Ok(Problem::Refused(one())));
+        assert_eq!(refused(Error::Limit("packages")), Ok(Problem::Large));
+        for error in [Error::Limit("tasks"), Error::Sandbox, Error::Storage] {
+            assert!(refused(error).is_err());
+        }
     }
 
     #[test]
@@ -488,9 +588,18 @@ mod tests {
         let lines = listed(&unknown, true);
         assert_eq!((lines.len(), &*lines[0]), (21, "p0-1.0.0.crate"));
         assert_eq!(lines[20], "and 3 more");
-        let (file, why) = ("rate-1.0.0.crate".into(), "missing");
-        let one = Problem::Unusable(vec![Unusable { file, why }]);
+        let file = |why| Unusable {
+            file: "rate-1.0.0.crate".into(),
+            why,
+        };
+        let one = Problem::Unusable(vec![file("missing")]);
         assert_eq!(listed(&one, true), ["rate-1.0.0.crate   missing"]);
+        let refused = Problem::Refused(file("is cut off"));
+        assert_eq!(listed(&refused, true), ["rate-1.0.0.crate   is cut off"]);
+        assert!(listed(&refused, false).is_empty());
+        let (code, reason, text) = answer(&refused);
+        assert_eq!((code, reason), (2, "unsupported"));
+        assert!(!text.contains("rate") && !text.contains("cut off"));
         assert!(listed(&Problem::Folder, true).is_empty());
         assert_eq!((choice(&unknown), choice(&one)), (Some("packages"), None));
         for problem in [unknown, one] {

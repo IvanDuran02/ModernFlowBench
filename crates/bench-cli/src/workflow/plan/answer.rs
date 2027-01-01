@@ -8,6 +8,7 @@ use crate::{
     permission,
     stages::Error,
     workflow::{
+        packages,
         prepare::shown,
         suite::{self, check::LISTED},
     },
@@ -240,6 +241,7 @@ pub fn list(stop: &Stop, profiles: &[Profile]) -> Option<String> {
             let part = name.strip_prefix("/tools/").unwrap_or(name);
             vec![format!("Changed: {}", shown(part))]
         }
+        Stop::Suite(suite::Stop::Archives(problem)) => packages::listed(problem, true),
         _ => points(stop, profiles)
             .into_iter()
             .map(|point| match (point.file, point.reason) {
@@ -264,6 +266,9 @@ fn field(name: &str) -> &'static str {
             "The name that the provider uses for the model. It starts with a letter and has at most 64 letters, digits or . _ - / : characters. It cannot contain the marker of a case."
         }
         "output_tokens" => "At least 1. Use what the provider allows for this model.",
+        "context_tokens" => {
+            "The size of the model's context window in tokens, larger than output_tokens. The provider's page about the model has the number. If it is above 1200000, use that."
+        }
         "provider" | "account" => {
             "1 to 64 characters in one line. Use exactly the same names in every file for this account."
         }
@@ -348,6 +353,7 @@ mod tests {
             ("/program", json!("opencode")),
             ("/model", json!("two words")),
             ("/output_tokens", json!(0)),
+            ("/context_tokens", json!(0)),
             ("/subscription/provider", json!("")),
             ("/subscription/account", json!("")),
             ("/subscription/destination", json!("models.example.com")),
@@ -358,10 +364,10 @@ mod tests {
             *wrong.pointer_mut(path).unwrap() = value;
         }
         let agent = Preset::read(wrong.to_string().as_bytes()).unwrap_err();
-        assert_eq!(agent.len(), 10);
+        assert_eq!(agent.len(), 11);
         let texts: BTreeSet<_> = agent.iter().map(|fault| field(fault.reason)).collect();
         // Provider and account are the same kind of name.
-        assert_eq!(texts.len(), 9);
+        assert_eq!(texts.len(), 10);
 
         let reasons = [
             "state",
@@ -434,6 +440,12 @@ mod tests {
         }
         let missing = suite::Stop::Tool(Some("/tools/bin/cargo".into()));
         assert_eq!(answer(missing.into()), (2, "missing_dependency"));
+        let (file, why) = ("rate-1.0.0.crate".into(), "is cut off");
+        let refused = packages::Problem::Refused(crate::prepare::Unusable { file, why });
+        let refused = suite::Stop::Archives(refused).into();
+        let named = list(&refused, &[]);
+        assert_eq!(named.as_deref(), Some("rate-1.0.0.crate   is cut off"));
+        assert_eq!(answer(refused), (2, "unsupported"));
         let missing = suite::Stop::Tool(Some("/tools/bin/cargo".into()));
         let list = list(&missing.into(), &[]);
         assert_eq!(list.as_deref(), Some("Changed: bin/cargo"));

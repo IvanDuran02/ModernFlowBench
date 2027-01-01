@@ -103,6 +103,7 @@ header = "Expect:"
 write-out = "%{{stderr}}mfb-1 %{{http_code}} %{{size_request}} %{{time_appconnect}} %header{{retry-after}}\n"
 header = "Content-Type: application/json"
 header = "x-opencode-session: ses_{session}"
+header = "Accept: */*"
 max-filesize = 67108864
 header = "Authorization: Bearer <key>"
 connect-timeout = 14.230
@@ -449,6 +450,10 @@ fn remote_request_and_program_must_fit() {
     let mut sender = sender(&script());
     let large = |size: usize| format!("{{\"text\":\"x{}\"}}", "\\\\".repeat((size - 12) / 2));
     let seen = reply(sender.send(&chat(&large(MAX_BODY)), &mut || Some(HOUR)));
+    assert_eq!(seen["body"], MAX_BODY);
+    // No line may start with the character that makes curl open a file.
+    let files = format!("{{\"text\":\"{}\"}}", "@".repeat(MAX_BODY - 11));
+    let seen = reply(sender.send(&chat(&files), &mut || Some(HOUR)));
     assert_eq!(seen["body"], MAX_BODY);
     for body in [
         "",

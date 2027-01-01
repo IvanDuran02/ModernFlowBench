@@ -120,6 +120,7 @@ fn subscribed(plan: &Locked) -> Result<Value> {
                 call.model = Measure::known("model".into());
                 call.input_tokens = Measure::known(8);
                 call.output_tokens = Measure::known(4);
+                call.summary = Some(id == "e");
             }
             calls.push(call);
         }

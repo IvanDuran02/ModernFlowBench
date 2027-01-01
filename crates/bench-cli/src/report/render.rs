@@ -1,5 +1,5 @@
 use super::{
-    Arm, Attempt, Place, Report, Time,
+    Arm, Attempt, Disturbed, Grading, Place, Report, Time,
     subscription::{Agent, Answers, Provider, Tokens, Usage},
     tasks_of,
 };
@@ -148,7 +148,7 @@ fn count(n: usize, unit: &str) -> String {
 }
 
 impl Agent {
-    fn lines(&self) -> [String; 3] {
+    fn lines(&self) -> [String; 4] {
         let program = self.harness_id.as_deref();
         let program = program.map_or("unknown".into(), plain);
         let version = match self.harness_version {
@@ -176,6 +176,10 @@ impl Agent {
                 _ => "The allowance is in the provider's own units.",
             }
             .into(),
+            match self.context_tokens {
+                Some(tokens) => format!("The model can hold {tokens} tokens. Close to that OpenCode asks for a summary of the conversation and goes on with it."),
+                None => "This run is from an earlier version. OpenCode never summarized a conversation there.".into(),
+            },
         ]
     }
 }
@@ -238,9 +242,10 @@ impl Usage {
         [
             format!("{arm}   {}", self.answers.models()),
             format!(
-                "{arm}   {}   allowance used {}   {LOST} {}   {}",
+                "{arm}   {}   allowance used {}   calls for a summary {}   {LOST} {}   {}",
                 self.tokens.text(),
                 units(self.quota_units),
+                measure(self.summary_calls, |n| n.to_string()),
                 measure(self.waiting_ms, duration),
                 count(self.second_attempts, "second attempt")
             ),
@@ -290,6 +295,10 @@ impl Provider {
             self.answers.counts(),
             self.answers.models()
         ));
+        if self.summary_calls != Measure::known(0) {
+            let asked = measure(self.summary_calls, |n| n.to_string());
+            lines.push(format!("Calls for a summary of the conversation   {asked}"));
+        }
         lines.push(format!("Allowance used   {}", units(self.quota_units)));
         lines
     }
@@ -415,12 +424,36 @@ fn common_unknowns(schedule: &[&Place]) -> Missing {
     common
 }
 
+impl Grading {
+    fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.grades > 1 {
+            lines.push(format!("Graded {} times, because other programs on the computer got in the way. The last grade counts.", self.grades));
+        }
+        if let Some(what) = self.disturbed_by {
+            let what = match what {
+                "memory" => "used up the memory",
+                _ => "kept the processors busy",
+            };
+            lines.push(format!(
+                "Other programs {what} during the last grade, so there is no verdict."
+            ));
+        }
+        lines
+    }
+}
+
 impl Place {
     fn verdict(&self) -> String {
         if self.attempts.is_empty() {
             return self.status.replace('_', " ");
         }
-        format!("{} ({})", self.status, self.reason.replace('_', " "))
+        let open = match self.provisional {
+            Some(true) => ", not final",
+            _ => "",
+        };
+        let reason = self.reason.replace('_', " ");
+        format!("{} ({reason}{open})", self.status)
     }
 
     fn detail(&self, common: &Missing) -> Vec<String> {
@@ -448,6 +481,7 @@ impl Place {
                     .join(", ");
                 lines.push(format!("Grader checks   {checks}"));
             }
+            lines.extend(attempt.grading.iter().flat_map(Grading::lines));
             let missing = attempt.measurements(Some(&mut lines));
             lines.extend(missing.difference(common).cloned());
         }
@@ -546,6 +580,7 @@ impl Report {
                 count(other, "place")
             ));
         }
+        lines.extend(self.disturbed());
         for (arm, usage) in used {
             lines.extend(usage.iter().flat_map(|usage| usage.lines(arm)));
         }
@@ -553,6 +588,31 @@ impl Report {
             let messages = common.iter().cloned().collect::<Vec<_>>().join(", ");
             lines.push(format!("For all attempts, {messages}."));
         }
+        lines
+    }
+
+    /// How far other programs got in the way of each arm, if they did at all.
+    fn disturbed(&self) -> Vec<String> {
+        let arms = self.arms.iter().map(|arm| &arm.name);
+        let arms = arms.chain(self.others.first().map(|place| &place.arm));
+        let all = || self.places.iter().chain(&self.others);
+        let rows = arms.filter_map(|arm| {
+            let found = Disturbed::new(all().filter(|place| place.arm == *arm))?;
+            Some((arm, found.graded_again, found.without_verdict))
+        });
+        let rows: Vec<_> = rows.collect();
+        if rows.iter().all(|row| row.1 + row.2 == 0) {
+            return vec![];
+        }
+        let mut lines = vec!["Other programs on this computer got in the way of some grades. A slow solution then reaches a limit more often than a fast one, so missing verdicts are not spread by chance.".to_owned()];
+        lines.extend(rows.into_iter().map(|(arm, again, without)| {
+            format!(
+                "{}   graded again {}   without a verdict because of other programs {}",
+                plain(arm),
+                count(again, "attempt"),
+                count(without, "attempt")
+            )
+        }));
         lines
     }
 
@@ -740,6 +800,7 @@ mod tests {
         first.provider.as_mut().unwrap().limit = Some(ProviderLimit::Rate);
         let mut second = attempt(Calls::default(), unknown);
         second.provider.as_mut().unwrap().gap_ms = known(61_000);
+        second.provider.as_mut().unwrap().summary_calls = known(2);
         let lines = place(known(4), vec![first, second]).detail(&Missing::new());
         let expected = [
             "Attempt 1 of 2 ended collected. A rate limit of the provider ended it. The next attempt decides the result.",
@@ -750,6 +811,7 @@ mod tests {
             "Since the attempt before   1 min 1 s",
             "Elapsed   1.5 s, time lost to limits, missing connections and broken replies unknown (missing)",
             "Calls to the model   none   no answers",
+            "Calls for a summary of the conversation   2",
             "Allowance used   0 units",
             "Both attempts   tokens in 4, cached 4, out 4, reasoning 4",
         ];
@@ -764,6 +826,7 @@ mod tests {
             harness_version_source: None,
             model: "Vendor/Model-1".into(),
             effort: None,
+            context_tokens: None,
             provider: "Go".into(),
             account: "work".into(),
             quota_unit: None,
@@ -772,6 +835,7 @@ mod tests {
         assert!(agent.lines()[0].contains(effort));
         assert!(agent.lines()[0].ends_with("version unknown."));
         assert!(agent.lines()[2].ends_with("in the provider's own units."));
+        assert!(agent.lines()[3].contains("never summarized"));
         agent.effort = "low".to_owned().try_into().ok();
         agent.harness_version = Some("2.6.7");
         agent.quota_unit = Some("usd_micros");
@@ -779,6 +843,23 @@ mod tests {
         let source = "version 2.6.7. The approved build says so, the run did not report a version.";
         assert!(agent.lines()[0].ends_with(source));
         assert!(agent.lines()[2].contains("a millionth of a dollar"));
+    }
+
+    #[test]
+    fn an_attempt_says_what_other_programs_did() {
+        let lines = |grades, disturbed_by| {
+            let grading = Grading {
+                grades,
+                disturbed_by,
+            };
+            grading.lines()
+        };
+        assert!(lines(1, None).is_empty());
+        let text =
+            "Other programs used up the memory during the last grade, so there is no verdict.";
+        assert_eq!(lines(1, Some("memory")), [text]);
+        assert!(lines(3, Some("processors"))[1].contains("kept the processors busy"));
+        assert!(lines(2, None)[0].starts_with("Graded 2 times, because other programs"));
     }
 
     #[test]

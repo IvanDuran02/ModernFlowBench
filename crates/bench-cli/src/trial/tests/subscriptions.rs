@@ -2,6 +2,7 @@
 mod installed;
 mod limits;
 mod sending;
+mod summaries;
 mod usage;
 use super::*;
 use broker::{Error as Limit, Refusal as Declined, Subscription};

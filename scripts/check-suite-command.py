@@ -77,12 +77,14 @@ for path, value in [(("verifier", "probe"), {"rust_source": "fn main() {}"}), ((
 validators = {}
 IDS = dict(environment_id="environment_" + "b" * 32, validation_ids=["validation1_" + "d" * 32])
 ROW = dict(candidate_id="candidate1_" + "c" * 32, reason="unstable")
+TIGHT = dict(candidate_id="candidate1_" + "c" * 32, kind="build", took_ms=900, limit_seconds=2, better_seconds=3)
 for step, changes in dict(
     build=[dict(next=[]), dict(faults=[{"reason": "leak"}]), dict(refs={"candidate_ids": ["candidate1_" + "c" * 32]}),
            dict(refs={"environment_id": IDS["environment_id"]}), dict(exit_code=3)],
     validate=[dict(next=[]), dict(cases=[]), dict(cases=[ROW]), dict(refs={}), dict(refs=dict(IDS, suite_id="suite_1")),
-              dict(rejected=[dict(ROW, task="price_cap")]), dict(rejected=[dict(ROW, reason="Not good")])],
-    freeze=[dict(next=["freeze_suite"]), dict(refs=IDS), dict(exit_code=3), dict(rejected=[dict(ROW, detail="secret")])],
+              dict(rejected=[dict(ROW, task="price_cap")]), dict(rejected=[dict(ROW, reason="Not good")]),
+              dict(tight=[dict(TIGHT, task="price_cap")]), dict(tight=[dict(TIGHT, kind="run")]), dict(tight=[dict(TIGHT, took_ms=0.4)])],
+    freeze=[dict(next=["freeze_suite"]), dict(tight=[]), dict(refs=IDS), dict(exit_code=3), dict(rejected=[dict(ROW, detail="secret")])],
 ).items():
     schema = load(commands / f"suite-{step}-result.schema.json")
     Validator.check_schema(schema)
@@ -92,10 +94,10 @@ for step, changes in dict(
     common = [dict(schema_version="1.0"), dict(command="prepare"), dict(files=["report.json"]), dict(path="/home")]
     for change in common + changes:
         assert not validators[step].is_valid({**result, **change}), f"the result of {step} accepts {change}"
-    for name in ["refs", "next", "message"] + ([] if step == "build" else ["cases", "rejected"]):
+    for name in ["refs", "next", "message"] + ([] if step == "build" else ["cases", "rejected"]) + (["tight"] if step == "validate" else []):
         assert not validators[step].is_valid({k: v for k, v in result.items() if k != name}), f"{step} without {name}"
 refusal = dict(load(commands / "suite-validate-result.example.json"), exit_code=3, reason="incomplete", refs={}, next=[])
-del refusal["cases"]
+del refusal["cases"], refusal["tight"]
 validators["validate"].validate(refusal)
 for change in [dict(reason="config"), dict(reason="ok"), dict(refs=IDS), dict(next=["freeze_suite"])]:
     assert not validators["validate"].is_valid({**refusal, **change}), f"a refusal accepts {change}"

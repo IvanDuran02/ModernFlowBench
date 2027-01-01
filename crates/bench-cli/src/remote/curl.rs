@@ -2,6 +2,7 @@ use super::Key;
 use crate::{
     broker::{Id, Left, boot_ms},
     prepare::{Error, Installation, Tools},
+    trial::MAX_REQUEST,
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -23,8 +24,11 @@ const CURL: &str = "/usr/bin/curl";
 const SETPRIV: &str = "/usr/bin/setpriv";
 /// The first release whose `max-filesize` also stops a reply of unknown length.
 const OLDEST: (u32, u32) = (8, 4);
-/// A worker's request of 2 MiB at most, with room for what `go::streamed` adds.
-pub const MAX_BODY: usize = (2 << 20) + 128;
+/// A worker's largest request, with room for what `go::streamed` adds.
+pub const MAX_BODY: usize = MAX_REQUEST + 128;
+/// A line of curl's configuration can have 10 MiB, and the characters that need
+/// a backslash can double a body. So it gets one in several lines.
+const PIECE: usize = 1 << 20;
 pub const MAX_REPLY: usize = 512 << 10;
 /// A streamed reply repeats several hundred bytes around every few letters.
 pub const MAX_STREAM: usize = 64 << 20;
@@ -364,11 +368,18 @@ write-out = "%{{stderr}}{REPORT}%{{http_code}} %{{size_request}} %{{time_appconn
             let session = session.hex();
             head.extend(
                 format!(
-                    "header = \"Content-Type: application/json\"\nheader = \"x-opencode-session: ses_{session}\"\ndata-binary = \""
+                    "header = \"Content-Type: application/json\"\nheader = \"x-opencode-session: ses_{session}\"\nheader = \"Accept: */*\"\njson = \""
                 )
                 .bytes(),
             );
+            let mut size = 0;
             for byte in body.bytes() {
+                // curl joins them, but one that starts with @ would name a file.
+                if size >= PIECE && byte != b'@' {
+                    head.extend(b"\"\njson = \"");
+                    size = 0;
+                }
+                size += 1;
                 match byte {
                     b'\\' | b'"' => head.extend([b'\\', byte]),
                     b'\n' => head.extend(b"\\n"),

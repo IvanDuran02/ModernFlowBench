@@ -15,22 +15,24 @@ if sys.argv[1:] == ["--disable", "--version"]:
 
 def value(line):
     text = line.split(' = "', 1)[1]
-    assert text.endswith('"\n')
+    # curl refuses a longer line, and reads a body from a file after an @.
+    assert text.endswith('"\n') and len(line) <= 10 << 20 and text[0] != "@"
     plain = {"n": "\n", "r": "\r", "t": "\t", "v": "\v"}
     return re.sub(r"\\(.)", lambda c: plain.get(c[1], c[1]), text[:-2])
 
 
-lines, todo = [], {}
+lines, body = [], None
 for line in sys.stdin:
     lines.append(line)
     if "ses_ffff" in line:
         time.sleep(20)  # Never read the body.
     if "ses_eeee" in line:
         raise SystemExit(2)
-    if line.startswith("data-binary"):
-        todo = json.loads(value(line))
+    if line.startswith("json"):
+        body = (body or "") + value(line)
 if not lines[-1].startswith("url = "):
     raise SystemExit(2)
+todo = json.loads(body or "{}")
 # A provider for a whole run. Each file has its next answers, and the last one
 # stays.
 kind = "chat" if "messages" in todo else "usage"
@@ -69,7 +71,6 @@ for pause, text, *marks in todo.get("pieces", []):
 time.sleep(todo.get("wait", 0))
 
 places = [f"/proc/{pid}/{name}" for pid in ("self", os.getppid()) for name in ("cmdline", "environ")]
-body = next((value(line) for line in lines if line.startswith("data-binary")), None)
 signal = ctypes.c_int()
 ctypes.CDLL(None).prctl(2, ctypes.byref(signal))  # PR_GET_PDEATHSIG
 reply = json.dumps({
@@ -79,7 +80,7 @@ reply = json.dumps({
     "environment": sorted(os.environ),
     "limits": [line.split()[4:6] for line in open("/proc/self/limits") if "core file" in line][0],
     "memory_in_crashes": int(open("/proc/self/coredump_filter").read(), 16),
-    "config": [line.replace(key, "<key>") for line in lines if not line.startswith("data-binary")],
+    "config": [line.replace(key, "<key>") for line in lines if not line.startswith("json")],
     "body": body if len(body or "") < 1000 else len(body),
     "found": [place for place in places if key.encode() in open(place, "rb").read()],
 })

@@ -31,7 +31,11 @@ The reader resolves `runs/run_<p>` and `plan_<p>` with the same 32 lowercase
 hex digits. It checks the plan, run and grade journal together. It does not
 install a grade journal, seal a run, launch a worker or contact a provider.
 SQLite may roll back an interrupted transaction. A busy run can be retried.
-[`bench resume`](#run-the-comparison) grades what an interrupted run left.
+[`bench resume`](#run-the-comparison) grades what an interrupted run left. Until
+then such a place of a subscription run has no verdict, and the report says that
+this is not final. The same holds for a grade that the run can still
+[repeat](grading.md#grading-again-after-other-programs). Without any grade there
+is no report yet.
 
 ### Report result 2.0
 
@@ -119,7 +123,7 @@ and private state on a local disk.
 | Option | Meaning |
 | --- | --- |
 | `--entry FILE` | `Cargo.toml` or `app.py` inside the project, if there are several. |
-| `--target KIND:NAME` | `lib:NAME` or `bin:NAME` of that crate, if there are several. Also names the program to build without a library that is not supported. |
+| `--target KIND:NAME` | `lib:NAME` or `bin:NAME` of that crate, if there are several. In the name of a library `-` and `_` are the same. Also names the program to build without a library that is not supported. |
 | `--toolchain DIR` | Installed Rust toolchain outside the project, if there are several. |
 | `--packages DIR` | Folder with the archives of the project's [registry packages](#projects-with-registry-packages). |
 | `--memory-mib N` | Memory of each build, 64 to 65,536, default 512. Half of it can hold new files. |
@@ -177,7 +181,8 @@ a file can be a link. Cargo usually keeps these files in a folder of
 `~/.cargo/registry/cache/`, and `cargo fetch` in the project gets the missing
 ones. **`bench` never looks there by itself and downloads nothing.** Without
 `--packages` it stops before the question and lists the files that it needs. It
-also lists every file in `DIR` that is missing or unusable.
+also lists the files in `DIR` that are missing or unusable. Each list has up to
+20 names and then says how many more there are.
 
 - **One question covers all of it.** Before the answer the command only reads
   the names and sizes of these files. The screen shows how many there are, how
@@ -188,8 +193,11 @@ also lists every file in `DIR` that is missing or unusable.
   private state. It holds at most 1 GiB and is deleted after 30 days without use.
   `prepare` with the same tools and options, `suite build` and `suite validate`
   work without `DIR` for as long as it is there. If it is gone or changed, they
-  say so. Run `prepare` again with `--packages DIR`, and the earlier IDs work
-  again. If `prepare` finds a folder and a copy, it uses the folder and says so.
+  say so, and the other two print the `prepare` command that brings it back. It
+  names everything that you chose for that build, because another crate, target,
+  toolchain or limit would make another build. Only `DIR` is left for you. With
+  the same archives the earlier IDs then work again. If `prepare` finds a folder
+  and a copy, it uses the folder and says so.
 - **A suite brings its packages along.** `suite freeze`, `plan`, `run` and
   `resume` never read the private copy or `DIR`.
 - **The default limits are often too low.** They fit a project without
@@ -198,12 +206,15 @@ also lists every file in `DIR` that is missing or unusable.
   suggests `--memory-mib 4096 --timeout-seconds 600`. Agents need
   [more than that](#the-agent-file-agent-preset-1).
 - **Unpacking needs space as well**, up to 174 MiB on the disk with private state
-  and 96 MiB of memory. For the agents it is the disk with `/var/tmp`.
+  and 96 MiB of memory. For the agents it is the disk with `/var/tmp`. If that
+  disk fills up meanwhile or a quota is used up, `run` and `resume` say so.
 
 Packages from Git or another registry are not supported. All archives together
-can have 96 MiB, one alone 16 MiB. `bench` accepts only archives in
-[the form that Cargo writes](prepare.md#which-archives-are-accepted). Their names
-appear only in your own terminal and in private state.
+can have 96 MiB, one alone 16 MiB. Unpacked they can have 96 MiB and 20,000
+files. `bench` accepts only archives in
+[the form that Cargo writes](prepare.md#which-archives-are-accepted). In your
+terminal it names one that it refuses and says why. Names of packages appear only
+there and in private state.
 
 ## Save cases for a prepared project
 
@@ -364,6 +375,30 @@ like one that gives no answer. It has to happen at the same place in both runs t
 change a result. Do not run `suite validate` or `bench plan` while such a guard
 is stopping programs.
 
+### When a time limit is too tight
+
+Other programs on the computer slow a solution down, and the verifier can't
+always notice that. So
+[each limit should be at least three times](grading.md#when-other-programs-get-in-the-way)
+what the slowest correct solution needs. The command measures its reference and
+alternative edits anyway. If one of them needed more than a third of a limit, it
+says so:
+
+```text
+Slow        candidate1_0123456789abcdef0123456789abcdef   free_tenth
+            A correct edit took 0.9 s for the question. The limit is 2 s.
+            That is more than a third. With other programs on the computer, a correct solution can miss such a limit.
+            Set question_timeout_seconds to 3 in the cases file and run bench suite build again. If the computer was busy just now, run this command again first.
+```
+
+`timeout_seconds` is the limit for a build and, on its own, for the project's
+own tests together with their build. `question_timeout_seconds` is the limit for
+one question. Neither can be higher than 3600 seconds, and the warning says if
+that is still too little. In the JSON result the same is in `tight[]`. It is
+only a warning.
+The cases stay eligible and you can freeze them. The times aren't saved, so
+`suite freeze` doesn't show them again.
+
 ### What the result does not show
 
 The checks only had to tell your example edits apart. That does not show that
@@ -489,6 +524,7 @@ This file has no place for a key and allows no request. This version supports
 | `program` | Absolute path of the installed program. The plan fixes its content. |
 | `model` | The provider's own name for the model. Starts with a letter, at most 64 letters, digits, `.`, `_`, `-`, `/` or `:`. |
 | `effort` | A setting of the model such as `high`, or `null` if it has none. Then nothing is sent and the provider decides. |
+| `context_tokens` | The size of the model's context window in tokens, larger than `output_tokens`. Look it up on the provider's page about the model. If it is above 1,200,000, [use that](opencode.md#long-tasks). Close to it, OpenCode [summarizes the conversation](opencode.md#long-tasks), and each summary counts as a call. |
 | `output_tokens` | The most tokens of one answer. Use what the provider allows for this model. |
 | `subscription.provider`, `subscription.account` | Your names for the provider and the account, 1 to 64 characters. **Use exactly the same names in every file for one account.** They decide which plans share its usage window. With another spelling, one plan does not notice that another has used up the allowance. |
 | `subscription.destination` | Address of the requests, with `https://` and without a user name, password, `?` or `#`. |
@@ -553,8 +589,8 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
    part asks again, and without a terminal the command then stops. These names
    are compared before each launch as well.
 3. A finished run of an earlier command that has no grade yet gets it now. This
-   needs the same checks as step 5, but no key. If every place was used, no
-   key is needed at all.
+   needs the same checks as step 5, but no key. If every place was used and no
+   second attempt is due, no key is needed at all.
 4. The connection asks for the key of the subscription. What you type is not
    shown. The key is kept in memory only, so every command asks again. Without a
    terminal, or with `--ci` or JSON output, nobody can type it and the command
@@ -565,22 +601,28 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
 6. The agents get their tasks one after another, in the order of the plan. Each
    finished run is graded before the next one starts, so that a changed tool or
    a full disk shows early. Before each grade the tools are compared with those
-   of `bench prepare`. If one is different, nothing is graded or launched, and
-   the command names it. A tool that changes in the middle of a grade costs that
-   place its verdict, and so can a
-   [busy computer](grading.md#when-other-programs-get-in-the-way). A
-   [later version](https://github.com/IvanDuran02/ModernFlowBench/issues/244)
-   will grade such a place again.
-7. After the last grade the run is closed. A closed run never changes.
+   of `bench prepare`, and afterwards once more before it is saved. If one is
+   different, nothing is graded or launched, and the command names it. Put the
+   tool back, and `resume` grades the place.
+7. After the last run of an agent, some results can be
+   [graded again](grading.md#grading-again-after-other-programs), because other
+   programs got in the way. The screen only says that it happens. Before each
+   round the command waits up to ten minutes until the others use less of the
+   processors. No result is graded more than three times, and this limit is the
+   same for every arm.
+8. After the last grade the run is closed. A closed run never changes.
 
-**Do not update the system or its tools during a run.** A run compares every arm
-with the same tools. Also keep other programs quiet, above all containers and
-builds.
+**Do not update the system or its tools before the run is closed.** A run
+compares every arm with the same tools, and the repeated grades come last. Also
+keep other programs quiet, above all containers and builds. If a tool stays
+changed, `bench report` still shows every saved result.
 
 While a run is open, both commands show counts and never a grade. Otherwise
-somebody could stop because of a result. Before each launch and each grade they
-wait until enough memory, processes and disk space are free. With registry
-packages this includes the disk with `/var/tmp`.
+somebody could stop because of a result. A place counts as graded after its
+first grade, also if it gets another one later. Before they ask for a key, and
+before each launch and each grade, they wait until enough memory, processes and
+disk space are free. With registry packages this includes the disk with
+`/var/tmp`. After such a wait they look at all of it again.
 
 **Ctrl+C** ends the agent and stops the command. The place of that agent counts
 as used and gets no verdict, because only the edits of an agent that has
@@ -607,12 +649,15 @@ If a run of the agent ends because an answer of the provider did not arrive, the
 command stops after its grade. That is every `unsettled` end, every end after a
 minute without a connection, and every end with a connection that is still
 missing when the time runs out. Otherwise a bad connection would use up one
-place after the other. This place counts as used and gets no verdict. If the
-agent was already done, its work still gets one, but the command stops all the
-same. `resume` goes on with the next one. If that stops right away as well, try
-again later.
-If the time runs out during a call, the command goes on only if the complete
-reply still comes in the next 20 seconds at most, or if the model was
+place after the other. In rare cases this also stops a run whose connection is
+fine: if an earlier call of the same attempt had to wait and the time runs out
+right before the next one leaves. This place counts as used and gets no verdict.
+If the agent was already done, its work still gets one, but the command stops all
+the same. `resume` goes on with the next one. Results that are due to be
+[graded again](grading.md#grading-again-after-other-programs) wait for that too.
+If that stops right away as well, try again later. If the time runs out during a
+call, the command goes on only if the complete reply still comes in the next 20
+seconds at most, or if the model was
 [provably still writing](trials.md#a-reply-that-comes-too-late). Then it was too
 slow, and the place counts as lost. A limit of the provider is no such end, and
 neither is Ctrl+C.
@@ -657,7 +702,8 @@ A command that may have sent something never ends with 2. JSON output follows
 the [result schema 2.0](../crates/bench-cli/src/commands/run-result.schema.json)
 ([example](../crates/bench-cli/src/commands/run-result.example.json)).
 `progress` counts the places of the plan, those whose task an agent got, and
-those of them with a grade. If the files of the run are damaged or another
+those of them with a grade. A place counts from the moment in which its agent is
+launched, also after a crash. If the files of the run are damaged or another
 command holds them for too long, only the places of the plan are known, and
 `launched` and `graded` are missing. `next` is `resume` for an open run that can go on
 and `inspect_report` for a closed one, after an answer of another model or after
@@ -848,7 +894,7 @@ allows nothing.
 | `record.id` | `launch_` and the digits of the plan. |
 | `record.environment_id` | The saved environment whose tools grade the work. |
 | `record.plan_digest` | SHA-256 of the stored plan. |
-| `record.agent` | The complete [agent file](#the-agent-file-agent-preset-1). Everything that the plan fixes by digest has to match it. |
+| `record.agent` | The complete [agent file](#the-agent-file-agent-preset-1). Everything that the plan fixes by digest has to match it. Without `context_tokens` it is from an earlier version. `bench report` still reads such a run, but only that version can finish it. |
 | `digest` | SHA-256 of `record` as above. |
 
 See the [schema](../crates/bench-cli/src/stages/launch.schema.json) and

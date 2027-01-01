@@ -4,6 +4,7 @@
   "program": "/usr/bin/opencode",
   "model": "example/Model-1.5",
   "effort": "high",
+  "context_tokens": 200000,
   "output_tokens": 32000,
   "subscription": {
     "provider": "Example Provider",

@@ -1,8 +1,10 @@
 use super::*;
 use crate::{broker::tests::Scratch, trial::tests::computer::computer};
 use modernflowbench_core::suite::{
-    File, Observation, Proof, Query, Report, Tree,
-    fixture::{Fixture, Parcel, locked, setup},
+    File, Observation, Outside, Proof, Query, Report, Tree,
+    fixture::{Fixture, Parcel, locked, request, setup},
+    prepared::LIMITS,
+    verification::{Probe, Verification},
 };
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
@@ -325,7 +327,7 @@ fn grade_storage_is_private_versioned_and_append_only() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     db.execute_batch("PRAGMA user_version=9").unwrap();
     assert!(matches!(store.digests(), Err(Error::Version)));
-    db.execute_batch("PRAGMA user_version=2").unwrap();
+    db.execute_batch("PRAGMA user_version=3").unwrap();
     assert_eq!(
         store.reopen(grade.digest()).unwrap().record(),
         grade.record()
@@ -921,46 +923,337 @@ fn a_missing_launch_cannot_turn_a_failure_into_an_unrun_cell() {
     assert!(store.close(None).is_err());
 }
 
-#[test]
-fn journal_reopens_original_and_regrade_with_distinct_project_pins() {
-    use modernflowbench_core::suite::{
-        fixture::request,
-        prepared::LIMITS,
-        verification::{Probe, Verification},
-    };
+/// A pinned verifier that needs no Linux lab. Its tools and the computer can
+/// get in the way while it looks at the result of an agent, never at a control.
+struct Script {
+    pin: Verification,
+    seen: Option<Observation>,
+    /// A tool changes during the next look.
+    breaks: bool,
+    broken: bool,
+}
 
-    // Supply control observations without requiring the Linux lab.
-    struct Script(Verification);
-    impl Driver for Script {
-        fn identity(&self) -> String {
-            self.0.digest()
-        }
-        fn verifier(&self) -> Option<serde_json::Value> {
-            Some(serde_json::json!(self.0))
-        }
-        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
-            Parcel.observe(tree, queries, seed)
-        }
-    }
-    let fixture = Fixture::load();
-    let mut driver = Script(
-        Verification::new(
+impl Script {
+    fn new() -> Self {
+        let tree = Fixture::load().tree().unwrap().digest().to_owned();
+        let pin = Verification::new(
             "a".repeat(64).try_into().unwrap(),
-            fixture
-                .tree()
-                .unwrap()
-                .digest()
-                .to_owned()
-                .try_into()
-                .unwrap(),
+            tree.try_into().unwrap(),
             "b".repeat(64).try_into().unwrap(),
             LIMITS,
             2,
             Probe::Executable,
             None,
-        )
-        .unwrap(),
+        );
+        Self {
+            pin: pin.unwrap(),
+            seen: None,
+            breaks: false,
+            broken: false,
+        }
+    }
+
+    fn plan(&mut self) -> Locked {
+        let draft = Fixture::load().propose(request(), self).unwrap();
+        let id = draft.digest().to_owned();
+        draft.lock(&id).unwrap()
+    }
+}
+
+impl Driver for Script {
+    fn identity(&self) -> String {
+        if self.broken {
+            return String::new();
+        }
+        self.pin.digest()
+    }
+    fn verifier(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!(self.pin))
+    }
+    fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+        if tree.files().contains_key("extra") {
+            self.broken |= self.breaks;
+            if let Some(seen) = &self.seen {
+                return seen.clone();
+            }
+        }
+        Parcel.observe(tree, queries, seed)
+    }
+}
+
+const BUSY: Observation = Observation::Outside(Outside::Processors(42));
+
+/// Refused before any work, and not only by the database at its end.
+fn mismatch<T>(result: Result<T>) -> bool {
+    matches!(result, Err(Error::Refused(Refusal::Mismatch)))
+}
+
+#[test]
+fn other_programs_leave_room_for_two_more_grades() {
+    let mut driver = Script::new();
+    let plan = driver.plan();
+    let dir = stored(&plan, 3);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    let receipts = store.receipts().unwrap();
+    let receipt = &receipts[1];
+    driver.seen = Some(BUSY);
+    let mut checked = store.check(stamp(4), &mut driver).unwrap();
+    assert!(checked.repeat(receipt).is_err(), "nothing to repeat");
+    let first = checked.grade(receipt).unwrap().unwrap();
+    checked.grade(&receipts[2]).unwrap().unwrap();
+    assert_eq!(first.outside(), Some(Outside::Processors(42)));
+    // For everybody who looks at the run this place has its grade.
+    assert_eq!(store.pending().unwrap(), None);
+    assert_eq!(store.progress().unwrap().graded, 2);
+    assert_eq!(store.disturbed().unwrap(), [(receipt.clone(), 1)]);
+    // A regrade now would be in the way of the repeat.
+    let refused = checked.regrade(first.digest()).err();
+    let open = |error: &Error| {
+        let why = Refusal::Config("grade can be repeated");
+        matches!(error, Error::Refused(found) if *found == why)
+    };
+    assert!(refused.as_ref().is_some_and(open), "{refused:?}");
+    // An agent without a result did not meet the verifier.
+    assert!(checked.repeat(&receipts[2]).is_err());
+    // The same controls would only show the same observation again.
+    let refused = checked.repeat(receipt).err();
+    let same = |error: &Error| matches!(error, Error::Refused(Refusal::Config("retry recheck")));
+    assert!(refused.as_ref().is_some_and(same), "{refused:?}");
+    let mut checked = store.check(stamp(5), &mut driver).unwrap();
+    let second = checked.repeat(receipt).unwrap();
+    assert_eq!(store.disturbed().unwrap(), [(receipt.clone(), 2)]);
+    assert!(checked.repeat(receipt).is_err());
+    assert_eq!(store.progress().unwrap().graded, 2);
+
+    // The verdict of a quiet computer stays.
+    driver.seen = None;
+    let mut checked = store.check(stamp(6), &mut driver).unwrap();
+    assert!(mismatch(checked.regrade(first.digest())));
+    let last = checked.repeat(receipt).unwrap();
+    assert_eq!(last.record()["outcome"]["status"], "pass");
+    assert_eq!(last.original(), None);
+    assert!(store.disturbed().unwrap().is_empty());
+    let mut checked = store.check(stamp(7), &mut driver).unwrap();
+    assert!(mismatch(checked.repeat(receipt)));
+    assert_eq!(
+        checked.grade(receipt).unwrap().unwrap().digest(),
+        last.digest()
     );
+    drop(store);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    for grade in [&first, &second, &last] {
+        let read = store.reopen(grade.digest()).unwrap();
+        assert!(read.objects() == grade.objects());
+    }
+    let found = store.lookup(receipt, None).unwrap().unwrap();
+    assert_eq!(found.digest(), last.digest());
+    let cells = store.close(None).unwrap();
+    assert_eq!(cells[0].selected(), Some(last.digest()));
+    let mut checked = store.check(stamp(8), &mut driver).unwrap();
+    assert!(checked.regrade(first.digest()).is_err());
+    assert!(checked.regrade(second.digest()).is_err());
+    checked.regrade(last.digest()).unwrap();
+}
+
+/// Add a grade as something else than this program could.
+fn forced(
+    store: &Grades<'_>,
+    trial: &Trial,
+    grade: &Grade,
+    previous: Option<&Grade>,
+) -> Option<String> {
+    let mut db = store.database().unwrap();
+    let tx = db.transaction().unwrap();
+    journal::keep(&tx, grade.objects()).unwrap();
+    let row = params![
+        grade.digest(),
+        trial.attempt(),
+        trial.capture(),
+        grade.record()["verifier_digest"].as_str(),
+        grade.original(),
+        previous.map(Grade::digest)
+    ];
+    let added = tx.execute("INSERT INTO grade VALUES(?,?,?,?,?,?)", row);
+    tx.commit().unwrap();
+    added.err().map(|error| error.to_string())
+}
+
+#[test]
+fn nothing_else_replaces_an_original_grade() {
+    let mut driver = Script::new();
+    let plan = driver.plan();
+    let grade = |store: &Grades<'_>, driver: &mut Script, n| {
+        let trial = store.trial(&store.receipts().unwrap()[1]).unwrap();
+        let grader = Grader::check(&plan, &store.run, stamp(n), driver);
+        (grader.unwrap().grade(&trial).unwrap().unwrap(), trial)
+    };
+    let dir = stored(&plan, 3);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    let receipt = &store.receipts().unwrap()[1];
+    // Three times is the end, even if the computer is quiet now.
+    driver.seen = Some(BUSY);
+    let mut checked = store.check(stamp(4), &mut driver).unwrap();
+    checked.grade(receipt).unwrap().unwrap();
+    let mut last = None;
+    for n in [5, 6] {
+        let mut checked = store.check(stamp(n), &mut driver).unwrap();
+        last = Some(checked.repeat(receipt).unwrap());
+    }
+    let last = last.unwrap();
+    driver.seen = None;
+    assert!(store.disturbed().unwrap().is_empty());
+    let mut checked = store.check(stamp(7), &mut driver).unwrap();
+    assert!(checked.repeat(receipt).is_err());
+    let (pass, trial) = grade(&store, &mut driver, 7);
+    assert_eq!(pass.record()["outcome"]["status"], "pass");
+    let refused = forced(&store, &trial, &pass, Some(&last));
+    assert_eq!(refused.as_deref(), Some("graded three times"));
+    let found = store.lookup(receipt, None).unwrap().unwrap();
+    assert_eq!(found.digest(), last.digest());
+
+    // A closed run never changes.
+    let dir = stored(&plan, 3);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    driver.seen = Some(BUSY);
+    let mut checked = store.check(stamp(4), &mut driver).unwrap();
+    for receipt in store.receipts().unwrap() {
+        checked.grade(&receipt).unwrap();
+    }
+    assert_eq!(store.disturbed().unwrap().len(), 1);
+    store.close(None).unwrap();
+    driver.seen = None;
+    assert!(store.disturbed().unwrap().is_empty());
+    let mut checked = store.check(stamp(5), &mut driver).unwrap();
+    assert!(mismatch(checked.repeat(receipt)));
+
+    // A conclusive grade is final.
+    let dir = stored(&plan, 3);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    let mut checked = store.check(stamp(4), &mut driver).unwrap();
+    let first = checked.grade(receipt).unwrap().unwrap();
+    let (again, trial) = grade(&store, &mut driver, 5);
+    let refused = forced(&store, &trial, &again, Some(&first));
+    assert_eq!(refused.as_deref(), Some("conclusive grade"));
+
+    // Any other reason for a lost answer stays as well. The database does not
+    // know it, so the reader refuses both.
+    let dir = stored(&plan, 3);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    driver.seen = Some(Observation::Lost);
+    let mut checked = store.check(stamp(4), &mut driver).unwrap();
+    let first = checked.grade(receipt).unwrap().unwrap();
+    assert!(store.disturbed().unwrap().is_empty());
+    let mut checked = store.check(stamp(5), &mut driver).unwrap();
+    assert!(checked.repeat(receipt).is_err());
+    driver.seen = None;
+    let (again, trial) = grade(&store, &mut driver, 5);
+    assert_eq!(forced(&store, &trial, &again, Some(&first)), None);
+    assert!(store.reopen(again.digest()).is_err());
+    assert!(store.lookup(receipt, None).is_err());
+}
+
+/// This program checks it before. The database does as well, for whatever else
+/// writes to it.
+#[test]
+fn a_regrade_belongs_to_the_grade_that_counts() {
+    let mut driver = Script::new();
+    let plan = driver.plan();
+    for repeated in [false, true] {
+        let dir = stored(&plan, 3);
+        let store = Grades::open(&dir.0, &plan).unwrap();
+        let receipt = &store.receipts().unwrap()[1];
+        driver.seen = Some(BUSY);
+        let mut checked = store.check(stamp(4), &mut driver).unwrap();
+        let first = checked.grade(receipt).unwrap().unwrap();
+        driver.seen = None;
+        let trial = store.trial(receipt).unwrap();
+        let mut look = |n, regrade| {
+            let mut grader = Grader::check(&plan, &store.run, stamp(n), &mut driver).unwrap();
+            match regrade {
+                true => grader.regrade(&trial, &first).unwrap(),
+                false => grader.grade(&trial).unwrap().unwrap(),
+            }
+        };
+        let (again, regrade) = (look(5, false), look(6, true));
+        let mut rows = [(&again, Some(&first)), (&regrade, None)];
+        if !repeated {
+            rows.reverse();
+        }
+        let added = rows.map(|(grade, previous)| forced(&store, &trial, grade, previous));
+        assert_eq!(added, [None, Some("another grade counts".into())]);
+    }
+}
+
+#[test]
+fn a_tool_that_changes_during_a_grade_costs_nothing() {
+    let mut driver = Script::new();
+    let plan = driver.plan();
+    let dir = stored(&plan, 3);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    let receipt = &store.receipts().unwrap()[1];
+    for (n, load) in [(4, false), (5, true)] {
+        // The second time, other programs get in the way first.
+        if load {
+            driver.seen = Some(BUSY);
+            let mut checked = store.check(stamp(9), &mut driver).unwrap();
+            checked.grade(receipt).unwrap().unwrap();
+            driver.seen = None;
+        }
+        let before = store.digests().unwrap();
+        driver.breaks = true;
+        let mut checked = store.check(stamp(n), &mut driver).unwrap();
+        let refused = match load {
+            true => checked.repeat(receipt).map(Some),
+            false => checked.grade(receipt),
+        };
+        assert!(matches!(refused, Err(Error::Refused(Refusal::Driver))));
+        assert_eq!(store.digests().unwrap(), before);
+        (driver.breaks, driver.broken) = (false, false);
+    }
+    assert_eq!(store.disturbed().unwrap(), [(receipt.clone(), 1)]);
+    let mut checked = store.check(stamp(6), &mut driver).unwrap();
+    let grade = checked.repeat(receipt).unwrap();
+    assert_eq!(grade.record()["outcome"]["status"], "pass");
+}
+
+#[test]
+fn a_journal_of_version_2_still_works_but_repeats_nothing() {
+    let mut driver = Script::new();
+    let plan = driver.plan();
+    let dir = stored(&plan, 3);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    let setup = store.run.digest().to_owned();
+    drop(store);
+    let path = dir.0.join(NAME);
+    fs::write(&path, []).unwrap();
+    let db = storage::connect(&path).unwrap();
+    db.execute_batch(V2).unwrap();
+    db.execute("INSERT INTO run VALUES(1,?)", [setup]).unwrap();
+    drop(db);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    let receipts = store.receipts().unwrap();
+    driver.seen = Some(BUSY);
+    let mut checked = store.check(stamp(4), &mut driver).unwrap();
+    for receipt in &receipts {
+        checked.grade(receipt).unwrap();
+    }
+    assert!(store.disturbed().unwrap().is_empty());
+    let mut checked = store.check(stamp(5), &mut driver).unwrap();
+    assert!(checked.repeat(&receipts[1]).is_err());
+    let first = store.digests().unwrap().remove(0);
+    assert!(store.reopen(&first).unwrap().outside().is_some());
+    require_open(&dir.0, &store.run).unwrap();
+    store.close(None).unwrap();
+    assert!(require_open(&dir.0, &store.run).is_err());
+    driver.seen = None;
+    let mut checked = store.check(stamp(6), &mut driver).unwrap();
+    checked.regrade(&first).unwrap();
+}
+
+#[test]
+fn journal_reopens_original_and_regrade_with_distinct_project_pins() {
+    let fixture = Fixture::load();
+    let mut driver = Script::new();
     let draft = fixture.propose(request(), &mut driver).unwrap();
     let id = draft.digest().to_owned();
     let plan = draft.lock(&id).unwrap();
@@ -974,7 +1267,7 @@ fn journal_reopens_original_and_regrade_with_distinct_project_pins() {
         .unwrap()
         .unwrap();
     assert_eq!(first.record()["verifier_digest"], driver.identity());
-    driver.0.limits.timeout_seconds += 1;
+    driver.pin.limits.timeout_seconds += 1;
     let next = store
         .check(stamp(5), &mut driver)
         .unwrap()

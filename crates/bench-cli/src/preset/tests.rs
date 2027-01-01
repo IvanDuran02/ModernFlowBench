@@ -41,7 +41,7 @@ fn faults(change: impl FnOnce(&mut Value)) -> Vec<&'static str> {
 fn a_person_learns_of_every_wrong_field_at_once() {
     assert_eq!(faults(|_| ()), Vec::<&str>::new());
     type Row = (&'static str, Value, &'static str);
-    let table: [Row; 41] = [
+    let table: [Row; 46] = [
         ("/format", json!("agent-preset-2"), "format"),
         ("/harness", json!("codex"), "format"),
         ("/program", json!("opencode"), "program"),
@@ -55,6 +55,12 @@ fn a_person_learns_of_every_wrong_field_at_once() {
         ("/effort", json!("very high"), "format"),
         ("/output_tokens", json!(0), "output_tokens"),
         ("/output_tokens", json!(1_u64 << 32), "format"),
+        // No room for anything but the answer.
+        ("/context_tokens", json!(32_000), "context_tokens"),
+        ("/context_tokens", json!(0), "context_tokens"),
+        ("/context_tokens", json!(1_200_001), "context_tokens"),
+        ("/context_tokens", json!(1_u64 << 32), "format"),
+        ("/context_tokens", Value::Null, "format"),
         ("/subscription/provider", json!(""), "provider"),
         ("/subscription/account", json!("a\nb"), "account"),
         ("/subscription/account", json!(" a"), "account"),
@@ -133,6 +139,8 @@ fn a_person_learns_of_every_wrong_field_at_once() {
     for name in ["effort", "limits", "max_retries", "output_tokens"] {
         assert_eq!(without(name), ["format"], "{name}");
     }
+    // The advice for this line says where to find the number.
+    assert_eq!(without("context_tokens"), ["context_tokens"]);
     let mut unsaid = example();
     unsaid.as_object_mut().unwrap().remove("effort");
     let unsaid = Preset::read(unsaid.to_string().as_bytes()).unwrap_err();
@@ -180,6 +188,7 @@ fn the_program_gets_the_exact_name_and_limit() {
     assert_ne!(exact, other);
     assert_ne!(exact, settings(|agent| agent.output_tokens = 1000).1);
     assert_ne!(exact, settings(|agent| agent.effort = None).1);
+    assert_ne!(exact, settings(|a| a.context_tokens = Some(200_001)).1);
 }
 
 #[test]
@@ -212,6 +221,18 @@ fn a_plan_belongs_to_the_file_it_was_made_with() {
         inference: Some(Quota::calls(40)),
     };
     assert_eq!(agent.limits(), limits);
+}
+
+/// Its run is finished with the version that started it.
+#[test]
+fn an_agent_of_an_earlier_version_can_be_read_but_not_started() {
+    let mut old = example();
+    old.as_object_mut().unwrap().remove("context_tokens");
+    let agent: Preset = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(agent.faults(), Vec::<&str>::new());
+    assert_eq!(json!(agent), old);
+    let started = agent.open(|_, _, _, _| panic!("started")).err();
+    assert_eq!(started, Some(Refusal::Config("installed settings").into()));
 }
 
 /// Without the exact name a plan cannot tell another model, but it still works.

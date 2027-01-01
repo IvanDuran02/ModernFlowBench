@@ -2,7 +2,7 @@
 //! project runs here, so nothing is asked. [`check`] tries them.
 pub mod answer;
 pub mod check;
-use super::packages::{Held, Problem};
+use super::packages::{Again, Held, Problem};
 use crate::{
     preflight::{self, Snapshot},
     prepare::{self, Error},
@@ -41,8 +41,10 @@ pub enum Stop {
     Inside,
     /// Nothing can grade this environment yet.
     Ungradable,
-    /// The registry packages of the project that this inventory names.
-    Packages(Problem, String),
+    /// The registry packages of the project, and what makes them available.
+    Packages(Problem, Box<Again>),
+    /// The verifier cannot unpack the registry packages.
+    Archives(Problem),
     /// The preparation does not fit, and what to do about it. Not private.
     Environment(&'static str),
     Faults(Vec<Fault>),
@@ -134,8 +136,9 @@ fn examine(
     pin: &Verification,
 ) -> Result<Preparation, Stop> {
     let archives = held.archives(state, &source.record, &project.tree);
-    let archives =
-        archives.map_err(|problem| Stop::Packages(problem, source.inventory.id.clone()))?;
+    let (id, Record { recipe, limits, .. }) = (&source.inventory.id, &source.record);
+    let again = || Again::new(id, recipe, source.toolchain.clone(), limits.clone());
+    let archives = archives.map_err(|problem| Stop::Packages(problem, Box::new(again())))?;
     let parts = prepare::preparation(source.record.clone(), None, archives, project);
     let parts = parts.map_err(|_| Stop::Ungradable)?;
     let found = authored.examine(project.tree.clone(), parts.clone(), pin);

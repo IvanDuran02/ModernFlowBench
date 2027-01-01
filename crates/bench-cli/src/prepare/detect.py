@@ -88,15 +88,18 @@ def rust():
         targets.append("lib:" + lib.get("name", name))
         library = False
     targets += ["bin:" + b for b in sorted(programs(manifest, package))]
+    # Cargo builds a library under its name without hyphens. Both names are right.
+    plain = lambda t: t.replace("-", "_") if t and t.startswith("lib:") else t
+    named = [t for t in targets if plain(t) == plain(target)]
     if not targets:
         ask("rust_target", entry, "a build target", "Select a library or declare a [[bin]] program.")
     elif target is None and library:
         ask("rust_target", targets, "a supported library",
             "The library's type or path is not supported. Choose a program to continue without it.")
-    elif target not in targets and (target is not None or len(targets) > 1):
+    elif not named and (target is not None or len(targets) > 1):
         ask("rust_target", targets, "one target", "Choose a library or program.")
     else:
-        chosen = target or targets[0]
+        chosen = (named or targets)[0]
         if not re.fullmatch(r"(lib|bin):[a-zA-Z0-9_][a-zA-Z0-9_-]{0,127}", chosen):
             raise ValueError()
         result["target"] = chosen

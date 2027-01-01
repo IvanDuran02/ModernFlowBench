@@ -13,7 +13,9 @@ use crate::{
         suite,
     },
 };
-use modernflowbench_core::suite::{File as Content, Observation, Query, fixture::cargo_lock};
+use modernflowbench_core::suite::{
+    File as Content, Observation, Outside, Query, fixture::cargo_lock,
+};
 use serde_json::Value;
 use std::{cell::Cell, collections::BTreeMap, fs};
 
@@ -158,6 +160,13 @@ pub(in crate::workflow) struct Fake {
     pub strict: bool,
     /// Whether it held in each call.
     pub stricts: Vec<bool>,
+    /// What other programs do during the next grades.
+    pub outside: Vec<Option<Outside>>,
+    /// Happens during the next grade.
+    pub during: Option<Box<dyn FnOnce()>>,
+    /// How long the next observations of these bodies take.
+    times: Vec<(&'static str, Slowest)>,
+    took: Slowest,
 }
 
 fn cost(source: &str, n: usize) -> Option<usize> {
@@ -199,6 +208,12 @@ impl Judge for Fake {
     }
 }
 
+impl Timed for Fake {
+    fn slowest(&self) -> Slowest {
+        self.took
+    }
+}
+
 impl Driver for Fake {
     fn identity(&self) -> String {
         if CHANGED.get() || self.changed.is_some_and(|call| self.calls > call) {
@@ -215,7 +230,22 @@ impl Driver for Fake {
         if self.lost.is_some_and(|call| self.calls >= call) {
             return Observation::Lost;
         }
+        if !self.strict {
+            if let Some(action) = self.during.take() {
+                action();
+            }
+            if !self.outside.is_empty()
+                && let Some(what) = self.outside.remove(0)
+            {
+                return Observation::Outside(what);
+            }
+        }
         let source = std::str::from_utf8(tree.files()["src/lib.rs"].bytes()).unwrap();
+        let next = self
+            .times
+            .iter()
+            .position(|(body, _)| source.contains(body));
+        self.took = next.map(|n| self.times.remove(n).1).unwrap_or_default();
         if cost(source, 1).is_none() {
             return Observation::Broken;
         }
@@ -487,6 +517,110 @@ fn only_what_the_verifier_showed_gets_into_a_suite() {
     assert_eq!(lab.saved(), before);
     // The same yes is enough for the next try.
     assert!(lab.review(&selection, None).is_ok());
+}
+
+#[test]
+fn a_correct_edit_warns_about_a_tight_limit_and_the_evidence_stays_the_same() {
+    let Some(lab) = Lab::new() else { return };
+    let selection = lab.save(&example(), &[1, 2]);
+    let check = lab.allowed(&selection);
+    let limits = (
+        check.value.pin.limits.timeout_seconds,
+        check.value.pin.question_timeout_seconds,
+    );
+    assert_eq!(limits, (30, 2));
+    let took = |build, tests, question| Slowest {
+        build,
+        tests,
+        question,
+    };
+    const REFERENCE: &str = "(n - n / 10) * 7\n";
+    const ALTERNATIVE: &str = "(n / 10 * 9 + n % 10) * 7";
+    let with = |times: &[(&'static str, Slowest)]| {
+        let mut fake = Fake {
+            times: times.to_vec(),
+            ..Fake::default()
+        };
+        let shown = lab.validate(&selection, &mut fake).unwrap();
+        assert!(fake.times.is_empty(), "{:?}", fake.times);
+        shown.tight.unwrap()
+    };
+    // A third is fine, and a wrong edit may take as long as it wants.
+    let quick = [
+        (REFERENCE, took(10_000, 10_000, 666)),
+        ("    n * 7\n", took(29_000, 29_000, 1999)),
+        ("if n == 10 { 63 }", took(29_000, 29_000, 1999)),
+    ];
+    assert_eq!(with(&quick), []);
+    // Every kind is seen, in both correct edits and in each of their two runs.
+    let slow = [
+        (REFERENCE, took(10_001, 1, 1)),
+        (REFERENCE, took(9000, 12_625, 1)),
+        (ALTERNATIVE, took(1, 1, 1)),
+        (ALTERNATIVE, took(1, 1, 667)),
+    ];
+    let rows = with(&slow);
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let case = (&*row.candidate_id, &*row.task);
+            let limits = (row.limit_seconds, row.better_seconds);
+            (case, row.kind, row.took_ms, limits)
+        })
+        .collect();
+    let case = (&*candidate(&selection.set, 1), "free_tenth");
+    let expected = [
+        (case, "build", 10_001, (30, 31)),
+        (case, "tests", 12_625, (30, 38)),
+        (case, "question", 667, (2, 3)),
+    ];
+    assert_eq!(rows, expected);
+    // Three times as long would be more than any file can ask for.
+    let rows = with(&[(REFERENCE, took(1_200_001, 1, 1))]);
+    assert_eq!((rows.len(), rows[0].better_seconds), (1, 3600));
+
+    let stamp = Stamp {
+        namespace: selection.set.clone(),
+        created_ms: 1,
+    };
+    let digest = |times: &[(&'static str, Slowest)]| {
+        let mut fake = Fake {
+            pin: Some(check.value.pin.clone()),
+            times: times.to_vec(),
+            ..Fake::default()
+        };
+        let (suite, times) = check.value.attempt(&stamp, &mut fake).unwrap();
+        (suite.digest().to_owned(), times)
+    };
+    let (quick, slow) = (digest(&quick), digest(&slow));
+    assert!(quick.1 != slow.1);
+    assert_eq!(quick.0, slow.0);
+}
+
+#[test]
+fn a_slow_question_of_another_case_warns_nobody() {
+    let Some(lab) = Lab::new() else { return };
+    // The second task goes on where the first one ends.
+    let mut cases = example();
+    cases["cases"][1]["partial"] = cases["cases"][0]["reference"].clone();
+    let selection = lab.save(&cases, &[1, 2]);
+    let question = |question| Slowest {
+        question,
+        ..Slowest::default()
+    };
+    // Each case looks at each of its edits twice.
+    for (first, second, kept) in [(1, 1999, vec![]), (1999, 1, vec!["free_tenth"])] {
+        let times = [first, first, second, second];
+        let mut fake = Fake {
+            times: times.map(|ms| ("(n - n / 10) * 7\n", question(ms))).into(),
+            ..Fake::default()
+        };
+        let shown = lab.validate(&selection, &mut fake).unwrap();
+        assert_eq!((shown.eligible.len(), fake.times.len()), (2, 0));
+        let tight = shown.tight.unwrap();
+        let tasks: Vec<_> = tight.iter().map(|row| &*row.task).collect();
+        assert_eq!(tasks, kept);
+    }
 }
 
 #[test]

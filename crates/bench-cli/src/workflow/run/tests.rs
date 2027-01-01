@@ -1,3 +1,4 @@
+mod again;
 mod lost;
 mod other;
 mod power;
@@ -50,6 +51,9 @@ struct Bench {
     free: RefCell<Vec<u64>>,
     /// The same for the disk that only the unpacked packages use.
     elsewhere: RefCell<Vec<u64>>,
+    /// Whether other programs keep the processors busy. Then it is quiet. Each
+    /// look takes a second.
+    crowded: RefCell<Vec<Option<bool>>>,
     waits: Cell<usize>,
     /// What one look at the memory takes, and what happens at the first.
     pace: Cell<i64>,
@@ -257,6 +261,8 @@ impl Visit {
             }
             Event::Graded(n) => format!("graded {n}"),
             Event::Room(pool) => format!("{pool:?}"),
+            Event::Repeats => "repeats".into(),
+            Event::Crowded(seconds) => format!("crowded {seconds}"),
             Event::Wait(Wait::Pause(_)) => "pause".into(),
             Event::Wait(Wait::Bill(_)) => "bill".into(),
             Event::Paid => "paid".into(),
@@ -325,6 +331,15 @@ impl Machine for Bench {
             files: 1 << 40,
         })
     }
+    fn crowded(&self) -> Option<bool> {
+        self.late.set(self.late.get() + 1000);
+        let mut looks = self.crowded.borrow_mut();
+        if looks.is_empty() {
+            Some(false)
+        } else {
+            looks.remove(0)
+        }
+    }
     fn now(&self) -> i64 {
         boot_ms() + self.late.get()
     }
@@ -384,6 +399,7 @@ impl Bench {
             visible: names().into(),
             free: RefCell::default(),
             elsewhere: RefCell::default(),
+            crowded: RefCell::default(),
             waits: Cell::default(),
             pace: Cell::new(1000),
             waited: RefCell::default(),
@@ -412,11 +428,7 @@ impl Bench {
     /// After the attempt at this place there is too little memory for its
     /// grade, and somebody stops.
     fn stop_before_grade(&self, place: usize, visit: &Visit) {
-        // Two looks at the start, then one each for the verifier, the controls
-        // and the launch. Each other place needs three.
-        let mut looks = vec![MUCH; 5 + 3 * (place - 1)];
-        looks.push(LITTLE);
-        self.room(&looks);
+        self.room(&[until(place), vec![LITTLE]].concat());
         let cancel = visit.cancel.clone();
         let stop = move || cancel.store(true, Ordering::Relaxed);
         self.waited.replace(Some(Box::new(stop)));
@@ -468,6 +480,13 @@ impl Bench {
             },
         )
     }
+}
+
+/// Looks at the memory until the attempt at this place has ended. Two are at the
+/// start and two before the sign-in, then one each for the verifier, the
+/// controls and the launch. Each other place needs three.
+fn until(place: usize) -> Vec<u64> {
+    vec![MUCH; 7 + 3 * (place - 1)]
 }
 
 fn places(progress: Option<Progress>) -> (usize, usize) {
@@ -1028,7 +1047,7 @@ fn a_changed_tool_grades_and_launches_nothing() {
     let tool = fs::read(&cargo).unwrap();
     // The controls and the first grade pass. Then a tool is another one, after
     // the second trial and before its grade.
-    bench.room(&[MUCH, MUCH, MUCH, MUCH, MUCH, MUCH, MUCH, MUCH, LITTLE]);
+    bench.room(&[until(2), vec![LITTLE]].concat());
     let file = cargo.clone();
     let update = move || {
         CHANGED.set(true);
@@ -1066,6 +1085,39 @@ fn counts_that_nobody_can_read_are_unknown() {
         assert_eq!((shown.halt, shown.places), (Some(Halt::Storage), 6));
         assert_eq!(shown.progress, None);
     }
+
+    // Nor does anybody begin with new grades if the old ones are gone.
+    let Some(bench) = begun() else { return };
+    let grades = bench.dir().join("grades.sqlite3");
+    let old = fs::read(&grades).unwrap();
+    for left in [None, Some("")] {
+        match left {
+            None => fs::remove_file(&grades).unwrap(),
+            Some(text) => {
+                fs::write(&grades, text).unwrap();
+                fs::set_permissions(&grades, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        for how in [How::First, How::Again] {
+            let shown = bench.go(how, &mut Visit::alone()).unwrap();
+            assert_eq!((shown.halt, shown.progress), (Some(Halt::Storage), None));
+        }
+        assert_eq!(fs::read(&grades).ok(), left.map(|_| vec![]));
+    }
+
+    // Another command holds them for too long.
+    fs::write(&grades, old).unwrap();
+    fs::set_permissions(&grades, fs::Permissions::from_mode(0o600)).unwrap();
+    let held = crate::broker::storage::lock(&bench.dir()).unwrap();
+    HASTE.set(Some(2));
+    for how in [How::First, How::Again] {
+        let shown = bench.go(how, &mut Visit::alone()).unwrap();
+        assert_eq!((shown.halt, shown.progress), (Some(Halt::Busy), None));
+    }
+    drop(held);
+    HASTE.set(None);
+    let shown = bench.go(How::First, &mut Visit::alone()).unwrap();
+    assert_eq!(places(shown.progress), (1, 1));
 }
 
 #[test]
@@ -1086,7 +1138,7 @@ fn a_launch_waits_for_room_and_a_long_wait_repeats_the_controls() {
     for (pace, long) in [(1000, false), (30 * 60 * 1000, true)] {
         let Some(bench) = Bench::new() else { return };
         // The second launch waits twice.
-        bench.room(&[&[MUCH; 7][..], &[LITTLE, LITTLE, MUCH]].concat());
+        bench.room(&[&[MUCH; 9][..], &[LITTLE, LITTLE, MUCH]].concat());
         bench.pace.set(pace);
         let mut visit = Visit::saying(true);
         let shown = bench.go(How::First, &mut visit).unwrap();
@@ -1170,13 +1222,15 @@ Runs       6, each for up to 15 min and 40 calls to the model
 Repeats    If a reply breaks off, the same request is sent again, at most twice in
            a row and 10 times in each run. Both the broken call and the new one can
            use up allowance or cost extra.
+Grades     If other programs on this computer get in the way, a result is graded again
+           after the last run. No result is graded more than 3 times, for any arm.
 At most    600 calls in 3 h, plus the checks
 Costs      You declare this as a subscription. It can still cost extra, for example
            when the included usage is used up. This program cannot prevent that.
 Connection A stand-in that costs nothing.
 Sandbox    The agent has no network of its own and no access to your home folder.
            Its edits are built and tested without network as well.
-Meanwhile  Do not update the system or its tools before all runs have ended.
+Meanwhile  Do not update the system or its tools before the run is closed.
            Ctrl+C stops it. What an agent at work did is then lost, but its run counts.
 Keeps      Edits, answers and grades in private state, and this permission.",
         program.display()

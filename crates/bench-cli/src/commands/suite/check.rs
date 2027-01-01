@@ -10,7 +10,7 @@ use modernflowbench::{
         suite::{
             Stop,
             answer::{self, failed},
-            check::{Eligible, Rejected, Selection, Shown, freeze, review, time, validate},
+            check::{Rejected, Selection, Shown, freeze, review, time, validate},
         },
     },
 };
@@ -114,11 +114,6 @@ fn stage(error: &stages::Error, freezing: bool) -> Problem {
     }
 }
 
-fn rows(result: &mut Value, rejected: &[Rejected]) {
-    let row = |row: &Rejected| json!({"candidate_id":row.candidate_id,"reason":row.reason});
-    result["rejected"] = rejected.iter().map(row).collect();
-}
-
 /// Only the author's own terminal shows names. JSON has the IDs already.
 fn left(list: &[Rejected], request: &Request) -> Option<String> {
     let shown = !request.json && !list.is_empty();
@@ -129,7 +124,7 @@ fn left(list: &[Rejected], request: &Request) -> Option<String> {
 fn problem(stop: &Stop, request: &Request, result: &mut Value) -> Problem {
     match stop {
         Stop::NoneEligible(list) | Stop::Lost(list) => {
-            rows(result, list);
+            answer::rows(result, list);
             if let Some(text) = left(list, request) {
                 eprintln!("{text}\n");
             }
@@ -145,9 +140,10 @@ fn problem(stop: &Stop, request: &Request, result: &mut Value) -> Problem {
             let part = name.strip_prefix("/tools/");
             eprintln!("Changed     {}\n", shown(part.unwrap_or(name)));
         }
+        Stop::Archives(packages) => crate::commands::archives(packages, request.attended, 12),
         _ => {}
     }
-    super::lost(stop, request.json);
+    super::lost(stop, request.attended, request.json);
     let freezing = matches!(request.step, Step::Freeze(..));
     let problem = match stop {
         Stop::Stage(error) => stage(error, freezing),
@@ -187,7 +183,7 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
                 .iter()
                 .map(|case| &case.validation_id)
                 .collect();
-            list(result, &shown);
+            answer::list(result, &shown);
             result["next"] = json!(["freeze_suite"]);
             let text = answer::result(&shown, request.private);
             Ok((
@@ -198,7 +194,7 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
         Step::Freeze(validation, chosen) => {
             let frozen = freeze(&state, validation, chosen);
             let (id, shown) = frozen.map_err(|stop| problem(&stop, request, result))?;
-            list(result, &shown);
+            answer::list(result, &shown);
             result["refs"]["suite_id"] = json!(id);
             let text = answer::result(&shown, request.private);
             Ok((
@@ -221,22 +217,6 @@ fn check(state: &Path, selection: &Selection, attended: bool) -> Result<Shown, S
         eprintln!("Checking, at most {builds} builds in {} …", time(seconds));
     }
     validate(state, check)
-}
-
-/// Every selected case with its result. None of these fields is private.
-fn list(result: &mut Value, shown: &Shown) {
-    let row = |case: &Eligible| {
-        json!({"candidate_id":case.candidate_id,"validation_id":case.validation_id,
-            "regression":case.regression})
-    };
-    result["cases"] = shown.eligible.iter().map(row).collect();
-    rows(result, &shown.rejected);
-    let ids: Vec<_> = shown
-        .eligible
-        .iter()
-        .map(|case| &case.validation_id)
-        .collect();
-    result["refs"] = json!({"environment_id":shown.environment_id,"validation_ids":ids});
 }
 
 #[cfg(test)]

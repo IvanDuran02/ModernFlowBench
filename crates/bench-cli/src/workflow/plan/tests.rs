@@ -33,7 +33,7 @@ pub(in crate::workflow) struct Desk {
 }
 
 pub(in crate::workflow) fn install(agent: &Preset) -> trial::Result<Installed> {
-    agent.open(Installed::inspect)
+    agent.open(Installed::like_opencode)
 }
 
 impl Desk {
@@ -156,6 +156,8 @@ Setup      readme (documentation) only in ordinary and current
 Not known  the exact release of the model
 Agent      OpenCode at {}, fixed by checksum
 Model      example/Model-1.5, effort high, up to 32000 tokens per answer
+           It can hold 200000 tokens. Close to that OpenCode asks for a summary of
+           the conversation and goes on with it. That counts as a call.
 Provider   \"Example Provider\", account personal
            https://models.example.com/v1
            You declare this as a subscription. It can still cost extra, for example

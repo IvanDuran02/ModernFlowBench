@@ -156,7 +156,7 @@ fn a_grade_does_not_wait_for_an_account_that_has_ended() {
     };
     bench.opened.replace(Some(Box::new(crash)));
     let (shown, _) = self::visit(&bench, &go, How::First);
-    assert_eq!((places(shown.progress), go.asked.get()), ((0, 0), 2));
+    assert_eq!((places(shown.progress), go.asked.get()), ((1, 0), 2));
     bench.opened.replace(None);
     go.sent();
     let (shown, visit) = self::visit(&bench, &go, How::Again);
@@ -246,6 +246,36 @@ fn a_reply_without_a_bill_stops_and_names_the_field() {
     let (shown, _) = visit(&bench, &go, How::Again);
     assert_eq!((shown.halt, chats(&go)), (stuck(why), 1));
     assert_eq!(places(shown.progress), (2, 2));
+}
+
+/// As for a conversation that no longer fits. Nobody knows whether that was
+/// paid, so the run stops, and for no arm this is a result.
+#[test]
+fn a_request_that_go_rejects_stops_every_arm_alike() {
+    let Some(bench) = bench() else { return };
+    let go = Go::new();
+    let error = json!({"type":"error","error":{"type":"invalid_request_error"}});
+    let why = "refused, because the provider does not accept the request (status 400, invalid_request_error)";
+    // Each plan has its own order. Five of six places have every arm.
+    for place in 1..=5 {
+        go.chat(&[status(400, &error)]);
+        let how = if place == 1 { How::First } else { How::Again };
+        let (shown, _) = visit(&bench, &go, how);
+        assert_eq!((shown.halt, chats(&go)), (stuck(why), 1));
+        assert_eq!(places(shown.progress), (place, place));
+    }
+    let mut arms = BTreeSet::new();
+    for compared in ["bare", "current"] {
+        let report = json!(read(&bench, Some(compared)));
+        let rows = report["places"].as_array().unwrap().iter();
+        for row in rows.filter(|row| row["attempts"] != json!([])) {
+            arms.insert(row["arm"].to_string());
+            assert_eq!(row["status"], "invalid", "{row}");
+            assert_eq!(row["reason"], "uncertain");
+            assert_eq!(row["attempts"][0]["end"], "unsettled");
+        }
+    }
+    assert_eq!(arms.len(), 3);
 }
 
 #[test]

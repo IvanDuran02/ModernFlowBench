@@ -138,6 +138,14 @@ pub(super) fn screen(selection: &Selection, inputs: &Inputs, draft: &Draft) -> S
         shown(&agent.model),
         agent.output_tokens
     ));
+    if let Some(tokens) = agent.context_tokens {
+        lines.push(format!(
+            "{INDENT}It can hold {tokens} tokens. Close to that OpenCode asks for a summary of"
+        ));
+        lines.push(format!(
+            "{INDENT}the conversation and goes on with it. That counts as a call."
+        ));
+    }
     let route = &agent.subscription;
     lines.push(format!(
         "Provider   {}, account {}",

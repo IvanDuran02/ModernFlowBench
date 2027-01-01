@@ -37,12 +37,13 @@
     },
     "agent": {
       "type":"object","additionalProperties":false,
-      "required":["harness_id","harness_version","harness_version_source","model","effort","provider","account","quota_unit"],
+      "required":["harness_id","harness_version","harness_version_source","model","effort","context_tokens","provider","account","quota_unit"],
       "properties":{
         "harness_id": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
         "harness_version": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
         "model": {"type":"string","minLength":1,"maxLength":256},
         "effort": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
+        "context_tokens": {"type":["integer","null"],"minimum":2,"maximum":1200000},
         "provider": {"type":"string","minLength":1,"maxLength":64},
         "account": {"type":"string","minLength":1,"maxLength":64},
         "harness_version_source": {"enum":[null,"approved_build"]},
@@ -74,12 +75,20 @@
         "p95": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/p95"},
         "paired": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/paired"},
         "final_checks": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/final_checks"},
-        "provider": {"$ref":"#/$defs/usage"}
+        "provider": {"$ref":"#/$defs/usage"},
+        "grading": {
+          "type":"object","additionalProperties":false,
+          "required":["graded_again","without_verdict"],
+          "properties":{
+            "graded_again": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
+            "without_verdict": {"$ref":"urn:mfb:private-report:1#/$defs/uint"}
+          }
+        }
       }
     },
     "place": {
       "type":"object","additionalProperties":false,
-      "required":["position","task","weight","round","arm","status","reason","regression","drift","elapsed","cost_usd_micros","attempts","tokens"],
+      "required":["position","task","weight","round","arm","status","reason","regression","drift","elapsed","cost_usd_micros","attempts","tokens","provisional"],
       "properties":{
         "position": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/position"},
         "task": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/task"},
@@ -93,7 +102,8 @@
         "elapsed": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/elapsed"},
         "cost_usd_micros": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/cost_usd_micros"},
         "attempts": {"type":"array","items":{"$ref":"#/$defs/attempt"},"minItems":0,"maxItems":2},
-        "tokens": {"$ref":"#/$defs/tokens"}
+        "tokens": {"$ref":"#/$defs/tokens"},
+        "provisional": {"type":"boolean"}
       },
       "oneOf":[{"properties":{"status":{"enum":["unrun","not_run_yet"]},"attempts":{"maxItems":0}}},{"properties":{"status":{"enum":["pass","fail","invalid"]},"attempts":{"minItems":1}}}]
     },
@@ -110,18 +120,27 @@
         "cargo_manifests_reason": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/cargo_manifests_reason"},
         "activity": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/activity"},
         "activity_reason": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/activity_reason"},
-        "provider": {"$ref":"#/$defs/provider"}
+        "provider": {"$ref":"#/$defs/provider"},
+        "grading": {
+          "type":"object","additionalProperties":false,
+          "required":["grades","disturbed_by"],
+          "properties":{
+            "grades": {"type":"integer","minimum":1,"maximum":3},
+            "disturbed_by": {"enum":[null,"processors","memory"]}
+          }
+        }
       },
       "oneOf":[{"properties":{"activity":{"type":"null"},"activity_reason":{"enum":["not_recorded"]}}},{"properties":{"activity":{"$ref":"urn:mfb:private-report:1#/$defs/activity"},"activity_reason":{"type":"null"}}}]
     },
     "provider": {
       "type":"object","additionalProperties":false,
-      "required":["elapsed","gap_ms","waiting_ms","quota_units","limit","calls","models","unnamed_calls"],
+      "required":["elapsed","gap_ms","waiting_ms","quota_units","summary_calls","limit","calls","models","unnamed_calls"],
       "properties":{
         "elapsed": {"$ref":"urn:mfb:private-report:1#/$defs/elapsed"},
         "gap_ms": {"$ref":"#/$defs/measure"},
         "waiting_ms": {"$ref":"#/$defs/measure"},
         "quota_units": {"$ref":"#/$defs/measure"},
+        "summary_calls": {"$ref":"#/$defs/measure"},
         "limit": {"enum":[null,"rate","allowance"]},
         "calls": {"$ref":"#/$defs/calls"},
         "models": {"type":"array","items":{"$ref":"#/$defs/model"},"maxItems":44096},
@@ -130,11 +149,12 @@
     },
     "usage": {
       "type":"object","additionalProperties":false,
-      "required":["second_attempts","waiting_ms","quota_units","input_tokens","cached_input_tokens","output_tokens","reasoning_tokens","calls","models","unnamed_calls"],
+      "required":["second_attempts","waiting_ms","quota_units","summary_calls","input_tokens","cached_input_tokens","output_tokens","reasoning_tokens","calls","models","unnamed_calls"],
       "properties":{
         "second_attempts": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
         "waiting_ms": {"$ref":"#/$defs/measure"},
         "quota_units": {"$ref":"#/$defs/measure"},
+        "summary_calls": {"$ref":"#/$defs/measure"},
         "input_tokens": {"$ref":"#/$defs/measure"},
         "cached_input_tokens": {"$ref":"#/$defs/measure"},
         "output_tokens": {"$ref":"#/$defs/measure"},

@@ -94,6 +94,46 @@ fn every_control_fails_exactly_the_hand_written_checks() {
 }
 
 #[test]
+fn only_the_edits_that_a_case_has_to_accept_are_solutions() {
+    let f = Fixture::load();
+    let base = f.tree().unwrap();
+    let edited = |case: &Value, id: &str| {
+        let mut files = base.files().clone();
+        for (path, file) in case["solutions"][id].as_object().unwrap() {
+            let data = file["data"].as_str().unwrap();
+            let file = File::new(file["exec"] == true, data.as_bytes());
+            files.insert(path.clone(), file);
+        }
+        Tree::new(files).unwrap().digest().to_owned()
+    };
+    let suite = f.suite(&mut Parcel).unwrap();
+    let left = suite.rejected().iter().map(|row| &*row.candidate_id);
+    let left: Vec<_> = left.collect();
+    assert_eq!(left, ["candidate_settled"]);
+    let cases = f.0["cases"].as_array().unwrap().iter().map(|case| {
+        let id = case["candidate"]["candidate_id"].as_str().unwrap();
+        let edits = ["reference", "alternative"].map(|id| edited(case, id));
+        (id, edits.to_vec())
+    });
+    let cases = cases.filter(|(id, _)| !left.contains(id));
+    // A suite has its cases in the order of their tasks.
+    let found = suite.solutions().map(|(id, _, edits)| (id, edits));
+    assert_eq!(found.collect::<BTreeMap<_, _>>(), cases.collect());
+    for (id, questions, _) in suite.solutions() {
+        let cases = f.0["cases"].as_array().unwrap();
+        let case = cases
+            .iter()
+            .find(|case| case["candidate"]["candidate_id"] == *id);
+        let checks = case.unwrap()["oracle"]["checks"].as_array().unwrap();
+        let checks = checks
+            .iter()
+            .map(|check| [&check["check_id"], &check["input"]]);
+        let questions = questions.iter().map(|query| [query.check_id, query.input]);
+        assert!(questions.eq(checks.map(|row| row.map(|text| text.as_str().unwrap()))));
+    }
+}
+
+#[test]
 fn python_and_rust_agree_on_candidate_digests() {
     let fixture = Fixture::load();
     let pinned = fixture.0["cases"].as_array().unwrap().iter();
@@ -429,6 +469,22 @@ fn an_observation_with_a_reason_needs_its_own_format_and_evidence() {
         assert!(!load(&[one(seen.clone())], true), "{seen}");
         assert!(!load(&[one(seen.clone())], false), "{seen}");
     }
+}
+
+#[test]
+fn a_driver_without_an_identity_has_changed() {
+    /// One of its tools is no longer the approved one.
+    struct Gone;
+    impl Driver for Gone {
+        fn identity(&self) -> String {
+            String::new()
+        }
+        fn observe(&mut self, _: &Tree, _: &[Query<'_>], _: u64) -> Observation {
+            panic!("nothing runs with it")
+        }
+    }
+    let refused = Fixture::load().environment(&mut Gone).err();
+    assert_eq!(refused, Some(Refusal::Driver));
 }
 
 #[test]

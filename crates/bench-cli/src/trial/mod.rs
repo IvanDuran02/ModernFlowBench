@@ -63,6 +63,7 @@ pub use journal::{
     computer::{Computer, Noted},
 };
 pub(crate) use pooled::demand;
+pub(crate) use wire::MAX_REQUEST;
 
 /// Memory that a worker needs at least, besides its own file and those of its
 /// arm. The lab checks that this is enough for a script.
@@ -824,6 +825,7 @@ impl<'p> Runner<'p> {
             timing: Default::default(),
             on_wait: RefCell::new(on_wait),
             pending: None,
+            summary: None,
             operations: 0,
             remaining: self.plan.schedule().len()
                 - turn.cell
@@ -854,6 +856,8 @@ impl<'p> Runner<'p> {
         let watch = talk.watch;
         let absent = watch.absent();
         let pending = talk.pending;
+        // After a good summary OpenCode always asks for the next step.
+        let summarized = pending.is_none() && talk.summary == Some(true);
         let mut heard = talk.heard.into_inner().unwrap();
         self.point("answered")?;
         // Any other end knew of it already.
@@ -981,6 +985,9 @@ impl<'p> Runner<'p> {
                     _ if report.oom_kills.is_none() => other("may have lacked memory"),
                     (_, Some(126 | 127)) => other("may not have started"),
                     (_, Some(code)) if !own_exit(code) => other("ended by a signal"),
+                    (End::Exited, _) if summarized => {
+                        (end, "no answer after a summary of the conversation".into())
+                    }
                     _ => (end, detail),
                 };
                 (report.end, report.detail) = (end, Some(detail));
@@ -1178,6 +1185,9 @@ struct Talk<'a> {
     heard: Mutex<Heard>,
     /// Worker request number and cap until its reply has been delivered.
     pending: Option<(u64, u64)>,
+    /// Whether the last request asked for a summary of the conversation, if
+    /// this program's way of asking is known.
+    summary: Option<bool>,
     deadline: i64,
     /// A reply to a request that was sent in time may arrive until then.
     last_reply: i64,
@@ -1314,6 +1324,7 @@ impl Talk<'_> {
                 return Err((End::Refused, "too many requests".into()));
             }
             let input = harness::approved(self.program, self.plan, input)?;
+            self.summary = self.program.and_then(|agent| agent.summarizes(&input));
             self.pending = Some((number, cap));
             self.heard.get_mut().unwrap().after(number);
             let text = match self.infer(inference, number, &input)? {

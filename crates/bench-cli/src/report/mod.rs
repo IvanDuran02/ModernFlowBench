@@ -13,7 +13,7 @@ use modernflowbench_core::{
     Outcome,
     score::{Observation, Reducer},
     suite::{
-        CellRecord, End, Grade, Refusal, Sha, Trial,
+        CellRecord, End, Grade, Outside, Refusal, Sha, Trial,
         activity::{Activity, Reading, Summary},
     },
 };
@@ -71,13 +71,48 @@ struct Place {
     cost_usd_micros: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     tokens: Option<Tokens>,
+    /// The run can still grade this place again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provisional: Option<bool>,
     attempts: Vec<Attempt>,
+}
+
+/// What other programs on the computer did to the grades of an attempt. Nobody
+/// sees it while the run is open.
+#[derive(Serialize)]
+struct Grading {
+    /// The first one and its repeats.
+    grades: usize,
+    /// What they used up during the last one.
+    disturbed_by: Option<&'static str>,
+}
+
+/// The same for an arm, in attempts.
+#[derive(Serialize)]
+struct Disturbed {
+    graded_again: usize,
+    without_verdict: usize,
+}
+
+impl Disturbed {
+    /// `None` if nobody may know it.
+    fn new<'a>(places: impl Iterator<Item = &'a Place>) -> Option<Self> {
+        let attempts = places.flat_map(|place| &place.attempts);
+        let grading: Vec<_> = attempts.filter_map(|a| a.grading.as_ref()).collect();
+        let count = |what: fn(&Grading) -> bool| grading.iter().filter(|g| what(g)).count();
+        (!grading.is_empty()).then(|| Self {
+            graded_again: count(|g| g.grades > 1),
+            without_verdict: count(|g| g.disturbed_by.is_some()),
+        })
+    }
 }
 
 #[derive(Serialize)]
 struct Attempt {
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<Provider>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grading: Option<Grading>,
     end: End,
     operations: usize,
     build: Option<bool>,
@@ -216,6 +251,7 @@ fn details(trial: &Trial, grade: &Grade, activity: Option<Activity>) -> Result<A
         .collect::<Result<_>>()?;
     Ok(Attempt {
         provider: Provider::new(trial)?,
+        grading: None,
         end: trial.report().end,
         operations: trial.report().operations.len(),
         build: record["build"].as_bool(),
@@ -330,6 +366,10 @@ impl Report {
         if agent.is_some() != plan.subscription().is_some() {
             return Err(crate::trial::Error::Version);
         }
+        if agent.is_none() && !view.ungraded.is_empty() {
+            // The first format cannot mark them.
+            return Err(Refusal::Config("not graded yet").into());
+        }
         let review = plan.draft().review();
         let baseline = text(&review["primary"]["baseline"])?;
         let primary = text(&review["primary"]["treatment"])?;
@@ -359,10 +399,23 @@ impl Report {
         for (index, (place, cell)) in plan.schedule().iter().zip(&view.cells).enumerate() {
             let (task, weight) = tasks[&place.task_id];
             let verdict = &cell.record()["outcome"];
+            // Nobody has launched it.
             let pending = !view.sealed && cell.selected().is_none();
-            let mut attempts = Vec::new();
-            for (trial, grade, activity) in store.attempts(cell)? {
-                attempts.push(details(&trial, &grade, activity)?);
+            let (mut attempts, mut provisional) = (Vec::new(), false);
+            for found in view.attempts(cell)? {
+                provisional |= found.provisional;
+                let (grades, grade) = (found.grades, &found.grade);
+                let mut attempt = details(&found.trial, grade, found.activity)?;
+                if agent.is_some() && view.sealed && regrade.is_none() {
+                    attempt.grading = Some(Grading {
+                        grades,
+                        disturbed_by: grade.outside().map(|outside| match outside {
+                            Outside::Processors(_) => "processors",
+                            Outside::Memory => "memory",
+                        }),
+                    });
+                }
+                attempts.push(attempt);
             }
             rows.push(Place {
                 position: index + 1,
@@ -385,6 +438,7 @@ impl Report {
                 elapsed: Time::cell(cell),
                 cost_usd_micros: cell.record()["usage"]["cost_usd_micros"].clone(),
                 tokens: agent.map(|_| Tokens::cell(cell)).transpose()?,
+                provisional: agent.map(|_| provisional),
                 attempts,
             });
         }
@@ -398,6 +452,7 @@ impl Report {
         };
         for arm in &mut comparison.arms {
             arm.provider = usage(&places, &arm.name)?;
+            arm.grading = Disturbed::new(places.iter().filter(|p| p.arm == arm.name));
         }
         let other = match others.first() {
             Some(place) => usage(&others, &place.arm)?,

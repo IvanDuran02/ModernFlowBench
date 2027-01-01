@@ -331,6 +331,7 @@ fn nobody_waits_for_the_rest_of_a_line_that_cannot_count() {
             on_wait: RefCell::new(&mut quiet),
             remaining: 1,
             pending: Some((1, 3)),
+            summary: None,
             operations: 1,
             recorder: None,
         };

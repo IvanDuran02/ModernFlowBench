@@ -463,14 +463,15 @@ def subscription_run(bundle, setup, fixture):
     na, unknown = (dict(value=None, reason=r) for r in ("not_applicable", "unsupported"))
     tokens = ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens"]
     accepted = dict(outcome="accepted", model=known("model"), quota_units=known(1), input_tokens=known(8),
-                    output_tokens=known(4), reasoning_tokens=unknown, cached_input_tokens=unknown)
+                    output_tokens=known(4), reasoning_tokens=unknown, cached_input_tokens=unknown, summary=False)
     refused = dict(dict.fromkeys(tokens, na), outcome="refused", model=na, quota_units=known(0))
     calls = [[dict(refused, operation="a" * 64), dict(accepted, operation="b" * 64),
               dict(refused, operation="c" * 64)],
-             [dict(accepted, operation="d" * 64), dict(accepted, operation="e" * 64)]]
+             [dict(accepted, operation="d" * 64), dict(accepted, operation="e" * 64, summary=True)]]
     # The reply to the last request never got complete.
     lost = dict(value=None, reason="missing")
     early = dict(accepted, model=unknown, output_tokens=unknown)
+    del early["summary"]  # As in a record of an earlier version.
     late = dict(dict.fromkeys(tokens, lost), outcome="uncertain", model=lost, quota_units=lost)
     calls += [[dict(early, operation=a * 64), dict(late, operation=b * 64)] for a, b in ("34", "56", "89")]
     # The same request was sent again after its first reply broke off.
@@ -1102,7 +1103,8 @@ invalid = {
             dict(end="exited", exit_code=1), dict(end="out_of_memory", oom_kills=1),
             dict(end="protocol"), dict(end="refused")]),
         lambda d: d["calls"][1]["model"].update(value="bad model"),
-        lambda d: d["calls"][1]["output_tokens"].update(value=-1)],
+        lambda d: d["calls"][1]["output_tokens"].update(value=-1),
+        lambda d: d["calls"][1].update(summary=None), lambda d: d["calls"][1].update(summary=1)],
     "run-setup-2": [
         lambda d: d["setup"]["limits"].pop("inference"),
         lambda d: d["setup"]["limits"]["inference"].update(requests=10001),

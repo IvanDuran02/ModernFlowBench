@@ -373,6 +373,7 @@ impl Talk<'_> {
                 .try_into()
                 .map_err(|_| (End::Interrupted, "bad operation".into()))?;
             let mut call = ProviderCall::unreported(op, outcome, units);
+            call.summary = self.summary;
             // Whatever happens to this reply from here on, the work is done.
             if outcome == CallOutcome::Accepted
                 && let Some(agent) = self.program

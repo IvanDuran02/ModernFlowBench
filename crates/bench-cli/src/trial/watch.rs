@@ -376,6 +376,7 @@ mod tests {
             on_wait: RefCell::new(&mut quiet),
             remaining: 0,
             pending: None,
+            summary: None,
             operations: 0,
             recorder: None,
             watch: Watch::new(start),

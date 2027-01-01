@@ -893,7 +893,8 @@
         "cached_input_tokens": { "$ref": "#/$defs/measuredCount" },
         "output_tokens": { "$ref": "#/$defs/measuredCount" },
         "reasoning_tokens": { "$ref": "#/$defs/measuredCount" },
-        "quota_units": { "$ref": "#/$defs/measuredCount" }
+        "quota_units": { "$ref": "#/$defs/measuredCount" },
+        "summary": { "type": "boolean" }
       }
     },
     "trial3": {

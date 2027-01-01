@@ -6,6 +6,7 @@ use crate::{
         Case, End, Key, MAX_BODY, OpenCodeGo, Reason, Sender, Sent, Window,
         go::{judge, streamed, window},
     },
+    trial::MAX_REQUEST,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -532,8 +533,8 @@ fn remote_request_only_asks_for_pieces_and_the_bill() {
         assert_eq!(streamed(input), None);
     }
     // The largest request that a worker may send still fits.
-    let largest = json!({"messages":"x".repeat((2 << 20) - 15)}).to_string();
-    assert_eq!(largest.len(), 2 << 20);
+    let largest = json!({"messages":"x".repeat(MAX_REQUEST - 15)}).to_string();
+    assert_eq!(largest.len(), MAX_REQUEST);
     assert!(streamed(&largest).unwrap().len() <= MAX_BODY);
 }
 

@@ -44,7 +44,7 @@ Errors have our own names. The provider's text and curl's messages are never sho
 
 ## When the time runs out
 
-curl stops connecting 20 ms before the deadline, so no request leaves after it. A reply to a request that has left can still come until nobody waits any more. Then the result is `Late`, with the time at which each part of the reply came. That time also goes on while the computer sleeps. The [meaning](#what-an-answer-means) decides whether the model was [provably still writing](trials.md#a-reply-that-comes-too-late).
+curl stops connecting 20 ms before the deadline, so no request leaves after it. The only known exception is a body with millions of `@` in a row. curl then needs longer for its configuration, and the request left up to 55 ms late in a measurement. A reply to a request that has left can still come until nobody waits any more. Then the result is `Late`, with the time at which each part of the reply came. That time also goes on while the computer sleeps. The [meaning](#what-an-answer-means) decides whether the model was [provably still writing](trials.md#a-reply-that-comes-too-late).
 
 While nothing else happens, the kernel asks the other side every 3 seconds whether it is still there. If the provider vanishes after it has received the whole request, curl ends with an error after about 30 seconds.
 

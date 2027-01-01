@@ -21,11 +21,18 @@ use std::{
 
 const NAME: &str = "grades.sqlite3";
 const V2: &str = include_str!("v2.sql");
+/// In the first version, no original grade could have a successor.
+const V3: &str = concat!(include_str!("v2.sql"), include_str!("v3.sql"));
 
-fn empty(db: &Connection) -> Result<bool> {
-    let sql = "SELECT (SELECT * FROM pragma_user_version)=0
-        AND NOT EXISTS(SELECT 1 FROM sqlite_schema)";
-    Ok(db.query_row(sql, [], |row| row.get(0))?)
+/// The most original grades of one attempt, in every arm. Only other programs
+/// on the computer are a reason for another one.
+pub const MOST: usize = 3;
+
+/// Open either version of an installed journal.
+fn installed(path: &Path) -> Result<Connection> {
+    let version: i64 =
+        storage::connect(path)?.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    Ok(storage::database(path, if version == 2 { V2 } else { V3 })?)
 }
 
 /// Check under the run lock. An interrupted installation can leave an
@@ -34,7 +41,7 @@ fn uninitialized(path: &Path) -> Result<bool> {
     match path.symlink_metadata() {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error.into()),
-        Ok(_) => empty(&storage::connect(path)?),
+        Ok(_) => Ok(storage::empty(&storage::connect(path)?)?),
     }
 }
 
@@ -45,7 +52,7 @@ pub(super) fn require_open(dir: &Path, run: &Run) -> Result<()> {
     if uninitialized(&path)? {
         return Ok(());
     }
-    let db = storage::database(&path, V2)?;
+    let db = installed(&path)?;
     if journal::setup(&db)? != run.digest() {
         return Err(Refusal::Mismatch.into());
     }
@@ -114,6 +121,14 @@ impl<'p> Grades<'p> {
         Ok(Some(store))
     }
 
+    /// Whether an agent of this run has ever started. Unlike all others, this
+    /// needs no grade journal.
+    pub fn begun(dir: &Path, plan: &Locked) -> Result<bool> {
+        let _lock = storage::lock(dir)?;
+        let db = journal::open_for(dir, plan)?;
+        Ok(db.prepare("SELECT 1 FROM launch")?.exists([])?)
+    }
+
     /// Open finished trials without recovering or continuing the run. Make
     /// the grade journal on first use, in the same private folder.
     pub fn open(dir: &Path, plan: &'p Locked) -> Result<Self> {
@@ -132,9 +147,9 @@ impl<'p> Grades<'p> {
         // A crash during installation can leave an empty database. Never
         // interpret an unknown version or an existing schema as empty.
         let mut db = storage::connect(&path)?;
-        if empty(&db)? {
+        if storage::empty(&db)? {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute_batch(V2)?;
+            tx.execute_batch(V3)?;
             point("schema");
             tx.execute("INSERT INTO run VALUES(1,?)", [store.run.digest()])?;
             point("bound");
@@ -161,7 +176,7 @@ impl<'p> Grades<'p> {
         if !storage::is_at(self.lock.folder(), &self.dir) {
             return Err(Error::Storage);
         }
-        let db = storage::database(&self.dir.join(NAME), V2)?;
+        let db = installed(&self.dir.join(NAME))?;
         if journal::setup(&db)? != self.run.digest() {
             return Err(Refusal::Mismatch.into());
         }
@@ -262,8 +277,39 @@ impl<'p> Grades<'p> {
         Ok(rows.filter(|row| !row.2).map(|row| row.0).next())
     }
 
+    /// Attempts whose last grade says that other programs got in the way, and
+    /// how many grades each of them has, in the order of the plan. Empty for
+    /// those that can have no more, and for a journal of version 2.
+    pub fn disturbed(&self) -> Result<Vec<(Receipt, usize)>> {
+        let db = self.database()?;
+        let mut rows = Vec::new();
+        for (receipt, ..) in self.launched()? {
+            if let Some(id) = selected(&db, &receipt.attempt, None)? {
+                let (_, grade, checks) = self.history(&id)?;
+                if self.provisional(&grade, checks.len())? {
+                    rows.push((receipt, checks.len()));
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Whether the last one of this many grades can still be repeated.
+    pub(crate) fn provisional(&self, grade: &Grade, grades: usize) -> Result<bool> {
+        if grade.outside().is_none() || grades >= MOST || self.sealed()? {
+            return Ok(false);
+        }
+        let db = self.database()?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        Ok(version > 2)
+    }
+
+    /// A place counts from its launch on, also after a crash during the attempt.
     pub fn progress(&self) -> Result<Progress> {
         let mut places = BTreeMap::new();
+        if let Some(open) = journal::unfinished(&self.trials()?)?.filter(|row| row.launched) {
+            places.insert(open.cell, false);
+        }
         for (_, place, graded) in self.launched()? {
             *places.entry(place).or_insert(true) &= graded;
         }
@@ -291,8 +337,10 @@ impl<'p> Grades<'p> {
             let (earlier, prior, row, next) = self.version(&db, &id)?;
             if row >= position
                 || earlier.attempt() != trial.attempt()
-                || grade.original().is_none()
                 || prior.original() != grade.original()
+                // Only other programs are a reason to repeat an original.
+                || (grade.original().is_none()
+                    && (prior.outside().is_none() || checks.len() == MOST))
                 || prior.record()["verifier_digest"] != grade.record()["verifier_digest"]
                 || prior.record()["outcome"]["reason"] != "grader"
                 || !checks.insert(prior.recheck_digest().to_owned())
@@ -390,17 +438,24 @@ impl<'p> Grades<'p> {
         if let Some(id) = selected(&db, trial.attempt(), None)? {
             return self.reopen(&id).map(Some);
         }
-        let first: Option<String> = db
+        let grade = self.stand_in(&trial)?;
+        self.append(&trial, &grade, None)?;
+        Ok(Some(grade))
+    }
+
+    /// What can be said about an attempt without its verifier. This needs the
+    /// controls of an earlier grade.
+    fn stand_in(&self, trial: &Trial) -> Result<Grade> {
+        let first: Option<String> = self
+            .database()?
             .query_row(
                 "SELECT digest FROM grade WHERE original IS NULL ORDER BY rowid LIMIT 1",
                 [],
                 |row| row.get(0),
             )
             .optional()?;
-        let prior = self.reopen(&first.ok_or(Refusal::Mismatch)?)?;
-        let grade = prior.unavailable(self.plan, &self.run, &trial)?;
-        self.append(&trial, &grade, None)?;
-        Ok(Some(grade))
+        let prior = self.reopen(&first.ok_or(Refusal::Config("not graded yet"))?)?;
+        Ok(prior.unavailable(self.plan, &self.run, trial)?)
     }
 
     fn append(&self, trial: &Trial, grade: &Grade, previous: Option<&str>) -> Result<()> {
@@ -465,6 +520,12 @@ pub struct Checked<'a> {
 }
 
 impl Checked<'_> {
+    /// Keep a grade, unless a tool has changed in the meantime.
+    fn keep(&self, trial: &Trial, grade: &Grade, previous: Option<&str>) -> Result<()> {
+        self.grader.unchanged()?;
+        self.store.append(trial, grade, previous)
+    }
+
     /// Keep the recheck, so that the handle can make room for a launch.
     #[must_use]
     pub fn release(self) -> Controls {
@@ -487,14 +548,40 @@ impl Checked<'_> {
             return self.store.reopen(&id).map(Some);
         }
         let grade = self.grader.grade(&trial)?.ok_or(Refusal::Mismatch)?;
-        self.store.append(&trial, &grade, None)?;
+        self.keep(&trial, &grade, None)?;
         Ok(Some(grade))
     }
 
-    /// Derive a new version from an original in this journal only.
+    /// Grade once more, because other programs got in the way. What the grade
+    /// says plays no part. Every repeat needs its own look at the controls, so
+    /// that it is a new observation.
+    pub fn repeat(&mut self, receipt: &Receipt) -> Result<Grade> {
+        let rows = self.store.disturbed()?;
+        if !rows.iter().any(|(row, _)| row == receipt) {
+            return Err(Refusal::Mismatch.into());
+        }
+        let trial = self.store.trial(receipt)?;
+        let prior = selected(&self.store.database()?, trial.attempt(), None)?;
+        let prior = prior.ok_or(Refusal::Mismatch)?;
+        let (_, earlier, checks) = self.store.history(&prior)?;
+        if earlier.record()["verifier_digest"] != *self.grader.identity() {
+            return Err(Refusal::Mismatch.into());
+        }
+        if checks.contains(self.grader.recheck_digest()) {
+            return Err(Refusal::Config("retry recheck").into());
+        }
+        let grade = self.grader.grade(&trial)?.ok_or(Refusal::Mismatch)?;
+        self.keep(&trial, &grade, Some(&prior))?;
+        Ok(grade)
+    }
+
+    /// Derive a new version from an original in this journal only. One that can
+    /// still be repeated has to wait, because its regrade would be in the way.
     pub fn regrade(&mut self, digest: &str) -> Result<Grade> {
-        let (trial, original) = self.store.read(digest)?;
-        if original.original().is_some() {
+        let (trial, original, checks) = self.store.history(digest)?;
+        // Not a regrade, and no other grade has taken its place.
+        let counts = selected(&self.store.database()?, trial.attempt(), None)?;
+        if counts.as_deref() != Some(digest) {
             return Err(Refusal::Mismatch.into());
         }
         if let Some(id) = selected(
@@ -504,8 +591,11 @@ impl Checked<'_> {
         )? {
             return self.store.reopen(&id);
         }
+        if self.store.provisional(&original, checks.len())? {
+            return Err(Refusal::Config("grade can be repeated").into());
+        }
         let grade = self.grader.regrade(&trial, &original)?;
-        self.store.append(&trial, &grade, None)?;
+        self.keep(&trial, &grade, None)?;
         Ok(grade)
     }
 
@@ -540,7 +630,7 @@ impl Checked<'_> {
             return Err(Refusal::Config("retry recheck").into());
         }
         let grade = self.grader.regrade(&trial, &self.store.reopen(parent)?)?;
-        self.store.append(&trial, &grade, Some(digest))?;
+        self.keep(&trial, &grade, Some(digest))?;
         Ok(grade)
     }
 }

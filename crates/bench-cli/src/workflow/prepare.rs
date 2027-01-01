@@ -196,7 +196,10 @@ fn build_with(
     if let Some(origin) = packages {
         origin.supply(state, &mut proposal)?;
     }
-    let prepared = run(proposal, &digest, &store)?;
+    let prepared = run(proposal, &digest, &store).map_err(|stop| match stop {
+        Stop::Build(error) => packages::refused(error).map_or_else(Stop::Build, Stop::Packages),
+        other => other,
+    })?;
     let environment = Environment {
         inventory_id: inventory,
         prepared: prepared.record().clone(),

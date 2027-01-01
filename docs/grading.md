@@ -74,7 +74,7 @@ Such an edit does not lose for it. After a failed build the verifier lets Cargo 
 
 1. Choose an interface for the suite. For a Rust function such as `pub fn cost(n: usize) -> usize`, use `Probe::RustFunction("cost".into())`. The generated program parses trimmed input with `FromStr` and prints the result with `Display`, without a newline. For a prepared Rust program, `Probe::Executable` uses its standard input and output directly.
 2. Write [case checks](suite.md#write-a-case) with exact input and expected output. For example, if every tenth unit is free at seven points apiece, ten units cost 63 and 21 units cost 133. Use `{"check_id":"many","input":"21","expected":"133"}`. Include boundary inputs and old behavior. A program that only discounts an order of exactly ten must lose.
-3. For a different library interface, pass UTF-8 Rust source as `Probe::RustSource`. Include the literal canary of one case in a comment. Use the library as `subject`. Read one question and print values. Keep assertions, expected answers, check IDs and solutions out of the probe. An example for a pair of orders follows.
+3. For a different library interface, pass UTF-8 Rust source as `Probe::RustSource`. Include the literal canary of one case in a comment. Use the library as `subject`. Read one question and print values. Keep assertions, expected answers, check IDs and solutions out of the probe. It is compiled as **Rust 2021**, whatever edition the project has. So newer syntax such as `if let … && …` does not work in it. An example for a pair of orders follows.
 
 ```rust
 // Replace this comment with the case marker.

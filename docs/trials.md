@@ -57,6 +57,8 @@ If nobody knows whether a reply is still on its way, the attempt ends as `unsett
 | Rights | No capabilities, no new user namespaces, and no access to processes outside. |
 | Limits | Memory including all files, free space in each folder, processor time, processes and time. The same for all trials of a run and for every arm. The files of the largest arm are taken off the memory of all of them, so that no arm has less for its work because it starts with more. This stays so even if a worker deletes them. |
 
+**A program cannot start a sandbox of its own in a trial,** such as Bubblewrap or a browser that needs one, because that takes a user namespace. The preparation and grading have the same rule. A test of the project that starts a sandbox fails there or skips itself, however good the solution is. Choose tasks and named tests that do not need it.
+
 The worker runs its own tools inside the sandbox. It cannot ask the coordinator to run, read or fetch anything. The sandbox does not use the `copies` folder of the suite store, which stays for sandboxes with a disk of their own.
 
 ### Tools of a prepared project

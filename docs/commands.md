@@ -238,6 +238,29 @@ Keep the file outside the project, because it contains the answers. The
 command refuses a file inside the project folder, also through a link, and a
 project that contains the marker of a case. Copies elsewhere are up to you.
 
+### Choose tasks that fit into one suite
+
+All tasks of a suite start from the same commit, build the same crate and are
+asked with the same probe. So decide these three first:
+
+- **One commit.** It has to be older than the solution of every task, and every
+  solution has to work on it. If you take tasks from past changes, start before
+  the oldest of them. A later change can need code that came in between. Then
+  write its solution again for this commit, or leave the task out. Two changes to
+  the same lines are fine, because every task starts from the commit alone.
+- **One crate.** In a workspace, a task can change any member, but the checks only
+  see what the prepared crate shows. Its own tests can be
+  [named tests](grading.md#add-the-projects-tests), those of other members not.
+- **One probe.** It has to compile with the crate of that commit and with every
+  solution. A call of a function that only one solution adds leaves all other
+  tasks without answers. If the tasks need different functions, write one
+  `rust_source` that reads the kind of question from its input and calls the
+  function for it. All these functions have to exist already.
+
+A solution that needs a registry package which was not prepared cannot be built.
+And nothing in a task may need [a sandbox of its own](trials.md#what-a-worker-has).
+Tasks that do not fit together can go into several suites.
+
 ### The file `authored-cases-1`
 
 Start with the [example](../crates/bench-core/src/suite/authored.example.json).

@@ -248,12 +248,19 @@ fn remote_model_that_is_still_writing_was_too_slow() {
     let key = planted();
     let halves = <[&str; 2]>::from(key.split_at(9))
         .map(|half| event(json!({"choices":[{"delta":{"refusal":half}}]})));
+    let word = event(json!({"choices":[{"delta":{"content":"a"}}]}));
+    let silent = Sent::Late {
+        came: vec![(-1, word.len())],
+        body: word.into(),
+    };
     for (sent, expected) in [
         (late(""), named(Case::StillWriting, "", "late")),
         (
             late(": keep-alive\n\n"),
             named(Case::StillWriting, "", "late"),
         ),
+        // It had begun to write, but nothing came after the deadline.
+        (silent, slow.clone()),
         // The provider has failed, or nobody knows this form.
         (late(event(json!({"error":{"message":"x"}}))), slow.clone()),
         (

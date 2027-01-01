@@ -225,7 +225,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_log_gets_no_names() {
+    fn a_log_of_a_check_gets_no_names() {
         let id = format!("candidate1_{}", "a".repeat(32));
         let args = ["--candidate".to_owned(), id.clone()];
         let list = [Rejected {

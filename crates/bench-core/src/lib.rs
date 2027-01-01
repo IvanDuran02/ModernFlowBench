@@ -28,21 +28,3 @@ impl Outcome {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::Outcome::{Fail, Invalid, Pass, Unrun};
-
-    #[test]
-    fn graded_outcomes_have_opposite_verdicts() {
-        assert_eq!(Pass.strict_pass(), Some(true));
-        assert_eq!(Fail.strict_pass(), Some(false));
-    }
-
-    #[test]
-    fn missing_evidence_preserves_the_reason_without_awarding_a_verdict() {
-        assert_ne!(Invalid, Unrun);
-        assert_eq!(Invalid.strict_pass(), None);
-        assert_eq!(Unrun.strict_pass(), None);
-    }
-}

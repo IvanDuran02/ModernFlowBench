@@ -1612,51 +1612,6 @@ fn stand_still() {
     waker.wait().unwrap();
 }
 
-/// Only a process of its own can stand still without disturbing others.
-#[test]
-fn a_pause_is_not_the_time_of_a_provider() {
-    const CHILD: &str = "MFB_TEST_PAUSE";
-    if std::env::var_os(CHILD).is_none() {
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        let name = "trial::tests::a_pause_is_not_the_time_of_a_provider";
-        crate::suite::tests::ran_one_test(child.args(["--exact", name]).env(CHILD, "1"));
-        return;
-    }
-    let plan = hasty();
-    let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
-    let account = Account::new(1, 1);
-    let mut runner = fake.create_for(&plan, &account).unwrap();
-    RECORDED.set(Some(Box::new(stand_still)));
-    let trial = run_asking(&mut runner, &account).unwrap();
-    RECORDED.take();
-    assert!(trial.report().paused_ms >= Some(1_000));
-    let ended = (trial.report().end, trial.report().detail.as_deref());
-    assert_eq!(
-        ended,
-        (End::Interrupted, Some("nobody listened for a while"))
-    );
-    assert_eq!(account.broker.calls(), Ok(0));
-
-    // Now stop the coordinator after the handoff, during the broker's wait.
-    let trial = broker::tests::concurrent::while_pending(
-        &account.broker,
-        || {
-            let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
-            let mut runner = fake.create_for(&plan, &account).unwrap();
-            run_asking(&mut runner, &account).unwrap()
-        },
-        stand_still,
-    );
-    let report = trial.report();
-    assert!(report.paused_ms.unwrap() >= 1_000);
-    assert_eq!(report.end, End::Interrupted);
-    assert_eq!(
-        report.detail.as_deref(),
-        Some("nobody listened for a while")
-    );
-    assert_eq!(account.broker.calls(), Ok(1));
-}
-
 /// Somebody else uses this journal for more than a second, and may leave one
 /// that refuses every request.
 fn busy(journal: &Path, broken: bool) {

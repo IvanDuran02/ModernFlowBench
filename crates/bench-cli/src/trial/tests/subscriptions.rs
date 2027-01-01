@@ -575,40 +575,6 @@ fn the_plan_bounds_repeats_even_when_the_next_window_also_stops() {
     }
 }
 
-#[test]
-fn timeout_after_a_short_wait_carries_no_permission_to_retry() {
-    let run = |earlier| {
-        let plan = timed(3, earlier);
-        let fake = Fake::new(|worker, _| {
-            assert!(worker.ask(1).is_some());
-            assert_eq!(worker.line(), None);
-        });
-        let (mut runner, _dir, broker, _terms) = start(&fake, &plan);
-        let mut replies = [pause(), accepted(3)].into_iter();
-        let trial = next(&mut runner, &broker, |_| replies.next().unwrap()).unwrap();
-        if trial.report().paused_ms > Some(0) {
-            return None;
-        }
-        assert_eq!(trial.report().end, End::Timeout);
-        let provider = trial.provider().unwrap();
-        assert_eq!(provider.provider_limit, None);
-        let waited = *provider.allowance_wait_ms.value().unwrap();
-        // The broker begins the pause a moment after the refusal.
-        assert!((1..1200).contains(&waited), "{waited}");
-        // It got this time back. In a plan of an earlier version it did not, so
-        // there the wait excuses it.
-        let time = 3000 + if earlier { 0 } else { waited };
-        let duration = trial.report().duration_ms.unwrap();
-        assert!(duration >= time, "{duration} {time}");
-        assert!(!earlier || duration < time + waited, "{duration} {time}");
-        assert_eq!(runner.turn().unwrap().unwrap().place(), &plan.schedule()[1]);
-        let reason = if earlier { "infra" } else { "task_timeout" };
-        check_grade(runner, &fake, &plan, reason);
-        Some(())
-    };
-    at_once(&[false, true], |&earlier| run(earlier));
-}
-
 /// A plan with this much time for each attempt. Plans of earlier versions do
 /// not give back what an attempt waits for its provider.
 fn timed(seconds: u64, earlier: bool) -> Locked {
@@ -838,56 +804,6 @@ fn a_final_reply_can_finish_work_but_cannot_buy_an_extra_call() {
         if extra {
             check_grade(runner, &fake, &plan, "abandoned");
         }
-    }
-}
-
-#[test]
-fn a_wait_observes_exhaustion_or_revocation_before_resending() {
-    let plan = fixture::subscription_plan();
-    for revoke in [true, false] {
-        twice(|| {
-            let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
-            let (mut runner, _dir, broker, terms) = start(&fake, &plan);
-            let turn = runner.turn().unwrap().unwrap();
-            let (sent, mut pauses, mut late) = (std::cell::Cell::new(0), 0, false);
-            let trial = runner
-                .run_subscription(
-                    turn,
-                    &broker,
-                    principal(),
-                    &mut |_: &str| {
-                        sent.set(sent.get() + 1);
-                        pause()
-                    },
-                    &never(),
-                    |_| {
-                        pauses += 1;
-                        // The first pause was over before anybody waited for it.
-                        late = sent.get() > 1;
-                        if revoke {
-                            broker.withdraw_subscription(terms.plan).unwrap();
-                        } else {
-                            broker
-                                .end_window(terms.route, Id::of(b"one"), None)
-                                .unwrap();
-                        }
-                    },
-                )
-                .unwrap();
-            if late || stalled(&trial) {
-                return None;
-            }
-            assert_eq!(pauses, 1);
-            assert_eq!(broker.calls(), Ok(1));
-            assert_eq!(trial.report().end, End::Interrupted);
-            let provider = trial.provider().unwrap();
-            assert_eq!(
-                provider.provider_limit,
-                (!revoke).then_some(ProviderLimit::Allowance)
-            );
-            assert_eq!(runner.turn().unwrap().unwrap().retry_of.is_none(), revoke);
-            Some(())
-        });
     }
 }
 

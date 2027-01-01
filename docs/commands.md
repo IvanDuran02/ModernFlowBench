@@ -767,10 +767,10 @@ These ends count, and most of them leave the place without a verdict:
 
 | What happened | Verdict | In `bench report` |
 | --- | --- | --- |
-| The attempt ended as `unsettled`, or after a minute without a connection | None | Counted for each arm as lost without an answer |
-| The time ran out before the last call had a connection | **`fail/task_timeout`, a loss for this arm.** [Nobody can tell](trials.md#time-spent-waiting-for-the-provider) a missing connection from one that was about to be there. Only after more than 10 minutes of waiting it is excused | A timeout like any other, or an excused one |
-| The agent was already done, and nobody knows what became of its last call. The model can have been slow, or you pressed Ctrl+C | The one that its work gets | Nothing special |
-| Something on this computer ended the attempt during a call, for example because it slept | None | Only the end `interrupted` |
+| The attempt ended as `unsettled`, or after a minute without a connection. Or something on this computer ended it while there was no connection | None | Counted for each arm as lost without an answer |
+| The time ran out before the last call had a connection | **`fail/task_timeout`, a loss for this arm.** [Nobody can tell](trials.md#time-spent-waiting-for-the-provider) a missing connection from one that was about to be there. Only after more than 10 minutes of waiting it is excused, in a [plan of an earlier version](trials.md#time-spent-waiting-for-the-provider) after any wait | A timeout like any other, or an excused one |
+| The agent was already done, and nobody knows what became of its last call. The model can have been slow, or you pressed Ctrl+C | The one that its work gets | Only the call, as "1 with an unknown end" |
+| Something on this computer ended the attempt during a call, for example because it slept | None | The end `interrupted`, and the call as "1 with an unknown end" |
 
 - **Any other end sets the count back to zero**, also a limit of the provider,
   Ctrl+C while the agent was at work and a model that was too slow. If the time

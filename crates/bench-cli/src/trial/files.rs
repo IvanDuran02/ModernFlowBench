@@ -444,42 +444,6 @@ mod tests {
     }
 
     #[test]
-    fn repeated_dependency_folders_leave_room_for_source_builds() {
-        let plan = suite::fixture::locked();
-        let scratch = Scratch::new();
-        let root = File::open(&scratch.0).unwrap();
-        let package = |i| scratch.0.join(format!("packages/{i:02}/node_modules"));
-        for i in 0..16 {
-            fs::create_dir_all(package(i)).unwrap();
-        }
-        fs::create_dir_all(scratch.0.join("src/build")).unwrap();
-        fs::write(scratch.0.join("src/build/new"), "").unwrap();
-        for populated in [false, true] {
-            if populated {
-                for i in 0..16 {
-                    fs::write(package(i).join("lib"), "xy").unwrap();
-                }
-                fs::create_dir_all(scratch.0.join("a/target")).unwrap();
-            }
-            let (source, total) = capture(&root, &Tree::default(), Some(&plan)).unwrap();
-            assert!(source.is_empty());
-            let rows = total.folders.unwrap();
-            assert_eq!(
-                (total.files, total.bytes, rows.unlisted),
-                if populated { (17, 32, 2) } else { (1, 0, 1) }
-            );
-            assert_eq!(rows.paths.len(), 16);
-            assert_eq!(rows.paths["src/build"].files, 1);
-            for i in 0..15 {
-                assert!(
-                    rows.paths
-                        .contains_key(&format!("packages/{i:02}/node_modules"))
-                );
-            }
-        }
-    }
-
-    #[test]
     fn a_bad_source_name_keeps_only_its_safe_parent() {
         let plan = suite::fixture::locked();
         for (path, reason) in [

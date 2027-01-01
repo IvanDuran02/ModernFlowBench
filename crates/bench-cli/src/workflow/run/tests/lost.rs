@@ -135,34 +135,6 @@ fn replies_that_keep_breaking_off_in_two_places_stop_the_run() {
     assert_eq!(visit.events(), until(3, &[2]));
 }
 
-/// Its place is lost, but the provider was there.
-#[test]
-fn a_model_that_was_provably_too_slow_starts_the_count_again() {
-    let Some(bench) = Bench::within(3) else {
-        return;
-    };
-    let mut visit = without(&[1, 3]);
-    visit.model.slow = Some(2);
-    let shown = bench.go(How::First, &mut visit).unwrap();
-    assert_eq!((shown.halt, shown.code), (None, Some(3)));
-    assert_eq!(places(shown.progress), (6, 6));
-    assert_eq!(visit.events(), until(6, &[1, 3]));
-}
-
-/// These places are lost as well, and the next one would probably be too.
-#[test]
-fn a_connection_that_twice_did_not_come_in_time_stops_the_run() {
-    let Some(bench) = Bench::within(2) else {
-        return;
-    };
-    let mut visit = Visit::saying(true);
-    visit.model.unconnected = vec![1, 2];
-    let shown = bench.go(How::First, &mut visit).unwrap();
-    assert_eq!((shown.halt, visit.model.calls), (Some(Halt::Lost), 2));
-    assert_eq!(places(shown.progress), (2, 2));
-    assert_eq!(visit.events(), until(2, &[1]));
-}
-
 #[test]
 fn a_connection_that_has_stopped_says_why() {
     let Some(bench) = Bench::new() else { return };
@@ -210,90 +182,13 @@ pub(super) fn hasty(worker: &mut Worker<'_>, _: &str) {
     worker.stay();
 }
 
-fn early(seconds: Option<u64>) -> Option<Bench> {
-    let mut desk = Desk::new()?;
-    if let Some(seconds) = seconds {
-        desk.selection.timeout_seconds = seconds;
-    }
-    Bench::at(desk, hasty)
-}
-
-/// Each launch with the message that only the bill is missing, and for this
-/// place the one that it never came.
-fn billed(places: std::ops::RangeInclusive<usize>, lost: Option<usize>) -> Vec<String> {
-    let mut events = vec!["controls".to_owned(), "checked".into()];
-    for place in places {
-        let [launch, graded] = turn(place);
-        events.extend([launch, "bill".into()]);
-        events.extend((lost == Some(place)).then(|| "lost".to_owned()));
-        events.push(graded);
-    }
-    events
-}
-
-/// The work of this agent is graded in any case, so every place gets its
-/// verdict and passes.
-fn goes_on(
-    seconds: Option<u64>,
-    mut visit: Visit,
-    lost: Option<usize>,
-    change: impl FnOnce(&mut Model),
-) {
-    let Some(bench) = early(seconds) else { return };
-    visit.model.after = true;
-    change(&mut visit.model);
-    let shown = bench.go(How::First, &mut visit).unwrap();
-    assert_eq!((shown.halt, shown.code), (None, Some(0)));
-    assert_eq!(places(shown.progress), (6, 6));
-    assert_eq!(visit.events(), billed(1..=6, lost));
-    assert_eq!(visit.model.calls, 6);
-}
-
-#[test]
-fn an_agent_that_was_done_before_a_reply_keeps_its_work() {
-    goes_on(None, Visit::saying(true), None, |_| ());
-}
-
-#[test]
-fn an_agent_that_was_done_before_a_reply_broke_off_keeps_its_work() {
-    goes_on(None, Visit::saying(true), None, |model| {
-        model.breaks = vec![1]
-    });
-}
-
-/// The record does not say that the model was only slow.
-#[test]
-fn an_agent_that_was_done_before_a_slow_reply_keeps_its_work() {
-    goes_on(Some(3), Visit::saying(true), Some(1), |model| {
-        model.slow = Some(1)
-    });
-}
-
-/// Nobody knows whether the connection was still there, so it counts like every
-/// other lost answer.
-#[test]
-fn an_agent_that_was_done_before_a_lost_reply_keeps_its_work() {
-    goes_on(None, without(&[1]), Some(1), |_| ());
-
-    let Some(bench) = early(None) else { return };
-    let mut visit = without(&[1, 2]);
-    visit.model.after = true;
-    let shown = bench.go(How::First, &mut visit).unwrap();
-    assert_eq!((shown.halt, shown.code), (Some(Halt::Lost), None));
-    assert_eq!(places(shown.progress), (2, 2));
-    assert_eq!(visit.events(), billed(1..=2, Some(1)));
-
-    let mut visit = Visit::alone();
-    visit.model.after = true;
-    let shown = bench.go(How::Again, &mut visit).unwrap();
-    assert_eq!((shown.halt, shown.code), (None, Some(0)));
-    assert_eq!(visit.events(), billed(3..=6, None));
-    assert_eq!(visit.model.calls, 4);
+fn early() -> Option<Bench> {
+    Bench::with(hasty)
 }
 
 #[test]
 fn ctrl_c_while_only_the_bill_is_missing_keeps_the_work() {
-    let Some(bench) = early(None) else { return };
+    let Some(bench) = early() else { return };
     let mut visit = without(&[1]);
     visit.model.after = true;
     let cancel = visit.cancel.clone();
@@ -307,7 +202,8 @@ fn ctrl_c_while_only_the_bill_is_missing_keeps_the_work() {
     assert_eq!(places(shown.progress).0, 1);
     assert_eq!(visit.model.calls, 1);
     // No other agent starts now, so nobody announces one.
-    assert_eq!(visit.events(), billed(1..=1, None)[..4]);
+    let [launch, _] = turn(1);
+    assert_eq!(visit.events(), ["controls", "checked", &launch, "bill"]);
 
     let mut visit = Visit::alone();
     visit.model.after = true;

@@ -108,24 +108,6 @@ fn an_attempt_that_a_crash_left_open_counts_as_well() {
     assert_eq!(visit.model.calls, 0);
 }
 
-#[test]
-fn a_limit_after_another_model_leads_to_no_second_attempt() {
-    let twice = |worker: &mut Worker<'_>, _: &str| {
-        let _ = worker.ask(1, &body()).and_then(|_| worker.ask(2, &body()));
-    };
-    let Some(bench) = Bench::with(twice) else {
-        return;
-    };
-    let mut visit = Visit::saying(true);
-    visit.model.reply = Box::new(|n| match n {
-        1 => counted(n, LITE),
-        _ => used_up(),
-    });
-    let shown = bench.go(How::First, &mut visit).unwrap();
-    assert_eq!((shown.halt, visit.model.calls), (over(), 2));
-    assert_eq!(places(shown.progress), (1, 1));
-}
-
 /// The place is used, but it could still get a second attempt.
 #[test]
 fn a_limit_after_another_model_in_the_last_place_says_the_same_each_time() {

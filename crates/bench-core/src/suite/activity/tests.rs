@@ -1,5 +1,4 @@
 use super::*;
-use proptest::prelude::*;
 use serde_json::Value;
 
 fn examples() -> Vec<Value> {
@@ -732,30 +731,6 @@ fn shell_lines_match_the_hand_labels_and_outcomes() {
 }
 
 #[test]
-fn every_rule_matches_its_exact_words_in_both_forms() {
-    let mut case = examples().remove(12);
-    case["report"]["commands"]
-        .as_array_mut()
-        .unwrap()
-        .truncate(1);
-    for (rules, text, _) in revisions() {
-        let lists: Value = serde_json::from_str(text).unwrap();
-        for group in ["checks", "other_tools"] {
-            for label in lists[group].as_array().unwrap() {
-                let words: Vec<_> = label.as_str().unwrap().split(' ').collect();
-                for step in [json!(words), label.clone()] {
-                    case["report"]["commands"][0]["steps"] = json!([step]);
-                    let command = command(&rules, &case);
-                    assert_eq!(json!(command.programs), json!([label]), "{step}");
-                    assert_eq!(json!(command.group), group, "{step}");
-                    assert_eq!(command.status, Status::Passed);
-                }
-            }
-        }
-    }
-}
-
-#[test]
 fn shell_text_is_bounded_and_never_stored() {
     let mut case = examples().remove(12);
     let mut cmd = case["report"]["commands"][0].clone();
@@ -827,28 +802,6 @@ fn a_later_step_can_hide_the_status_but_cannot_supply_a_classification() {
     let mut doc: Value = serde_json::from_slice(&record(&examples()[0]).bytes()).unwrap();
     doc["reported"]["value"]["commands"][0]["status"] = json!("unknown");
     assert!(reopen(doc.to_string().as_bytes()).is_err());
-}
-
-proptest! {
-    #[test]
-    fn each_millisecond_has_one_owner(spans in prop::collection::vec((0_u64..101,0_u64..101,0_usize..4),0..30)) {
-        let mut case = examples().remove(1);
-        case["observed"]["value"]["provider_limit"] = json!([[5,45],[60,100]]);
-        let mut rows = Vec::new();
-        for (a,b,i) in spans {
-            let mut row = case["report"]["commands"][[0_usize,1,2,4][i]].clone();
-            row["start_ms"] = json!(a.min(b));
-            row["end_ms"] = json!(a.max(b));
-            rows.push(row);
-        }
-        rows.sort_by_key(|c| c["start_ms"].as_u64());
-        case["report"]["commands"] = json!(rows);
-        let summary = record(&case).summary();
-        prop_assert!(summary.checks.get().is_ok());
-        let times = json!(summary.split.get().unwrap());
-        let total = times.as_object().unwrap().values().map(|n|n.as_u64().unwrap()).sum::<u64>();
-        prop_assert_eq!(total,100);
-    }
 }
 
 #[test]

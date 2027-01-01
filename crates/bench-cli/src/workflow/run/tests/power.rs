@@ -71,7 +71,7 @@ fn a_power_loss_neither_forgets_nor_repeats_a_call() {
     let folder = PathBuf::from(env::var_os("MFB_POWER_DIR").unwrap());
     let about = folder.join("about.json");
     if step == "plan" {
-        let desk = go::desk(900).unwrap();
+        let desk = go::desk().unwrap();
         let id = desk.lock(&mut |_| true).unwrap();
         let known = json!({"dir":desk.lab.case.dir.0,"state":desk.lab.state(),
             "id":id["plan_".len()..],"pin":desk.fake().pin});

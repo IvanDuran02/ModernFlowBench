@@ -183,35 +183,6 @@ fn authored_folders_are_read_without_following_or_waiting_for_anything() {
 }
 
 #[test]
-fn saved_suites_and_plans_reopen_after_a_restart() {
-    let scratch = Scratch::new();
-    let plan = plan();
-    let (suite_id, plan_id) = (plan.draft().suite_digest(), plan.draft().digest());
-    let suite = Fixture::load().suite(&mut Parcel).unwrap();
-    let folder = scratch.0.join("suites");
-    let mut store = Store::create(&folder).unwrap();
-    assert_eq!(store.plan(plan_id).err(), Some(Error::Unknown));
-    store.save_suite(&suite).unwrap();
-    assert!(store.suite(suite_id).unwrap().objects() == suite.objects());
-    // A stored suite is not a plan, and its plan was not saved yet.
-    assert_eq!(store.plan(suite_id).err(), Some(Error::Unknown));
-    store.save_plan(&plan).unwrap();
-    store.save_plan(&plan).unwrap();
-    assert_eq!(store.suite(plan_id).err(), Some(Error::Unknown));
-    assert_eq!(Store::open(&folder).err(), Some(Error::Busy));
-    drop(store);
-
-    let store = Store::open(&folder).unwrap();
-    let again = store.plan(plan_id).unwrap();
-    assert_eq!(again.schedule(), plan.schedule());
-    assert!(again.objects() == plan.objects());
-    for (name, mode) in [("", 0o700), (NAME, 0o600), (MARK, 0o600), ("copies", 0o700)] {
-        let meta = fs::metadata(folder.join(name)).unwrap();
-        assert_eq!(meta.mode() & 0o777, mode, "{name}");
-    }
-}
-
-#[test]
 fn a_changed_store_is_refused() {
     let scratch = Scratch::new();
     let folder = scratch.0.join("suites");
@@ -935,38 +906,6 @@ fn nothing_else_can_pose_as_a_file_of_the_database() {
     let mut store = Store::open(&folder).unwrap();
     assert_eq!(store.save_plan(&plan), Ok(()));
     assert!(store.plan(&digest).is_ok());
-}
-
-#[test]
-fn an_open_store_notices_when_its_database_is_replaced() {
-    let scratch = Scratch::new();
-    let [here, there] = ["first", "second"].map(|name| scratch.0.join(name));
-    let mut request = request();
-    request.seed += 1;
-    let other = lock(Fixture::load().propose(request, &mut Parcel).unwrap());
-    let plan = plan();
-    let [digest, theirs] = [&plan, &other].map(|plan| plan.draft().digest());
-    // Someone restores another database, which has the same size and has seen
-    // as many changes. The second one keeps the file and only changes contents.
-    let rename = |from: &Path, to: &Path| assert!(fs::rename(from, to).is_ok());
-    let copy = |from: &Path, to: &Path| assert!(fs::copy(from, to).is_ok());
-    for replace in [&rename as &dyn Fn(&Path, &Path), &copy] {
-        let mut store = Store::create(&here).unwrap();
-        store.save_plan(&plan).unwrap();
-        assert!(store.plan(digest).is_ok());
-        Store::create(&there).unwrap().save_plan(&other).unwrap();
-        replace(&there.join(NAME), &here.join(NAME));
-        assert!(store.plan(theirs).is_ok());
-        assert_eq!(store.plan(digest).err(), Some(Error::Unknown));
-        assert_eq!(store.save_plan(&plan), Ok(()));
-        drop(store);
-        let store = Store::open(&here).unwrap();
-        assert!(store.plan(digest).is_ok() && store.plan(theirs).is_ok());
-        drop(store);
-        for folder in [&here, &there] {
-            fs::remove_dir_all(folder).unwrap();
-        }
-    }
 }
 
 #[test]

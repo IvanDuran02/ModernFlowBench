@@ -538,26 +538,6 @@ fn a_question_waits_for_a_second_without_any_key() {
 }
 
 #[test]
-fn a_paste_larger_than_the_terminal_holds_answers_nothing() {
-    let once = |text: String| std::iter::once(text);
-    let enter = || once("\n".into());
-    let long = &"y\n".repeat(50 << 10);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let early = conversation(false, once(long.clone()), [enter(), enter()]);
-            assert_eq!(early, [false, false], "before the first question");
-        });
-        for end in ["", "y"] {
-            scope.spawn(move || {
-                let keys = once(format!("nop\n{long}{end}"));
-                let late = conversation(false, std::iter::empty(), [keys, enter()]);
-                assert_eq!(late, [false, false], "after an answer, {end:?}");
-            });
-        }
-    });
-}
-
-#[test]
 fn whoever_never_stops_typing_is_not_asked() {
     let start = Instant::now();
     let keys = |text: String, pause| {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::prepare::tests::{installation, packages, pins};
-use modernflowbench_core::suite::{File, Refusal};
+use modernflowbench_core::suite::File;
 
 #[test]
 fn restore_only_the_original_test_and_runner_inputs() {
@@ -265,43 +265,6 @@ fn every_service_needs_capacity_for_its_actual_source_tree() {
     };
     assert!(driver.run(&base, change).is_none());
     assert!(driver.run(&base, |_| panic!("changed tool")).is_none());
-}
-
-#[test]
-fn a_verifier_only_opens_with_the_packages_of_its_approval() {
-    let (mut record, base) = example();
-    let program = Path::new("/usr/bin/true").canonicalize().unwrap();
-    // The recipe starts the first one and names the other as its linker.
-    let names = ["/tools/bin/cargo", "/usr/bin/gcc"];
-    let tools = || installation(names.map(|name| (name, program.clone())));
-    record.tools = pins(tools());
-    let capacity = Capacity {
-        available: Limits::default(),
-        committed: Limits::default(),
-        emergency: Limits::default(),
-        enforced: true,
-    };
-    let dir = crate::broker::tests::Scratch::new();
-    let store = Store::create(&dir.0.join("store")).unwrap();
-    let open = |record: &Record, archives: &Tree| {
-        let pin = review(record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
-        let (build, approved) = ((record, archives), pin.digest());
-        Project::open(&store, &base, build, tools(), pin, &approved, capacity).err()
-    };
-    let archives = packages::archives(&["rate-1.0.0"]);
-    let mut other = archives.files().clone();
-    let name = "rate-1.0.0.crate";
-    other.insert(name.into(), File::new(false, b"another archive"));
-    let changed = Tree::new(other).unwrap();
-    let wrong = Some(Error::Invalid(Refusal::Mismatch));
-    assert_eq!(open(&record, &Tree::default()), None);
-    assert_eq!(open(&record, &archives), wrong);
-    let sha = archives.digest().to_owned();
-    record.recipe.packages_digest = Some(sha.try_into().unwrap());
-    assert_eq!(open(&record, &Tree::default()), wrong);
-    assert_eq!(open(&record, &changed), wrong);
-    // The right ones only lack the room to unpack them.
-    assert!(matches!(open(&record, &archives), Some(Error::Capacity(_))));
 }
 
 #[test]

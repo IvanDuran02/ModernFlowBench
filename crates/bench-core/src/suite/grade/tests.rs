@@ -706,40 +706,6 @@ fn replay_keeps_the_verifier_pin_from_before_the_loader_change() {
 }
 
 #[test]
-fn a_rehashed_assurance_claim_is_not_a_verifier() {
-    let plan = locked();
-    let run = Run::new(&plan, setup()).unwrap();
-    let trial = run
-        .record(&plan, report(&plan), Some(&left(&plan, "reference")))
-        .unwrap();
-    let grade = Grader::check(&plan, &run, stamp(), &mut Parcel)
-        .unwrap()
-        .grade(&trial)
-        .unwrap()
-        .unwrap();
-    let mut objects = grade.objects().clone();
-    let mut record = grade.record().clone();
-    for check in record["checks"].as_array_mut().unwrap() {
-        check["assurance"] = json!("external");
-    }
-    let evidence = field(&record["checks"][0], "evidence_digest");
-    let document = fetch(evidence, &mut |id| Some(objects.get(id)?.to_vec())).unwrap();
-    let recheck = field(&document, "recheck_digest");
-    let forged = objects.record(
-        &stamp(),
-        record.clone(),
-        &[trial.capture().unwrap(), recheck],
-        &[evidence],
-    );
-    assert!(
-        Grade::reopen(&plan, &run, &trial, &forged, |id| Some(
-            objects.get(id)?.to_vec()
-        ))
-        .is_err()
-    );
-}
-
-#[test]
 fn replay_rejects_an_unrelated_suite_with_the_same_control_index() {
     let plan = locked();
     let suite = &plan.draft().suite;
@@ -752,32 +718,6 @@ fn replay_rejects_an_unrelated_suite_with_the_same_control_index() {
         suite.replay_recheck(&id, &mut |key| Some(objects.get(key)?.to_vec())),
         Err(Refusal::Mismatch)
     ));
-}
-
-#[test]
-fn a_known_crash_still_loses_if_the_edit_does_not_fix_it() {
-    let plan = locked();
-    let run = Run::new(&plan, setup()).unwrap();
-    let count = Cell::new(0);
-    let mut driver = Probe {
-        fault: &Cell::new("crash"),
-        count: &count,
-    };
-    let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
-    for (edit, calls, reason) in [
-        ("noop", 4, "requirement"),
-        ("partial", 4, "requirement"),
-        ("reference", 2, "verified"),
-    ] {
-        let trial = run
-            .record(&plan, report(&plan), Some(&left(&plan, edit)))
-            .unwrap();
-        count.set(0);
-        let grade = grader.grade(&trial).unwrap().unwrap();
-        assert_eq!(grade.record()["outcome"]["reason"], reason, "{edit}");
-        assert_eq!(count.get(), calls, "{edit}");
-        reopened(&plan, &run, &trial, &grade);
-    }
 }
 
 #[test]

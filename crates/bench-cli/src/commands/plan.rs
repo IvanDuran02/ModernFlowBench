@@ -183,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn a_log_gets_no_names() {
+    fn a_log_of_a_plan_gets_no_names() {
         let suite = format!("suite_{}", "a".repeat(32));
         let args = ["--suite", &suite, "--agent", "a.json", "--setup", "s.json"];
         let args = args.map(str::to_owned);

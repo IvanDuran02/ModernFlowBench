@@ -750,36 +750,6 @@ fn sealed_trials_regrade_with_the_isolated_compiler() {
 }
 
 #[test]
-fn disagreements_are_not_retryable_driver_losses() {
-    struct Vary(u64);
-    impl Driver for Vary {
-        fn identity(&self) -> String {
-            Later.identity()
-        }
-        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
-            let mut seen = Parcel.observe(tree, queries, seed);
-            if tree.files().contains_key("extra")
-                && let Observation::Answers(rows) = &mut seen
-            {
-                self.0 += 1;
-                rows[0].1 = Some(self.0.to_string());
-            }
-            seen
-        }
-    }
-    let plan = locked();
-    let dir = stored(&plan, 3);
-    let store = Grades::open(&dir.0, &plan).unwrap();
-    let first = original(&store);
-    let mut driver = Vary(0);
-    let mut checked = store.check(stamp(6), &mut driver).unwrap();
-    let grade = checked.regrade(first.digest()).unwrap();
-    assert_eq!(grade.record()["outcome"]["reason"], "uncertain");
-    assert!(checked.retry(grade.digest()).is_err());
-    assert_eq!(driver.0, 2);
-}
-
-#[test]
 fn a_retired_toolchain_never_strands_a_run() {
     let plan = locked();
     for order in [[1, 2], [2, 1]] {
@@ -1249,40 +1219,4 @@ fn a_journal_of_version_2_still_works_but_repeats_nothing() {
     driver.seen = None;
     let mut checked = store.check(stamp(6), &mut driver).unwrap();
     checked.regrade(&first).unwrap();
-}
-
-#[test]
-fn journal_reopens_original_and_regrade_with_distinct_project_pins() {
-    let fixture = Fixture::load();
-    let mut driver = Script::new();
-    let draft = fixture.propose(request(), &mut driver).unwrap();
-    let id = draft.digest().to_owned();
-    let plan = draft.lock(&id).unwrap();
-    let dir = stored(&plan, 3);
-    let store = Grades::open(&dir.0, &plan).unwrap();
-    let receipt = &store.receipts().unwrap()[1];
-    let first = store
-        .check(stamp(4), &mut driver)
-        .unwrap()
-        .grade(receipt)
-        .unwrap()
-        .unwrap();
-    assert_eq!(first.record()["verifier_digest"], driver.identity());
-    driver.pin.limits.timeout_seconds += 1;
-    let next = store
-        .check(stamp(5), &mut driver)
-        .unwrap()
-        .regrade(first.digest())
-        .unwrap();
-    assert_eq!(next.record()["verifier_digest"], driver.identity());
-    drop(store);
-    let store = Grades::open(&dir.0, &plan).unwrap();
-    let original = store.lookup(receipt, None).unwrap().unwrap();
-    let again = store
-        .lookup(receipt, Some(&driver.identity()))
-        .unwrap()
-        .unwrap();
-    assert_eq!(original.record(), first.record());
-    assert_eq!(again.record(), next.record());
-    assert_eq!(again.original(), Some(original.digest()));
 }

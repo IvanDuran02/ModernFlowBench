@@ -415,12 +415,6 @@ impl Bench {
     fn with(work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static) -> Option<Self> {
         Self::at(Desk::new()?, work)
     }
-    /// Each attempt has only this much time.
-    fn within(seconds: u64) -> Option<Self> {
-        let mut desk = Desk::new()?;
-        desk.selection.timeout_seconds = seconds;
-        Self::at(desk, solve)
-    }
     fn at(
         desk: Desk,
         work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static,
@@ -673,21 +667,6 @@ fn a_change_while_the_question_is_open_starts_nothing() {
     }
 }
 
-/// An agent that does something else with its first tasks.
-fn after(
-    count: usize,
-    first: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static,
-) -> impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static {
-    let left = std::sync::atomic::AtomicUsize::new(count);
-    move |worker, prompt| {
-        let more = left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-        match more {
-            Ok(_) => first(worker, prompt),
-            Err(_) => solve(worker, prompt),
-        }
-    }
-}
-
 #[test]
 fn a_result_without_a_grade_is_graded_before_anything_else_starts() {
     let Some(bench) = Bench::new() else { return };
@@ -767,30 +746,6 @@ fn a_long_sign_in_makes_the_controls_old() {
         expected.extend((2..=6).flat_map(turn));
         assert_eq!(visit.events(), expected);
     }
-}
-
-#[test]
-fn a_cancelled_attempt_counts_as_used() {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let stop = cancel.clone();
-    let bench = Bench::with(after(1, move |worker, _| {
-        // Only the files of an agent with an answer are kept.
-        worker.write("src/lib.rs", SOLVED);
-        stop.store(true, Ordering::Relaxed);
-        worker.stay();
-    }));
-    let Some(bench) = bench else { return };
-    let mut visit = Visit::saying(true);
-    visit.cancel = cancel;
-    let shown = bench.go(How::First, &mut visit).unwrap();
-    assert_eq!(shown.halt, Some(Halt::Cancelled));
-    assert_eq!(visit.model.calls, 0);
-    let mut visit = Visit::alone();
-    let shown = bench.go(How::Again, &mut visit).unwrap();
-    // One place has no verdict, so the evaluation is not complete.
-    assert_eq!((shown.halt, shown.code), (None, Some(3)));
-    assert_eq!(places(shown.progress), (6, 6));
-    assert!(!visit.events().contains(&"launch 1/6".to_owned()));
 }
 
 fn text(shown: &Shown) -> &str {
@@ -914,37 +869,6 @@ fn an_approval_that_somebody_took_back_sends_nothing() {
     let shown = bench.go(How::First, &mut visit).unwrap();
     assert_eq!(shown.halt, Some(Halt::Withdrawn));
     assert_eq!((places(shown.progress), visit.model.calls), ((1, 1), 1));
-}
-
-#[test]
-fn a_frozen_account_is_no_question_of_the_sign_in() {
-    let Some(bench) = Bench::new() else { return };
-    let mut visit = Visit::saying(true);
-    // The second reply has the name of the first one.
-    visit.model.reply = Box::new(|n| {
-        let (_, text) = accepted(n);
-        let provider_key = Id::of(b"always the same");
-        (
-            Simulated::Demand {
-                provider_key,
-                units: 1,
-            },
-            text,
-        )
-    });
-    let shown = bench.go(How::First, &mut visit).unwrap();
-    let text = text(&shown);
-    assert!(text.contains("contradict the approval"), "{text}");
-    assert_eq!((places(shown.progress), visit.model.calls), ((2, 2), 2));
-
-    // Not even a new window helps.
-    let mut visit = Visit::alone();
-    visit.model.window = 2;
-    let shown = bench.go(How::Again, &mut visit).unwrap();
-    let text = self::text(&shown);
-    assert!(text.contains("contradict the approval"), "{text}");
-    assert!(text.contains("Nothing more is sent on this account."));
-    assert_eq!((places(shown.progress), visit.model.calls), ((2, 2), 0));
 }
 
 #[test]

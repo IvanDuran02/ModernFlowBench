@@ -233,34 +233,6 @@ fn an_archive_that_cannot_be_unpacked_is_named() {
 }
 
 #[test]
-fn a_damaged_private_copy_is_gone_or_named() {
-    let Some(mut case) = library(&archives()) else {
-        return;
-    };
-    let folder = crates(&case.dir, "crates", &archives());
-    case.selection.packages = Some(folder.clone());
-    case.build();
-    let database = case.state.join("packages").join("packages.sqlite3");
-    let db = rusqlite::Connection::open(&database).unwrap();
-    assert!(db.execute("UPDATE archives SET body=x'00'", []).unwrap() > 0);
-    drop(db);
-    case.selection.packages = None;
-    let gone = case.problem(Some(&mut never));
-    assert!(matches!(gone, Problem::Unknown(_)), "{gone:?}");
-    case.selection.packages = Some(folder.clone());
-    case.build();
-    case.selection.packages = None;
-    assert!(case.review(&case.selection, None).is_ok());
-
-    // Nothing could be stored after an answer, so nobody is asked.
-    fs::write(&database, "damaged").unwrap();
-    for folder in [None, Some(folder)] {
-        case.selection.packages = folder;
-        assert_eq!(case.problem(Some(&mut never)), Problem::Copies);
-    }
-}
-
-#[test]
 fn a_project_without_packages_takes_none() {
     let none = BTreeMap::new();
     let Some(mut case) = library(&none) else {

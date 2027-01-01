@@ -639,10 +639,10 @@ go on. It never repeats one.
 **Only one run at a time** uses a provider. The [record of all calls](broker.md)
 in `$XDG_STATE_HOME/modernflowbench/broker` keeps a lock for it. If this record
 is missing or damaged, no run goes on and no other one starts, because nobody
-could tell which calls were made for the same account. Restore it from a copy.
-Without one, a new record starts only after you have moved both `broker` and
-`runs` away. That gives up all open runs, and the new record does not know what
-was used before.
+could tell which calls were made for the same account.
+[Restore it from a copy](#copies-of-private-state). Without one, a new record
+starts only after you have moved both `broker` and `runs` away. That gives up all
+open runs, and the new record does not know what was used before.
 
 If the allowance is used up, the command stops with what the provider said.
 `resume` goes on once the connection reports that calls are possible again. An
@@ -712,6 +712,35 @@ command holds them for too long, only the places of the plan are known, and
 `launched` and `graded` are missing. `next` is `resume` for an open run that can go on
 and `inspect_report` for a closed one, after an answer of another model or after
 a call paid outside the subscription. Progress goes to the error output.
+
+### Copies of private state
+
+**Copy `broker` and `runs` together, while no command runs, and again after the
+last command.** Both keep the attempts of each plan. Before a question, a key or
+a look at the usage page, `run` and `resume` compare them:
+
+| What they find | What it means |
+| --- | --- |
+| The record has a call of an attempt that the run does not know. | The folder of the run is an older copy, or it is gone. Going on would send calls again. |
+| The run has started an attempt that the record does not know. | The record is an older copy and misses calls. |
+
+Then the command ends with `invalid_artifact`, says which of the two is too old,
+and asks, sends, grades and changes nothing. Restore that one from a newer copy.
+Without one, only a new plan goes on. It starts from nothing and has limits of
+its own. `bench report` still shows a run that is there. Other plans in the same
+record do not matter, and neither does a command that ended early or a
+[loss of power](trials.md#power-lab).
+
+**Some older copies look right, and nobody can tell:**
+
+- `broker` and `runs` come back from the same older copy. Then `resume` sends
+  the calls after that copy again. It asks no question as long as the yes to this
+  plan is there, and that one is older than the first call.
+- A copy made while an agent was at work can miss its later calls. Its place
+  counts as used in both, so none of them is sent again.
+- Other things that only the record knows, such as an approval that somebody took
+  back or a limit of the provider, can be missing in an older copy of it in which
+  no attempt is missing.
 
 ### Reproduce a run
 

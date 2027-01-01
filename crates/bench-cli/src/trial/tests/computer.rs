@@ -266,6 +266,34 @@ fn older_journals_go_on_without_notes_and_unknown_ones_do_not() {
     }
 }
 
+#[test]
+fn attempts_of_an_older_journal_fit_to_their_record() {
+    for version in [3, 4] {
+        let plan = fixture::subscription_plan();
+        let fake = Fake::new(|inside, _| {
+            if inside.ask(1).is_some() {
+                inside.answer();
+            }
+        });
+        let runner = fake.create_with(&plan, WORKER, quota(&plan)).unwrap();
+        let (mut runner, _ledger, broker, _) = signed_in(runner);
+        let trial = next(&mut runner, &broker, |_| accepted(1)).unwrap();
+        // Earlier builds have given it this name.
+        let name = json!(["trial", trial.report().attempt]).to_string();
+        let name = format!("{:x}", Sha256::digest(name));
+        older(&runner.database().unwrap(), version);
+        drop(runner);
+        let mut runner = fake.open(&plan).unwrap();
+        next(&mut runner, &broker, |_| accepted(2)).unwrap();
+        drop(runner);
+        let started = grading::Grades::started(&fake.dir(), &plan).unwrap();
+        let attempts = broker.attempts(plan_id(&plan)).unwrap();
+        assert_eq!((started.len(), attempts.len()), (2, 2));
+        assert!(started.iter().all(|attempt| attempts[attempt]));
+        assert!(started.contains(&name));
+    }
+}
+
 /// A run can only go on if its journal has exactly the tables of its version.
 #[test]
 fn the_tables_of_a_version_never_change() {

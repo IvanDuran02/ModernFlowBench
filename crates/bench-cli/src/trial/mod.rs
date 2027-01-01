@@ -144,6 +144,16 @@ impl From<broker::Error> for Error {
     }
 }
 
+/// What the broker calls this plan.
+pub(crate) fn plan_id(plan: &Locked) -> Id {
+    Id::bind(("plan", plan.draft().digest()))
+}
+
+/// What the broker calls an attempt.
+fn known_as(attempt: &str) -> Id {
+    Id::bind(("trial", attempt))
+}
+
 /// One place in the schedule for one new attempt. It allows nothing yet.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Turn {
@@ -180,7 +190,7 @@ impl Turn {
         Scope {
             principal,
             plan: self.plan,
-            attempt: Id::bind(("trial", &*self.attempt)),
+            attempt: known_as(&self.attempt),
             data: self.data,
             purpose: Purpose::Pilot,
             route,
@@ -493,7 +503,7 @@ impl<'p> Runner<'p> {
             retry_of,
             attempt,
             run: self.run.digest().to_owned(),
-            plan: Id::bind(("plan", self.plan.draft().digest())),
+            plan: plan_id(self.plan),
             data: self.data(),
         })
     }

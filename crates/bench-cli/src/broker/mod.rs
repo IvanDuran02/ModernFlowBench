@@ -13,6 +13,7 @@ pub use provider::{Call, Left, Outcome, Provider, Simulated};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     io::Read,
     path::Path,
     sync::{Mutex, MutexGuard},
@@ -652,6 +653,11 @@ impl Broker {
     /// operation as a cursor. This has no provider or admission side effects.
     pub fn journal(&self, after: Option<Id>) -> Result<Vec<Entry>> {
         self.state()?.store.journal(after)
+    }
+    /// Every attempt of this plan that has a place here, named by its ID in
+    /// hexadecimal digits, and whether one of its requests can have left.
+    pub(crate) fn attempts(&self, plan: Id) -> Result<BTreeMap<String, bool>> {
+        self.state()?.store.attempts(plan)
     }
     pub fn calls(&self) -> Result<u64> {
         Ok(self.state()?.provider.calls)

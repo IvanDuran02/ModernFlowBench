@@ -787,12 +787,18 @@ fn older_journals_keep_pause_warnings_on_both_summaries() {
         doc["places"][0]["attempts"][0]["activity_reason"],
         "not_recorded"
     );
+    assert!(doc["system_changes"].is_null());
+    assert_eq!(doc["system_changes_reason"], "not_recorded");
     for arm in doc["arms"].as_array().unwrap() {
         assert_eq!(arm["paired"]["pause_reason"], "not_recorded");
         assert!(arm["paired"]["includes_pause"].is_null());
     }
     for output in [report.text(), report.html()] {
         assert_eq!(output.matches("Activity unknown (not recorded)").count(), 1);
+        assert_eq!(
+            output.matches("Nobody looked whether the system").count(),
+            1
+        );
         let summaries: Vec<_> = output
             .lines()
             .filter(|l| l.contains("weighted mean"))

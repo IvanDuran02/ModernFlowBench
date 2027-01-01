@@ -5,7 +5,7 @@
 
 mod cells;
 
-use super::{Error, Noted, Receipt, Result, journal};
+use super::{Error, Noted, Receipt, Result, journal, known_as};
 use crate::broker::storage::{self, DirectoryLock};
 use modernflowbench_core::suite::{
     Controls, Driver, End, Grade, Grader, Locked, Refusal, Run, Stamp, Trial,
@@ -121,12 +121,16 @@ impl<'p> Grades<'p> {
         Ok(Some(store))
     }
 
-    /// Whether an agent of this run has ever started. Unlike all others, this
-    /// needs no grade journal.
-    pub fn begun(dir: &Path, plan: &Locked) -> Result<bool> {
+    /// Every attempt of this run whose agent may have got its task, named as in
+    /// [`Broker::attempts`]. Unlike all others, this needs no grade journal.
+    ///
+    /// [`Broker::attempts`]: crate::broker::Broker::attempts
+    pub(crate) fn started(dir: &Path, plan: &Locked) -> Result<BTreeSet<String>> {
         let _lock = storage::lock(dir)?;
         let db = journal::open_for(dir, plan)?;
-        Ok(db.prepare("SELECT 1 FROM launch")?.exists([])?)
+        let mut rows = db.prepare("SELECT attempt FROM launch")?;
+        let rows = rows.query_map([], |row| row.get::<_, String>(0))?;
+        rows.map(|attempt| Ok(known_as(&attempt?).hex())).collect()
     }
 
     /// Open finished trials without recovering or continuing the run. Make
@@ -317,6 +321,13 @@ impl<'p> Grades<'p> {
             launched: places.len(),
             graded: places.values().filter(|graded| **graded).count(),
         })
+    }
+
+    /// Whether a run through a subscription can still start an attempt. After a
+    /// limit this can be a second one at a place that is already used.
+    pub fn due(&self) -> Result<bool> {
+        let (cell, _) = journal::provider::next(&self.trials()?)?;
+        Ok(cell < self.plan.schedule().len())
     }
 
     pub fn barred(&self) -> Result<Barred> {

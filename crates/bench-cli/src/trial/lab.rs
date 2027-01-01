@@ -709,12 +709,15 @@ fn a_provider_limit_ends_an_installed_program_like_a_script() {
 
     let waiting = "Subscription allowance used up";
     let large = r#"content="x" * (8 << 20)"#;
-    // The program ends before the refusal, or waits longer than that. After an
-    // error the relay waits until it is stopped.
-    let check = |(state, end, patience), content, (expected, code), detail: &str| {
+    // The refusal comes after this many milliseconds. The program ends before
+    // that, or waits longer. Or it closes its connection before, and only later
+    // is it clear how it goes on. After an error the relay waits until it is
+    // stopped.
+    let check = |(state, end, patience), wait, content, (expected, code), detail: &str| {
         let scratch = Scratch::new();
         let path = scratch.0.join("program");
         let program = ending(state, end, patience).replace(r#"content="text""#, content);
+        let program = program.replace("time.sleep(0.1)", "time.sleep(0.7)");
         executable(&path, program.as_bytes());
         let plan = pinned(&path);
         let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
@@ -723,15 +726,13 @@ fn a_provider_limit_ends_an_installed_program_like_a_script() {
         let runner =
             Runner::create_installed(&dir, &plan, stamp, agent, none, quota(&plan)).unwrap();
         let (mut runner, _ledger, broker, _) = signed_in(runner);
-        // Give the relay its second to see that a program goes on.
-        let wait = if end == "stay" { 2_000 } else { 600 };
         let trial = next(&mut runner, &broker, |_| {
             sleep(Duration::from_millis(wait));
             limited()
         })
         .unwrap();
         let report = trial.report();
-        let case = format!("{state}, {end}, {patience}: {report:?}");
+        let case = format!("{state}, {end}, {patience}, {wait}: {report:?}");
         // The coordinator can stop it before it is gone.
         let status = report.exit_code.filter(|code| *code != 0);
         assert_eq!((report.end, status), (expected, code), "{case}");
@@ -748,43 +749,31 @@ fn a_provider_limit_ends_an_installed_program_like_a_script() {
     };
     let text = r#"content="text""#;
     let (broken, too_large) = (harness::broken_exchange().1, harness::too_large().1);
+    let (waits, done) = ((End::Interrupted, None), (End::Collected, None));
+    let (fails, killed) = ((End::Exited, Some(3)), (End::Interrupted, Some(137)));
     let check = &check;
     std::thread::scope(|scope| {
-        for (program, content, end, detail) in [
+        for (program, wait, content, end, detail) in [
+            (("open", "done", 60.), 600, text, waits, waiting),
+            (("open", "done", 0.3), 600, text, done, ""),
+            (("open", "exit", 0.3), 600, text, fails, ""),
+            (("open", "kill", 0.3), 600, text, killed, "signal"),
             (
                 ("open", "done", 60.),
-                text,
-                (End::Interrupted, None),
-                waiting,
-            ),
-            (("open", "done", 0.3), text, (End::Collected, None), ""),
-            (("open", "exit", 0.3), text, (End::Exited, Some(3)), ""),
-            (
-                ("open", "kill", 0.3),
-                text,
-                (End::Interrupted, Some(137)),
-                "signal",
-            ),
-            (
-                ("open", "done", 60.),
+                600,
                 large,
                 (End::Refused, None),
                 &*too_large,
             ),
-            (
-                ("open", "stay", 0.3),
-                text,
-                (End::Interrupted, None),
-                &*broken,
-            ),
-            (
-                ("body", "stay", 0.3),
-                text,
-                (End::Interrupted, None),
-                &*broken,
-            ),
+            // The relay had its second to see that the program goes on.
+            (("open", "stay", 0.3), 2_000, text, waits, &*broken),
+            (("body", "stay", 0.3), 2_000, text, waits, &*broken),
+            // It is still in that second.
+            (("open", "stay", 0.3), 600, text, waits, &*broken),
+            (("open", "close-exit", 0.3), 600, text, fails, "no answer"),
+            (("open", "close-done", 0.3), 600, text, done, ""),
         ] {
-            scope.spawn(move || check(program, content, end, detail));
+            scope.spawn(move || check(program, wait, content, end, detail));
         }
     });
 }

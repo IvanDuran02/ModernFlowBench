@@ -273,6 +273,11 @@ impl Talk<'_> {
 
     /// After a limit of the provider the worker may be in the middle of its
     /// last line. Give it time for the rest, but never for a new one.
+    ///
+    /// A script that writes half a line may still wait for its reply. A relay
+    /// writes half a line only when its program does not wait any more. Without
+    /// the rest, nobody knows what the program would have done. But it could not
+    /// have gone on after this call, so it gets no other try.
     pub(super) fn rest_of_line(&mut self, approval: Option<Approval<'_>>) -> Option<Ended<String>> {
         let until = boot_ms() + REST_MS;
         let unfinished = |talk: &Self| {
@@ -288,7 +293,12 @@ impl Talk<'_> {
             super::tests::waiting();
             either(self.stream, None);
         }
-        self.over(approval)
+        let end = self.over(approval);
+        end.or_else(|| {
+            let broken = self.program.is_some() && unfinished(self);
+            // After the deadline the time decides, as without a limit.
+            broken.then(|| self.valid().and(Err(harness::broken_exchange())))
+        })
     }
 
     /// The conversation has ended without an answer, but what was written

@@ -620,7 +620,7 @@ assert jobs["shards"]["if"] == "needs.selection.outputs.shards != '[]'", "skip o
 assert jobs["shards"]["strategy"]["matrix"]["shard"] == (
     "${{ fromJSON(needs.selection.outputs.shards) }}"
 ), "start only the selected jobs"
-assert jobs["shards"]["timeout-minutes"] == 60, "keep the time limit per share"
+assert jobs["shards"]["timeout-minutes"] == 90, "keep the time limit per share"
 check = jobs["shards"]["steps"][-1]
 assert check["id"] == "check" and check["run"] == (
     ".venv/bin/python -I scripts/check-mutations.py --shard ${{ matrix.shard }}"

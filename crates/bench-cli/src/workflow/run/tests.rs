@@ -1,6 +1,8 @@
 mod again;
+mod copies;
 mod lost;
 mod other;
+mod pause;
 mod power;
 mod report;
 
@@ -90,12 +92,16 @@ struct Visit {
     cancel: Arc<AtomicBool>,
     log: Vec<Event>,
     asked: Vec<String>,
+    /// This computer stands still for so long during each wait for the provider.
+    stall: Duration,
 }
 
 struct Model {
     reply: Box<dyn FnMut(usize) -> (Simulated, String)>,
     /// The replies to the calls with these numbers break off.
     breaks: Vec<usize>,
+    /// Without a connection, the calls with these numbers never leave.
+    unsent: Vec<usize>,
     /// At this call the model is still at work when the time runs out.
     slow: Option<usize>,
     /// At this call there is still no connection when the time runs out.
@@ -129,6 +135,10 @@ impl broker::Provider for Model {
             return Outcome::Broken {
                 retry_at_boot_ms: None,
             };
+        }
+        if self.unsent.contains(&(self.calls + 1)) {
+            self.calls += 1;
+            return Outcome::Unsent;
         }
         let now = Some(self.calls + 1);
         if self.slow == now || self.unconnected == now {
@@ -228,6 +238,7 @@ impl Visit {
             model: Model {
                 reply: Box::new(accepted),
                 breaks: vec![],
+                unsent: vec![],
                 slow: None,
                 unconnected: None,
                 after: false,
@@ -246,6 +257,7 @@ impl Visit {
             cancel: Arc::default(),
             log: vec![],
             asked: vec![],
+            stall: Duration::ZERO,
         }
     }
     fn saying(answer: bool) -> Self {
@@ -435,7 +447,14 @@ impl Bench {
     /// After the attempt at this place there is too little memory for its
     /// grade, and somebody stops.
     fn stop_before_grade(&self, place: usize, visit: &Visit) {
-        self.room(&[until(place), vec![LITTLE]].concat());
+        self.stop_at(&[until(place), vec![LITTLE]].concat(), visit);
+    }
+    /// The same after that grade, when the command looks for another one.
+    fn stop_after_grade(&self, place: usize, visit: &Visit) {
+        self.stop_at(&[until(place), vec![MUCH, LITTLE]].concat(), visit);
+    }
+    fn stop_at(&self, looks: &[u64], visit: &Visit) {
+        self.room(looks);
         let cancel = visit.cancel.clone();
         let stop = move || cancel.store(true, Ordering::Relaxed);
         self.waited.replace(Some(Box::new(stop)));
@@ -453,6 +472,7 @@ impl Bench {
             cancel,
             log,
             asked,
+            stall,
         } = visit;
         let person = answer.is_some();
         let told = model.told.clone();
@@ -469,8 +489,10 @@ impl Bench {
             if matches!(event, Event::Key) {
                 assert_eq!(self.looks.get(), looks.get());
             }
-            if matches!(event, Event::Wait(Wait::Bill(_))) {
-                told.set(true);
+            match event {
+                Event::Wait(Wait::Pause(_)) => sleep(*stall),
+                Event::Wait(Wait::Bill(_)) => told.set(true),
+                _ => (),
             }
             log.push(event);
         };
@@ -946,8 +968,11 @@ fn two_first_runs_share_one_ledger() {
     assert!(visit.model.connected == 0 && missing(&bench.dir()));
     assert!(missing(&place.with_file_name("new_broker")));
 
+    // Nothing of that yes is left, because it did not lead to a run.
     held.take();
-    let shown = bench.go(How::First, &mut Visit::alone()).unwrap();
+    let stop = bench.go(How::First, &mut Visit::alone()).err();
+    assert!(matches!(stop, Some(Stop::Unattended)), "{stop:?}");
+    let shown = bench.go(How::First, &mut Visit::saying(true)).unwrap();
     assert_eq!(shown.code, Some(0));
 }
 
@@ -1228,7 +1253,7 @@ Runs       6, each for up to 15 min and 40 calls to the model
            and up to 6 more if a limit of the provider ends one
            Each can take 10 min more if it waits for the provider, so 25 min
 Repeats    If a reply breaks off, the same request is sent again, at most twice in
-           a row and 10 times in each run. Both the broken call and the new one can
+           a row and 9 times in each run. Both the broken call and the new one can
            use up allowance or cost extra.
 Grades     If other programs on this computer get in the way, a result is graded again
            after the last run. No result is graded more than 3 times, for any arm.

@@ -11,7 +11,15 @@ use crate::{
         suite::check::{exact, time},
     },
 };
-use modernflowbench_core::suite::{MAX_BROKEN_REPLIES, Namespace};
+use modernflowbench_core::suite::{MAX_BROKEN_REPLIES, MAX_RESENDS, Namespace};
+
+fn often(count: u64) -> String {
+    match count {
+        1 => "once".into(),
+        2 => "twice".into(),
+        _ => format!("{count} times"),
+    }
+}
 
 /// A plan of an earlier version gives nothing back, and its text stays the same.
 fn waits(seconds: u64, longest: u64) -> Option<String> {
@@ -84,17 +92,16 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
     let waits = waits(seconds, longest);
     runs.extend(waits.as_deref());
     entry("Runs", &runs);
-    let resent = format!(
-        "a row and {MAX_BROKEN_REPLIES} times in each run. Both the broken call and the new one can"
+    let row = format!(
+        "If a reply breaks off, the same request is sent again, at most {} in",
+        often(MAX_RESENDS)
     );
-    entry(
-        "Repeats",
-        &[
-            "If a reply breaks off, the same request is sent again, at most twice in",
-            &resent,
-            "use up allowance or cost extra.",
-        ],
+    // The last one of the broken replies ends the run of the agent.
+    let all = format!(
+        "a row and {} in each run. Both the broken call and the new one can",
+        often(MAX_BROKEN_REPLIES - 1)
     );
+    entry("Repeats", &[&row, &all, "use up allowance or cost extra."]);
     let most =
         format!("after the last run. No result is graded more than {MOST} times, for any arm.");
     entry(

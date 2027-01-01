@@ -78,6 +78,43 @@ fn a_question_is_asked_once_and_allows_only_its_own_digest() {
 }
 
 #[test]
+fn a_yes_that_may_be_used_up_is_mentioned_and_asked_for_again() {
+    let state = Scratch::new();
+    let derive = || subject(&sha('5'), "all of it");
+    for (before, shown) in [(0, "all of it"), (1, "Once more.\n\nall of it")] {
+        let absent = renew(&state.0, Operation::Build, "Once more.", None, derive);
+        assert_eq!(absent.err(), Some(Refused::Unattended));
+        assert_eq!(files(&state.0).len(), before);
+        let mut ask = |screen: &str| {
+            assert_eq!(screen, shown);
+            true
+        };
+        let allowed = renew(
+            &state.0,
+            Operation::Build,
+            "Once more.",
+            Some(&mut ask),
+            derive,
+        );
+        assert_eq!(allowed.unwrap().digest(), &sha('5'));
+        assert_eq!(files(&state.0).len(), before + 1);
+    }
+    // A yes to something else is none to this.
+    let mut ask = |screen: &str| screen == "all of it";
+    let other = || subject(&sha('6'), "all of it");
+    assert!(
+        renew(
+            &state.0,
+            Operation::Build,
+            "Once more.",
+            Some(&mut ask),
+            other
+        )
+        .is_ok()
+    );
+}
+
+#[test]
 fn without_a_yes_nothing_is_stored() {
     let state = Scratch::new();
     let derive = || subject(&sha('5'), "");

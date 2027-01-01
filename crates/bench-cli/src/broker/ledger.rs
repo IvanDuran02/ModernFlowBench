@@ -76,7 +76,7 @@ impl Lease {
     }
 }
 
-fn check_pool(
+pub(super) fn check_pool(
     db: &Connection,
     id: &str,
     unit: &str,
@@ -529,6 +529,14 @@ impl Store {
             reasons,
             observations,
         }))
+    }
+
+    pub(super) fn attempts(&self, plan: Id) -> Result<BTreeMap<String, bool>> {
+        let mut rows = self.db.prepare(
+            "SELECT attempt,id IN (SELECT lease_id FROM dispatch) FROM lease WHERE plan_digest=?",
+        )?;
+        let rows = rows.query_map([plan.hex()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub(super) fn journal(&self, after: Option<Id>) -> Result<Vec<Entry>> {

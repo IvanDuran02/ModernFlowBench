@@ -27,6 +27,7 @@ use crate::{
         self, Receipt, Runner, Visible, Wait,
         grading::{Barred, Grades, Progress},
         harness::Installed,
+        plan_id,
     },
     verifier::load,
 };
@@ -50,6 +51,9 @@ use std::{
 const RUNS: &str = "runs";
 const LEDGER: &str = "broker";
 const SEEN: &str = "provider.log";
+/// Nothing here knows whether the calls of such a plan were already made.
+const GONE: &str = "You have already allowed this plan, but it has no run here. If its run was
+moved away or deleted, all of its calls are sent again.";
 /// Waiting this long since the last recheck makes the controls old.
 const OLD_MS: i64 = 60 * 60 * 1000;
 /// Launches in a row that did not get to the task.
@@ -104,6 +108,11 @@ pub enum Stop {
     Names,
     /// The ledger of the provider calls is missing or damaged.
     Ledger,
+    /// The ledger misses attempts of this run, so it is an older copy.
+    OldLedger,
+    /// The ledger has calls of this plan that its run misses. The run is an
+    /// older copy, or it is gone.
+    OldRun,
     Busy,
     Unattended,
     Declined,
@@ -520,6 +529,34 @@ fn ledger(state: &Path) -> Result<Broker, Stop> {
     })
 }
 
+/// The ledger and the run both keep the attempts of a plan. An older copy of
+/// one of them misses the last ones, and going on would repeat calls or forget
+/// them.
+///
+/// An attempt gets its place in the ledger before the run keeps its launch, and
+/// only then its first call goes into the ledger. So the two also agree if a
+/// command ends in between. Whoever calls this holds the ledger.
+fn agree(ledger: &Broker, dir: &Path, plan: &Locked) -> Result<(), Stop> {
+    let places = ledger.attempts(plan_id(plan)).map_err(|_| Stop::Ledger)?;
+    let started = match missing(dir) {
+        true => BTreeSet::new(),
+        false => turns(|| Grades::started(dir, plan)).map_err(|error| match error {
+            trial::Error::Busy => Stop::Busy,
+            _ => stages::Error::Storage.into(),
+        })?,
+    };
+    if started.iter().any(|attempt| !places.contains_key(attempt)) {
+        return Err(Stop::OldLedger);
+    }
+    // A place without a call proves nothing, because its agent may never have
+    // started.
+    let mut called = places.iter().filter(|(_, called)| **called);
+    if called.any(|(attempt, _)| !started.contains(attempt)) {
+        return Err(Stop::OldRun);
+    }
+    Ok(())
+}
+
 /// The very first run makes the ledger, before the folder of the runs. Without
 /// a ledger, that folder says that one was lost, and with it which calls were
 /// made for the same account.
@@ -546,28 +583,27 @@ fn status(run_id: String, dir: &Path, plan: &Locked) -> (Shown, Option<Halt>) {
     let read = || {
         let Some(grades) = Grades::open_existing(dir, plan)? else {
             // This journal is older than the first launch.
-            return match Grades::begun(dir, plan)? {
-                true => Err(trial::Error::Storage),
-                false => Ok(Default::default()),
+            return match Grades::started(dir, plan)?.is_empty() {
+                true => Ok(Default::default()),
+                false => Err(trial::Error::Storage),
             };
         };
         let progress = grades.progress()?;
         let left = progress.graded < progress.launched || !grades.disturbed()?.is_empty();
-        Ok(match grades.sealed()? {
-            true => {
-                let code = crate::report::finished(&grades)?;
-                (progress, Some(code), None, left)
-            }
-            false => (progress, None, over(plan, &grades.barred()?), left),
-        })
+        if grades.sealed()? {
+            let code = crate::report::finished(&grades)?;
+            return Ok((progress, Some(code), None, false));
+        }
+        // Until then `resume` still has something to do. The last place can
+        // be used and still have a second attempt.
+        let done = !left && grades.due()?;
+        Ok((progress, None, over(plan, &grades.barred()?), done))
     };
     let places = plan.schedule().len();
     let mut over = None;
     let (progress, code, halt) = match turns(read) {
-        Ok((progress, code, found, left)) => {
+        Ok((progress, code, found, done)) => {
             over = found;
-            // Until then `resume` still has something to do.
-            let done = !left && progress.launched < places;
             let halt = over.clone().filter(|_| done).unwrap_or(Halt::Open);
             (Some(progress), code, code.is_none().then_some(halt))
         }
@@ -609,9 +645,9 @@ fn run_with(
     if how == How::Again && missing(&dir) {
         return Err(Stop::Unknown);
     }
+    let (plan, _) = stages::launch(state, &format!("plan_{}", &**id))?;
     let mut over = None;
     if !missing(&dir) {
-        let (plan, _) = stages::launch(state, &format!("plan_{}", &**id))?;
         let shown;
         (shown, over) = status(run_id.clone(), &dir, &plan);
         if how == How::First || shown.halt != Some(Halt::Open) {
@@ -620,9 +656,14 @@ fn run_with(
     }
     // The lock of the ledger keeps every other run away until this command
     // ends. Nobody answers a question first and learns that afterwards.
+    let take = || {
+        let ledger = ledger(state)?;
+        agree(&ledger, &dir, &plan)?;
+        Ok::<_, Stop>(ledger)
+    };
     let held = match unused(state) {
         true => None,
-        false => Some(ledger(state)?),
+        false => Some(take()?),
     };
     let derive = || {
         let job = Job::read(machine, state, id)?;
@@ -634,8 +675,8 @@ fn run_with(
     let job = match over {
         Some(_) => Job::read(machine, state, id)?,
         None => {
-            // Every look at the agent and its tools takes a while. With a yes
-            // from earlier there is no question in between.
+            // Every look at the agent and its tools takes a while. If the run
+            // goes on with a yes from earlier, there is no question in between.
             let mut warn = || {
                 if provider.asks() {
                     tell(Event::Key);
@@ -652,7 +693,13 @@ fn run_with(
                 }
             });
             let ask = ask.as_mut().map(|ask| ask as Ask<'_>);
-            permission::obtain(state, Operation::Run, ask, derive)?.value
+            // A yes allows the calls of one run. If that is gone, an old yes
+            // would send them again.
+            match how {
+                How::First => permission::renew(state, Operation::Run, GONE, ask, derive),
+                How::Again => permission::obtain(state, Operation::Run, ask, derive),
+            }?
+            .value
         }
     };
     let broker = match held {
@@ -669,7 +716,7 @@ fn run_with(
                 })?;
             }
             drop(turn);
-            ledger(state)?
+            take()?
         }
     };
     if how == How::First {
@@ -933,6 +980,30 @@ impl<'a> Course<'a> {
         Ok(())
     }
 
+    /// Wait until the provider takes calls again, if the ledger knows of a pause.
+    /// Only a call can begin another one, and no other command can make one now.
+    fn paused(&mut self) -> Result<(), Halt> {
+        let until = self.broker.pause(plan_id(&self.job.plan));
+        let began = self.machine.now();
+        let Some(until) = until
+            .map_err(|_| Halt::Storage)?
+            .filter(|until| *until > began)
+        else {
+            return Ok(());
+        };
+        // After the last place there is nothing to wait for.
+        if !turns(|| Grades::open(self.dir, &self.job.plan))?.due()? {
+            return Ok(());
+        }
+        (self.tell)(Event::Wait(Wait::Pause(until)));
+        while self.machine.now() < until {
+            self.calm()?;
+            self.machine.wait();
+        }
+        self.idle_ms += self.machine.now() - began;
+        Ok(())
+    }
+
     /// Wait until this much is free, with the disk of this folder. A place is
     /// only taken after that. `true` if this had to wait.
     fn room(&mut self, folder: &Path, claim: Limits) -> Result<bool, Halt> {
@@ -1055,6 +1126,8 @@ impl<'a> Course<'a> {
                 None => Ok(false),
             };
         }
+        // This can take so long that the looks below would be old.
+        self.paused()?;
         let claim = self.job.trial().map_err(|_| Halt::Unmeasured)?;
         self.roomy(&[claim])?;
         if self.idle_ms >= OLD_MS {
@@ -1062,7 +1135,8 @@ impl<'a> Course<'a> {
             // may no longer work.
             return Ok(true);
         }
-        // Nothing may wait from here on, or the looks above are old.
+        // From here on only the connection is asked. Nothing waits for space or
+        // for the provider any more, or the looks above would be old.
         let mut runner = self.open()?;
         let Some(turn) = runner.turn()? else {
             return Ok(false);

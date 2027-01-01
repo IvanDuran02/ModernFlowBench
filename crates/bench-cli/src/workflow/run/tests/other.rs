@@ -126,6 +126,33 @@ fn a_limit_after_another_model_leads_to_no_second_attempt() {
     assert_eq!(places(shown.progress), (1, 1));
 }
 
+/// The place is used, but it could still get a second attempt.
+#[test]
+fn a_limit_after_another_model_in_the_last_place_says_the_same_each_time() {
+    let twice = |worker: &mut Worker<'_>, _: &str| {
+        let _ = worker.ask(1, &body()).and_then(|_| worker.ask(2, &body()));
+    };
+    let Some(bench) = Bench::with(twice) else {
+        return;
+    };
+    let mut visit = Visit::saying(true);
+    visit.model.reply = Box::new(|n| match n {
+        11 => counted(n, LITE),
+        12 => used_up(),
+        _ => counted(n, "Model-1.5"),
+    });
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (over(), None));
+    assert_eq!((places(shown.progress), visit.model.calls), ((6, 6), 12));
+    for how in [How::First, How::Again] {
+        let mut visit = Visit::alone();
+        let shown = bench.go(how, &mut visit).unwrap();
+        assert_eq!((shown.halt, shown.code), (over(), None));
+        assert_eq!(places(shown.progress), (6, 6));
+        assert!(visit.log.is_empty() && visit.model.connected == 0);
+    }
+}
+
 /// Nothing is left to stop, so the run gets its evaluation.
 #[test]
 fn another_model_in_the_last_place_still_closes_the_run() {
@@ -142,6 +169,24 @@ fn another_model_in_the_last_place_still_closes_the_run() {
     assert_eq!(visit.events(), ["controls", "checked", "graded 6"]);
     assert_eq!(visit.model.connected, 0);
     assert_eq!(drifts(&bench)[5], "mismatch");
+}
+
+/// Every place has its grade, but the command ended before it closed the run.
+#[test]
+fn a_run_that_only_has_to_be_closed_can_go_on() {
+    let Some(bench) = Bench::new() else { return };
+    let mut visit = other_at(6);
+    bench.stop_after_grade(6, &visit);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(places(shown.progress), (6, 6));
+    assert_eq!(shown.halt, Some(Halt::Cancelled));
+
+    let shown = bench.go(How::First, &mut Visit::alone()).unwrap();
+    assert_eq!((shown.halt, shown.code), (Some(Halt::Open), None));
+    let mut visit = Visit::alone();
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!(visit.model.connected, 0);
 }
 
 #[test]

@@ -252,6 +252,31 @@ impl Broker {
         s.store.reserve(t, now, login, Some(grant))
     }
 
+    /// Until when the provider accepts no other attempt of this plan. This only
+    /// looks, with the rule that [`Self::reserve_subscription`] waits by. That
+    /// one also names whatever else is in the way. Only a call begins a pause.
+    pub fn pause(&self, plan: Id) -> Result<Option<i64>> {
+        let s = self.state()?;
+        let Some(session) = s.session else {
+            return Ok(None);
+        };
+        let (db, boot) = (&s.store.db, &s.store.boot);
+        let pool = account(session.route, session.window);
+        // A wait would not help a plan that is stopped.
+        if stopped(db, &pool, plan, boot)?.is_some()
+            || !db
+                .prepare("SELECT 1 FROM pause WHERE account_pool=?")?
+                .exists([&pool])?
+        {
+            return Ok(None);
+        }
+        match ledger::check_pool(db, &pool, "calls", i64::MAX, s.now(), boot) {
+            Err(Error::Throttled(until)) => Ok(Some(until)),
+            Err(error @ (Error::Storage | Error::Busy)) => Err(error),
+            _ => Ok(None),
+        }
+    }
+
     /// Consent and login must cover handoff. The controller checks the
     /// window separately before launch and again at each dispatch.
     pub(crate) fn subscription_deadline(&self, lease: &Lease) -> Result<i64> {

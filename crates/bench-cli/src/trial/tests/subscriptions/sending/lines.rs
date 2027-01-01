@@ -2,6 +2,7 @@
 //! script and an installed program have to get the same verdict, except for one
 //! that closes its connection and goes on.
 use super::early::{RATES, Waits, ended, solution, until_told};
+use super::installed::opening;
 use super::*;
 use CallOutcome::{Accepted, Broken, Refused, Uncertain};
 use std::{net::Shutdown, thread::scope};
@@ -238,23 +239,115 @@ fn an_unfinished_line_delays_the_end_only_for_a_moment() {
                         refusal()
                     };
                     // A beginning is no mistake and no answer, so the limit
-                    // stays the reason.
+                    // stays the reason. Only a relay says with it that its
+                    // program does not wait any more.
+                    let limited = !installed || line.is_empty();
                     let expected = Expected {
                         name,
                         end: End::Interrupted,
-                        grade: "infra",
+                        grade: if limited { "infra" } else { "uncertain" },
                         calls: &[Refused],
                     };
                     let case = (installed, 60, None);
                     let trial = check(case, work, send, |_| (), &expected);
-                    let evidence = trial.provider().unwrap();
-                    assert_eq!(evidence.provider_limit, Some(ProviderLimit::Allowance));
+                    let limit = trial.provider().unwrap().provider_limit;
+                    assert_eq!(limit, limited.then_some(ProviderLimit::Allowance));
+                    let broke = ended(&trial).1 == harness::broken_exchange().1;
+                    assert_eq!(broke, !limited, "{name} {installed}");
                     let ms = trial.report().duration_ms.unwrap();
                     assert!((least..20_000).contains(&ms), "{name} {installed}: {ms}");
                 });
             }
         }
     });
+}
+
+/// The program has closed its connection, and the relay has said so with the
+/// beginning of its last line. Then the refusal comes. What the program does next
+/// decides, and it never gets another try.
+#[test]
+fn a_program_that_does_not_wait_for_its_reply_gets_no_other_try() {
+    type Case<'a> = (&'static str, u64, End, &'static str, &'a str);
+    let broken = harness::broken_exchange().1;
+    let cases: [Case<'_>; 5] = [
+        ("answers", 60, End::Collected, "verified", ""),
+        ("goes on", 60, End::Interrupted, "uncertain", &*broken),
+        ("fails", 60, End::Exited, "abandoned", "no answer"),
+        ("says nothing", 60, End::Interrupted, "uncertain", &*broken),
+        (
+            "is late",
+            3,
+            End::Timeout,
+            "task_timeout",
+            "no answer in time",
+        ),
+    ];
+    let run = |&(name, seconds, end, grade, detail): &Case<'_>| {
+        let (wrote, written) = signal();
+        let (go_on, needed) = signal();
+        ON_PAUSE.set(Some(Box::new(go_on)));
+        let work = move |speaker: &mut Speaker<'_>| {
+            speaker.ask();
+            let opening = opening(&speaker.worker.session);
+            speaker.worker.write(opening.as_bytes());
+            wrote();
+            // The coordinator knows of the limit and waits for this line.
+            needed();
+            let rest = match name {
+                "answers" => "\"answer\":\"done\"}\n",
+                "goes on" => "\"error\":\"broken_exchange\"}\n",
+                "fails" => return speaker.worker.stream.shutdown(Shutdown::Both).unwrap(),
+                _ => return speaker.rest(),
+            };
+            speaker.worker.write(rest.as_bytes());
+            speaker.rest();
+        };
+        let send = |call: &Call<'_>| {
+            written();
+            while seconds < 60 && call.left().unwrap().send > Duration::from_millis(700) {
+                sleep(Duration::from_millis(5));
+            }
+            refusal()
+        };
+        let expected = Expected {
+            name,
+            end,
+            grade,
+            calls: &[Refused],
+        };
+        let case = (true, seconds, (name == "fails").then_some(3));
+        let trial = check(case, work, send, |_| (), &expected);
+        assert_eq!(ended(&trial).1, detail, "{name}");
+        assert_eq!(trial.provider().unwrap().provider_limit, None, "{name}");
+    };
+    scope(|scope| {
+        for case in &cases {
+            scope.spawn(|| run(case));
+        }
+    });
+}
+
+/// The stop ends the program as well, which closes its connection. If the relay
+/// lives a moment longer, it says so. That proves nothing about a program that
+/// was waiting for its reply.
+#[test]
+fn a_connection_that_the_stop_has_closed_leaves_the_other_try() {
+    STOPPED.set(Some(Box::new(|stopped, _| {
+        stopped.unread.extend(opening("any").as_bytes());
+    })));
+    let work = |speaker: &mut Speaker<'_>| {
+        speaker.ask();
+        speaker.rest();
+    };
+    let expected = Expected {
+        name: "stopped",
+        end: End::Interrupted,
+        grade: "infra",
+        calls: &[Refused],
+    };
+    let trial = check((true, 60, None), work, |_| refusal(), |_| (), &expected);
+    let limit = trial.provider().unwrap().provider_limit;
+    assert_eq!(limit, Some(ProviderLimit::Allowance));
 }
 
 /// An answer behind more bytes than anybody keeps could be there, and nobody

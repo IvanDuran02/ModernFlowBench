@@ -1816,6 +1816,68 @@ fn only_replies_that_broke_off_leave_room_for_another_request() {
     }
 }
 
+/// Until when the ledger wants to wait, and until when a new attempt has to.
+#[track_caller]
+fn waits(b: &Broker, p: Subscription) -> Option<i64> {
+    let known = b.pause(p.plan).unwrap();
+    let reserved = match b.reserve_subscription(p, id(99)) {
+        Ok(lease) => panic!("nothing in the way, {known:?}, {:?}", b.revoke(&lease)),
+        Err(Error::Throttled(until)) => Some(until),
+        Err(_) => None,
+    };
+    assert_eq!(known, reserved);
+    known
+}
+
+#[test]
+fn a_known_pause_lasts_as_long_as_no_attempt_can_start() {
+    let p = plan();
+    let other = Subscription { plan: id(77), ..p };
+    let (_dir, b, lease) = start_plan(p);
+    b.approve_subscription(other, true, true, true).unwrap();
+    assert_eq!(b.pause(p.plan), Ok(None));
+    let refused = b.infer(&lease, call(&lease, 1), rate(Some(5_000)));
+    assert_eq!(refused, Err(Error::Throttled(5_000)));
+    b.revoke(&lease).unwrap();
+    for now in [100, 4_999] {
+        at(&b, now);
+        // It belongs to the account.
+        assert_eq!([waits(&b, p), waits(&b, other)], [Some(5_000); 2]);
+    }
+    at(&b, 5_000);
+    assert_eq!(b.pause(p.plan), Ok(None));
+    b.revoke(&b.reserve_subscription(p, id(12)).unwrap())
+        .unwrap();
+
+    // Nobody waits for something that does not end with the pause.
+    at(&b, 200);
+    let sql = |text: &str| {
+        let changed = b.state().unwrap().store.db.execute(text, []);
+        assert_eq!(changed, Ok(1), "{text}");
+    };
+    let lease = b.reserve_subscription(other, id(13)).err();
+    assert_eq!(lease, Some(Error::Throttled(5_000)));
+    let account = subscription::account(p.route, id(10));
+    sql(&format!(
+        "INSERT INTO rate_stop VALUES('{account}','{}')",
+        p.plan.hex()
+    ));
+    assert_eq!([waits(&b, p), waits(&b, other)], [None, Some(5_000)]);
+    sql("UPDATE pause SET boot_id='another'");
+    assert_eq!(waits(&b, other), None);
+    let boot = b.state().unwrap().store.boot.clone();
+    sql(&format!("UPDATE pause SET boot_id='{boot}'"));
+    assert_eq!(waits(&b, other), Some(5_000));
+    b.end_window(p.route, id(10), None).unwrap();
+    assert_eq!(waits(&b, other), None);
+
+    // Without a sign-in nobody knows which pause counts.
+    b.sign_out().unwrap();
+    assert_eq!(b.pause(p.plan), Ok(None));
+    b.sign_in(window(p, 11)).unwrap();
+    assert_eq!(b.pause(p.plan), Ok(None));
+}
+
 #[test]
 fn a_reply_that_broke_off_can_pause_the_window() {
     let p = breaking(3);

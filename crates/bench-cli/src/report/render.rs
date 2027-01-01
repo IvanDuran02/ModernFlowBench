@@ -590,6 +590,7 @@ impl Report {
             None => "Synthetic run.",
         };
         lines.push(format!("{kind} Harness reports can be incomplete or wrong. These results describe what happened and cannot show cause."));
+        lines.push(self.system());
         lines.push(format!("Time covers {} on {} with verdicts in both arms. Check shares use {} with both reports.",
             count(self.paired_rounds, "round"), count(self.paired_tasks, "task"), count(self.reported_rounds, "round")));
         lines.extend(self.arms.iter().map(Arm::time));
@@ -618,6 +619,28 @@ impl Report {
             lines.push(format!("For all attempts, {messages}."));
         }
         lines
+    }
+
+    /// Whether all agents worked on the same system, as far as anybody can tell.
+    fn system(&self) -> String {
+        let Some(changes) = &self.system_changes else {
+            return "Nobody looked whether the system of this computer changed during this run, because it is from an earlier version.".into();
+        };
+        let Some(first) = changes.first() else {
+            return "There is no sign that the system of this computer changed before the last attempt ended. A file that was rewritten in place leaves none, and nobody looks after that attempt.".into();
+        };
+        let all = self.places.len() + self.others.len();
+        let when = match first.during_attempt {
+            // A lost attempt was over by then.
+            true => "after the start of",
+            // It can be the second one.
+            false => "before",
+        };
+        let signs = count(changes.len(), "sign");
+        format!(
+            "The system of this computer may have changed during this run, first noticed {when} an attempt at place {} of {all}. {signs} in total: each time the kernel was another one, or something was added to a folder of the system or removed from it. This is a sign and no proof. Installing an unrelated program leaves the same sign, and a file that was rewritten in place leaves none.",
+            first.position
+        )
     }
 
     /// How far other programs got in the way of each arm, if they did at all.
@@ -783,7 +806,7 @@ details {{ padding: .4rem 0 }} summary {{ cursor: pointer }} li {{ white-space: 
 mod tests {
     use super::*;
     use crate::report::{
-        ActivityView, compare,
+        ActivityView, Change, compare,
         subscription::{
             Calls, Model,
             tests::{attempt, known, place},
@@ -893,6 +916,37 @@ mod tests {
         assert!(lines(2, None)[0].starts_with("Graded 2 times, because other programs"));
     }
 
+    /// Of a run that noticed no change of the system.
+    fn report(places: Vec<Place>) -> Report {
+        let made = compare::reduce(&places, ["ordinary", "current"]).unwrap();
+        Report {
+            format: "private-report-2",
+            reducer: "paired-subscription-1",
+            run_id: "run".into(),
+            plan_digest: "a".repeat(64),
+            sealed: true,
+            regrade: None,
+            secondary: false,
+            basis: "subscription".into(),
+            agent: None,
+            tasks: None,
+            evaluation_exit_code: 0,
+            system_changes: Some(vec![]),
+            system_changes_reason: None,
+            incomplete_reason: None,
+            arms: made.arms,
+            delta_ppm: made.score.delta_ppm,
+            lower_ppm: made.score.lower_ppm,
+            upper_ppm: made.score.upper_ppm,
+            paired_tasks: made.paired_tasks,
+            paired_rounds: made.paired_rounds,
+            reported_rounds: made.reported_rounds,
+            places,
+            others: vec![],
+            other: None,
+        }
+    }
+
     #[test]
     fn a_single_task_comes_with_a_warning_before_everything_else() {
         let warning = "There is only one task, so this cannot show whether one arm is better than another, whatever the results are.";
@@ -908,31 +962,7 @@ mod tests {
             let places: Vec<_> = rounds
                 .flat_map(|round| ["ordinary", "current"].map(|arm| place(round, arm)))
                 .collect();
-            let made = compare::reduce(&places, ["ordinary", "current"]).unwrap();
-            let report = Report {
-                format: "private-report-2",
-                reducer: "paired-subscription-1",
-                run_id: "run".into(),
-                plan_digest: "a".repeat(64),
-                sealed: true,
-                regrade: None,
-                secondary: false,
-                basis: "subscription".into(),
-                agent: None,
-                tasks: None,
-                evaluation_exit_code: 0,
-                incomplete_reason: None,
-                arms: made.arms,
-                delta_ppm: made.score.delta_ppm,
-                lower_ppm: made.score.lower_ppm,
-                upper_ppm: made.score.upper_ppm,
-                paired_tasks: made.paired_tasks,
-                paired_rounds: made.paired_rounds,
-                reported_rounds: made.reported_rounds,
-                places,
-                others: vec![],
-                other: None,
-            };
+            let report = report(places);
             let (text, html) = (report.text(), report.html());
             assert_eq!(text.starts_with(warning), warned, "{text}");
             let first = html.split("<h1>Task results</h1>").nth(1).unwrap();
@@ -958,6 +988,48 @@ mod tests {
         assert_eq!(lines(Some(600)), expected);
         assert!(lines(None)[0].contains("its deadline stays the same. A timeout after any wait"));
         assert_eq!(lines(None)[1..], expected[1..]);
+    }
+
+    #[test]
+    fn a_report_says_whether_the_system_changed() {
+        let arms = ["ordinary", "current"];
+        let places = (1..).zip(arms).map(|(position, arm)| Place {
+            position,
+            arm: arm.into(),
+            ..place(known(0), vec![])
+        });
+        let mut report = report(places.collect());
+        let sign = |position, during_attempt| Change {
+            position,
+            during_attempt,
+        };
+        let changed = "The system of this computer may have changed during this run, first noticed";
+        for (changes, line) in [
+            (
+                Some(vec![]),
+                "There is no sign that the system of this computer changed before the last attempt ended. A file that was rewritten in place leaves none, and nobody looks after that attempt.".to_owned(),
+            ),
+            (
+                Some(vec![sign(2, false)]),
+                format!("{changed} before an attempt at place 2 of 2. 1 sign in total"),
+            ),
+            (
+                Some(vec![sign(1, true), sign(2, false), sign(2, true)]),
+                format!("{changed} after the start of an attempt at place 1 of 2. 3 signs in total"),
+            ),
+            (None, "Nobody looked whether the system of this computer changed".into()),
+        ] {
+            let proof = changes.as_ref().is_some_and(|changes| !changes.is_empty());
+            report.system_changes = changes;
+            for (shown, start) in [(report.text(), ""), (report.html(), "<p>")] {
+                let start = format!("{start}{line}");
+                let mut lines = shown.lines().filter(|found| found.starts_with(&start));
+                let line = lines.next().unwrap();
+                assert_eq!(line.contains("This is a sign and no proof."), proof);
+                assert!(lines.next().is_none(), "{shown}");
+                assert_eq!(shown.matches("system of this computer").count(), 1);
+            }
+        }
     }
 
     #[test]

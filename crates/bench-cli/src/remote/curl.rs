@@ -64,9 +64,9 @@ pub enum Sent {
     /// The same, because nobody waits any more after the deadline.
     Late {
         body: Vec<u8>,
-        /// When how many of these bytes were here, in milliseconds after we
-        /// first saw that the deadline had passed. Before that it is negative.
-        /// The clock goes on while the computer sleeps.
+        /// When how many of these bytes were here, in milliseconds after the
+        /// deadline. Before that it is negative. The clock goes on while the
+        /// computer sleeps.
         came: Vec<(i64, usize)>,
     },
 }
@@ -182,7 +182,7 @@ impl Sender {
         // until `connects` at most, and only then a request can still start.
         let mut handed = false;
         let mut connects = Instant::now();
-        let (mut came, mut passed) = (Vec::new(), None);
+        let (mut came, mut deadline, mut passed) = (Vec::new(), i64::MIN, false);
         loop {
             let before = reply.bytes.len();
             let open = reply.read() | report.read();
@@ -203,19 +203,24 @@ impl Sender {
                 }
                 return self.judge(status, &report.bytes, reply.bytes);
             }
-            let asked = Instant::now();
+            let (asked, asked_ms) = (Instant::now(), boot_ms());
             let Some(now) = left().filter(|now| !now.reply.is_zero()) else {
-                let Some(passed) = passed else {
+                if !passed {
                     return ended(handed, Reason::Stopped, reply.bytes);
-                };
-                came.iter_mut().for_each(|(at, _)| *at -= passed);
+                }
+                came.iter_mut().for_each(|(at, _)| *at -= deadline);
                 return Sent::Late {
                     body: reply.bytes,
                     came,
                 };
             };
             if now.send.is_zero() {
-                passed.get_or_insert_with(boot_ms);
+                passed = true;
+            } else {
+                // Not when we notice that it has passed. Until then something
+                // can come, and it would look like it came before.
+                let send = now.send.as_millis().try_into().unwrap_or(i64::MAX);
+                deadline = deadline.max(asked_ms.saturating_add(send));
             }
             if now.send.is_zero() && handed && reply.bytes.is_empty() && Instant::now() < connects {
                 // curl's clock stands still while the computer sleeps. It would

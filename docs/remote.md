@@ -35,7 +35,8 @@ The [agent file](commands.md#the-agent-file-agent-preset-1) needs exactly this a
 | --- | --- |
 | `Reply` | curl ended normally. The status can be an error. A reply that did not say its length can still be cut off, so whatever reads it has to look for a proper end. |
 | `Unsent` | Proof that no part of the request left. Either curl never got the address, or three signs agree: it ended with code 6, 7, 28, 35 or 60, the encrypted connection was never complete, and it sent 0 bytes. |
-| `Unknown` | Everything else. The provider may have worked on it, so this part never sends it again. The [coordinator](trials.md#a-reply-that-breaks-off) decides about that. This includes a reply that is too large, cut off, not complete in time or contains the key. What came of it is only used to find out who paid. |
+| `Unknown` | Everything else. The provider may have worked on it, so this part never sends it again. The [coordinator](trials.md#a-reply-that-breaks-off) decides about that. This includes a reply that is too large, cut off or contains the key. What came of it is only used to find out who paid and whether it contains the key. |
+| `Late` | The same, because the reply was not complete when nobody waited any more. It also says [when each part came](#when-the-time-runs-out). |
 
 The number of bytes alone proves nothing. curl 8.24.0 also reported 0 when a complete connection was reset during the first write.
 

@@ -545,6 +545,7 @@ fn remote_model_is_too_slow_only_if_it_wrote_across_the_deadline() {
         (&[-1], false),
         (&[], false),
         // The connection or the model was gone before the deadline.
+        (&[0, 2_000, 9_000], false),
         (&[1, 2_000, 9_000], false),
         (&[-30_000, 3_000, 3_001, 3_100], false),
         (&[-30_000, -4_000, 500, 2_500], true),
@@ -565,8 +566,15 @@ fn remote_model_is_too_slow_only_if_it_wrote_across_the_deadline() {
     let (first, second) = word.split_at(word.len() / 2);
     assert!(late(&[(-1, &word), (1_000, first), (2_000, second)]));
     assert!(!late(&[(-1, first), (1, second), (2_000, &word)]));
-    let old = word.replace('\n', "\r\n");
-    assert!(late(&[(-1, &old), (2_000, &old)]));
+    for end in ["\r\n", "\r"] {
+        let old = word.replace('\n', end);
+        assert!(late(&[(-1, &old), (2_000, &old)]), "{end:?}");
+        assert!(late(&[(-1, &old), (1_000, &old), (2_000, &word)]));
+        // Not complete without the empty line.
+        let line = &old[..old.len() - end.len()];
+        assert!(!late(&[(-1, &old), (2_000, line)]), "{end:?}");
+        assert!(!late(&[(-1, &old.repeat(2)), (2_000, ": keep-alive\n\n")]));
+    }
 }
 
 #[test]
@@ -617,6 +625,25 @@ fn remote_signs_of_life_are_no_work_of_the_model() {
     ] {
         let text = events(&[nothing]);
         assert!(!around(&text) && !around(&text.repeat(3)), "{text}");
+    }
+    // A comment can bring the end of the line or the empty line that the model
+    // never sent.
+    let (line, data) = (&word[..word.len() - 1], &word[..word.len() - 2]);
+    for (begun, comment) in [
+        (line, ": keep-alive\n\n"),
+        (line, "\n: keep-alive\n\n"),
+        (data, "\n: keep-alive\n\n"),
+        (data, " \n\n: keep-alive\n\n"),
+        (data, "\r\n: keep-alive\r\n\r\n"),
+    ] {
+        assert!(
+            !late(&[(-1, &word), (-1, begun), (2_000, comment)]),
+            "{comment:?}"
+        );
+        assert!(
+            late(&[(-1, begun), (1, comment), (2_000, &word)]),
+            "{comment:?}"
+        );
     }
     // Not complete without the empty line.
     assert!(!around(&word[..word.len() - 1]) && !around(&word[..word.len() - 2]));

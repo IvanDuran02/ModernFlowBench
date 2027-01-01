@@ -61,9 +61,11 @@ if "early" in todo:
     print(todo["early"].replace("<key>", key), end="", flush=True)
 if "mark" in todo:
     open(todo["mark"], "x").close()
-for pause, text in todo.get("pieces", []):
+for pause, text, *marks in todo.get("pieces", []):
     time.sleep(pause)
     print(text, end="", flush=True)
+    for mark in marks:
+        open(mark, "x").close()
 time.sleep(todo.get("wait", 0))
 
 places = [f"/proc/{pid}/{name}" for pid in ("self", os.getppid()) for name in ("cmdline", "environ")]

@@ -209,21 +209,23 @@ fn remote_reply_that_broke_off_still_shows_what_came() {
     assert_eq!(sent, Sent::Unknown(Reason::Stopped, b"data: 1".to_vec()));
 }
 
+/// The time left, if the deadline comes `send` ms after this file and nobody
+/// waits any more after `reply` ms.
+fn until(mark: &Path, send: u64, reply: u64) -> Option<Left> {
+    let file = fs::metadata(mark).ok();
+    let since = file.map(|file| file.modified().unwrap().elapsed().unwrap());
+    let left = |ms| Duration::from_millis(ms).saturating_sub(since.unwrap_or_default());
+    let (send, reply) = (left(send), left(reply));
+    (!reply.is_zero()).then_some(Left { send, reply })
+}
+
 #[test]
 fn remote_reply_that_comes_too_late_shows_when_its_parts_came() {
     let dir = Scratch::new();
     let mark = dir.0.join("sent");
     let todo = json!({"early":"a","mark":mark,"pieces":[[1.0, "bc"]],"wait":20});
     // The deadline passes a moment after the first part.
-    let mut left = || {
-        let since = fs::metadata(&mark)
-            .ok()
-            .map(|file| file.modified().unwrap());
-        let since = since.map_or(Duration::ZERO, |at| at.elapsed().unwrap());
-        let until = |ms| Duration::from_millis(ms).saturating_sub(since);
-        let (send, reply) = (until(300), until(2_500));
-        (!reply.is_zero()).then_some(Left { send, reply })
-    };
+    let mut left = || until(&mark, 300, 2_500);
     let sent = sender(&script()).send(&chat(&todo.to_string()), &mut left);
     let Sent::Late { body, came } = sent else {
         panic!("{sent:?}")
@@ -232,7 +234,42 @@ fn remote_reply_that_comes_too_late_shows_when_its_parts_came() {
     let [(first, 1), (second, 3)] = came[..] else {
         panic!("{came:?}")
     };
-    assert!((-2_500..=0).contains(&first) && (1..2_500).contains(&second));
+    assert!((-2_500..0).contains(&first) && (700..2_500).contains(&second));
+}
+
+#[test]
+fn remote_part_that_comes_before_we_see_the_deadline_is_still_late() {
+    let dir = Scratch::new();
+    let [mark, came] = ["sent", "came"].map(|name| dir.0.join(name));
+    let todo = json!({"mark":mark,"pieces":[[1.5, "a", came]],"wait":20});
+    let mut left = || {
+        let left = until(&mark, 1_000, 3_000);
+        // This look is so slow that the deadline passes and the part comes.
+        while mark.exists() && !came.exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        left
+    };
+    let sent = sender(&script()).send(&chat(&todo.to_string()), &mut left);
+    let Sent::Late { came, .. } = sent else {
+        panic!("{sent:?}")
+    };
+    assert!(
+        matches!(came[..], [(500..2_000, 1)]),
+        "after the deadline: {came:?}"
+    );
+}
+
+#[test]
+fn remote_connection_that_breaks_after_the_deadline_is_not_only_late() {
+    let dir = Scratch::new();
+    let mark = dir.0.join("sent");
+    // Enough of a proof, if the connection had not broken then.
+    let pieces = json!([[2.4, "b"], [0.2, "c"]]);
+    let todo = json!({"early":"a","mark":mark,"pieces":pieces,"answer":"","exit":56});
+    let mut left = || until(&mark, 300, 6_000);
+    let sent = sender(&script()).send(&chat(&todo.to_string()), &mut left);
+    assert_eq!(sent, Sent::Unknown(Reason::Curl(Some(56)), b"abc".to_vec()));
 }
 
 #[test]

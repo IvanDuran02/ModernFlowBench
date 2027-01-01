@@ -118,7 +118,7 @@ pub(super) fn still_writing(bytes: &[u8], came: &[(i64, usize)]) -> bool {
         let Some((now, _)) = came.get(at) else {
             return false;
         };
-        if *now > 0 {
+        if *now >= 0 {
             if last.is_none_or(|last| now - last > GAP_MS) {
                 return false;
             }
@@ -131,19 +131,28 @@ pub(super) fn still_writing(bytes: &[u8], came: &[(i64, usize)]) -> bool {
     false
 }
 
-/// Where each complete event ends that adds to the answer: a text, a thought or
-/// a part of a call. Everything else can also come from a server in between,
-/// although the model is gone.
+/// Where the data ends of each complete event that adds to the answer: a text, a
+/// thought or a part of a call. Everything else can also come from a server in
+/// between, although the model is gone. Even the empty line after the data can
+/// be the end of its comment.
 fn written(bytes: &[u8]) -> impl Iterator<Item = usize> {
-    let (mut end, mut event) = (0, String::new());
+    let (mut read, mut end, mut event) = (0, 0, String::new());
     let mut joined = Joined::default();
     bytes
-        .split_inclusive(|b| *b == b'\n')
+        .split_inclusive(|b| matches!(b, b'\n' | b'\r'))
         .filter_map(move |line| {
-            end += line.len();
-            let (line, _) = decoded(line);
-            event += &line;
-            if line != "\n" {
+            // The second half of one line end.
+            let half = line == b"\n" && read > 0 && bytes[read - 1] == b'\r';
+            let (text, _) = decoded(line);
+            if text.starts_with(DATA) {
+                end = read + line.trim_ascii_end().len();
+            }
+            read += line.len();
+            if half {
+                return None;
+            }
+            event += &text;
+            if text != "\n" {
                 return None;
             }
             let before = joined.size();

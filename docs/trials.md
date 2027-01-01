@@ -304,14 +304,14 @@ If the reply is still not complete by then, there are two questions with separat
 
 **The proof** needs all of this:
 
-1. What has come is the proper beginning of a streamed reply. It has no error, no sign that something else paid, and nothing unknown.
+1. What has come is the proper beginning of a streamed reply. None of its complete events reports an error or has an unknown form, and nothing shows that something else paid.
 2. A part of the model's own output came in the last 5 seconds before the deadline, and another one 2 seconds or more after it. From the first to the second there was no pause of more than 5 seconds.
 3. The connection did not break until nobody waited any more.
 
-Only a complete event with more text, reasoning or a part of a tool call is output. A gateway can also send comments, empty pieces and headers while the model behind it is gone, so they do not count.
+Only a complete event with more text, reasoning or a part of a tool call is output. A gateway can also send comments, empty pieces and headers while the model behind it is gone, so they do not count. The time of an event is when the end of its data was here. The empty line after it can also belong to a comment of the gateway. The deadline is the real one and not the moment at which the coordinator notices that it has passed, up to 0.1 seconds later.
 
 - **Why both sides?** If the network is gone from 30 seconds before the deadline until 3 seconds after it, everything that waited arrives then. That looks like a model that is still writing.
-- **Why 2 seconds?** What waited on this computer, for example during a short sleep, comes right after the deadline. A sleep of a second or more makes the trial `interrupted` anyway.
+- **Why 2 seconds?** What waited on this computer, for example during a short sleep, comes right after the deadline. If the computer or the coordinator stands still for a second or more, the trial is `interrupted` anyway. Only if somebody stops curl alone and lets it go on later, nobody notices.
 - **Why 5 seconds?** A model that streams its reply writes several times a second. A longer silence can also be an outage.
 
 If every open call were `unsettled`, the arm with the slower model would lose too few attempts, and nobody would see it. This is still so for a model that says nothing around the deadline, for example before its first word. [#200](https://github.com/IvanDuran02/ModernFlowBench/issues/200) stays open for that.

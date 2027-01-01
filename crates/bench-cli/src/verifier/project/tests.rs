@@ -159,7 +159,7 @@ fn the_observer_needs_its_own_time_and_survives_an_oom_kill() {
     let dir = crate::broker::tests::Scratch::new();
     let store = Store::create(&dir.0.join("store")).unwrap();
     let extra = packages::offline(&store, &["rate-1.0.0"]);
-    for (questions, seconds) in [(0, 40), (1, 48), (60, 520), (1000, 8040)] {
+    for (questions, seconds) in [(0, 100), (1, 108), (60, 580), (1000, 8100)] {
         let cmd = command(&tools, Path::new("/source"), &extra, &pin, questions, 0);
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
         for (place, path) in extra.mounts() {

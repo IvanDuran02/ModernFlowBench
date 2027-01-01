@@ -81,6 +81,9 @@ pub fn claim(pin: &Verification, tree: &Tree) -> Limits {
     }
 }
 
+/// More seconds for sandboxes that are slow to end, once for the whole service.
+const SPARE: u64 = 60;
+
 /// The longest that one build with this many questions can take, in seconds.
 #[must_use]
 pub fn longest(pin: &Verification, questions: usize) -> u64 {
@@ -90,7 +93,8 @@ pub fn longest(pin: &Verification, questions: usize) -> u64 {
     // systemd starts its clock before the observer. Reserve five seconds
     // for startup and five for cleanup, even for a regression with no
     // external questions. The observer still uses the pinned deadlines.
-    pin.limits.timeout_seconds + questions as u64 * (pin.question_timeout_seconds + 5) + 10
+    let questions = questions as u64 * (pin.question_timeout_seconds + 5);
+    pin.limits.timeout_seconds + questions + 10 + SPARE
 }
 
 /// The longest time in milliseconds that counted against each kind of limit.
@@ -400,7 +404,7 @@ fn command(
     nonce: u128,
 ) -> Command {
     let script = format!(
-        "__name__ = 'verify'\n{}\nBUILD = {}\nMANIFEST = {}\n{COLLECT}\nmain()",
+        "__name__ = 'verify'\n{}\nBUILD = {}\nMANIFEST = {}\nSPARE = {SPARE}\n{COLLECT}\nmain()",
         linux::CHECK,
         json!(BUILD),
         json!(MANIFEST)

@@ -217,7 +217,6 @@ pub(super) struct Seen {
     pub(super) what: Observation,
     pub(super) reason: Option<String>,
     pub(super) outside: Option<Outside>,
-    pub(super) refused: bool,
 }
 
 fn request(tree: &Tree, queries: &[Query<'_>], seed: u64) -> String {
@@ -253,6 +252,17 @@ pub(super) struct Session<'a> {
     /// Only grades store reasons. Suites and plans keep `observation-1`.
     explains: bool,
     pub(super) explained: bool,
+    /// `digest` of the last call.
+    pub(super) last: String,
+    /// Every call that was refused a process, also if nothing else is left of it.
+    pub(super) short: Vec<Short>,
+}
+
+pub(super) struct Short {
+    pub(super) tree: String,
+    /// As many as the verifier allows.
+    pub(super) processes: u64,
+    pub(super) reason: Option<String>,
 }
 
 impl<'a> Session<'a> {
@@ -275,6 +285,8 @@ impl<'a> Session<'a> {
             objects,
             explains: false,
             explained: false,
+            last: String::new(),
+            short: vec![],
         };
         session.same_driver()?;
         Ok(session)
@@ -302,7 +314,6 @@ impl<'a> Session<'a> {
             Observation::Outside(outside) => Some(*outside),
             _ => None,
         };
-        let refused = matches!(seen, Observation::Refused(_));
         let explained = reason.as_ref().filter(|_| self.explains);
         let explained = explained.map(|_| write(&seen)).transpose()?;
         self.explained |= explained.is_some();
@@ -321,7 +332,6 @@ impl<'a> Session<'a> {
             what,
             reason,
             outside,
-            refused,
         };
         Ok((seen, stored))
     }
@@ -347,7 +357,17 @@ impl<'a> Session<'a> {
         if !what.known() {
             what = what.plain();
         }
+        let refused = match &what {
+            Observation::Refused(refused) => Some(refused.processes),
+            _ => None,
+        };
         let (seen, seen_digest) = self.keep(what)?;
+        self.last = seen.digest.clone();
+        self.short.extend(refused.map(|processes| Short {
+            tree: tree.digest().to_owned(),
+            processes,
+            reason: seen.reason.clone(),
+        }));
         self.calls.push(Call {
             request_digest: request(tree, queries, seed),
             seen_digest,

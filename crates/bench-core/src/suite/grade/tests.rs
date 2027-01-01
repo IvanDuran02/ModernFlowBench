@@ -1160,6 +1160,7 @@ mod project {
             "all 1024 processes and threads that the verifier allows, so the build",
         ]
         .map(Some);
+        let original = Some("The control, a project without this edit, used up all 1024 processes");
         let evidence = |grade: &Grade| {
             let record = grade.record();
             let id = match record["adjudication_digest"].as_str() {
@@ -1242,9 +1243,17 @@ mod project {
             ([rows, other_answers], None, &unclear, crowd),
             ([refused, refused], None, &build_break, crowded),
             ([broken, refused], None, &build_break, crowded),
+            ([ghost, refused], None, &build_break, crowded),
             // The original project needs more than that too.
-            ([rows, rows], Some(rows), &grader_fault, None),
-            ([refused, refused], Some(refused), &grader_fault, None),
+            ([rows, rows], Some(rows), &grader_fault, original),
+            ([refused, refused], Some(refused), &grader_fault, original),
+            ([silent, rows], Some(rows), &grader_fault, original),
+            ([broken, broken], Some(refused), &grader_fault, original),
+            // Nobody knows why the other run was lost, but this is not hidden.
+            ([rows, lost], None, &grader_fault, crowd),
+            ([lost, refused], None, &grader_fault, crowded),
+            ([refused, refused], Some(broken), &grader_fault, crowded),
+            ([refused, refused], Some(lost), &grader_fault, crowded),
             ([rows, busy], None, &grader_fault, load),
         ] {
             let grade = grade(seen, base);
@@ -1287,6 +1296,87 @@ mod project {
             let hidden = &Observation::Unresolved(name.into());
             let grade = grade([hidden, hidden], None);
             assert_eq!(grade.digest(), build_break.digest(), "{name}");
+        }
+    }
+
+    /// The original project crashes where the task repairs it, and the edit
+    /// does not compile.
+    struct Gap {
+        script: Script,
+        wrong: Vec<(String, Option<String>)>,
+        edit: Option<Tree>,
+        refused: Rc<Cell<bool>>,
+    }
+    impl Driver for Gap {
+        fn identity(&self) -> String {
+            self.script.identity()
+        }
+        fn verifier(&self) -> Option<Value> {
+            self.script.verifier()
+        }
+        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+            if self.edit.as_ref() == Some(tree) {
+                return Observation::Broken;
+            }
+            let seen = self.script.observe(tree, queries, seed);
+            let Observation::Answers(mut rows) = seen else {
+                return seen;
+            };
+            let gaps = rows.iter_mut().filter(|row| self.wrong.contains(row));
+            let gaps = gaps.map(|row| row.1 = None).count();
+            let seen = Observation::Answers(rows);
+            match gaps > 0 && self.refused.get() {
+                true => seen.refused(1024),
+                false => seen,
+            }
+        }
+    }
+
+    #[test]
+    fn a_reason_of_the_control_never_decides() {
+        let (mut f, mut script) = case();
+        let base = f.tree().unwrap();
+        let checks = f.case("heavy", "oracle")["checks"].clone();
+        let checks = checks.as_array().unwrap();
+        let text = |check: &Value, key: &str| check[key].as_str().unwrap().to_owned();
+        let asked = checks
+            .iter()
+            .map(|c| (text(c, "check_id"), text(c, "input")));
+        let asked: Vec<_> = asked.collect();
+        let queries = asked
+            .iter()
+            .map(|(check_id, input)| Query { check_id, input });
+        let queries: Vec<_> = queries.collect();
+        let Observation::Answers(mut wrong) = script.observe(&base, &queries, 0) else {
+            panic!()
+        };
+        wrong.retain(|(id, answer)| {
+            let check = checks.iter().find(|c| text(c, "check_id") == *id);
+            *answer != check.map(|c| text(c, "expected"))
+        });
+        assert!(!wrong.is_empty());
+        let refused = Rc::new(Cell::new(false));
+        let mut driver = Gap {
+            script,
+            wrong,
+            edit: None,
+            refused: Rc::clone(&refused),
+        };
+        let draft = f.propose(request(), &mut driver).unwrap();
+        let id = draft.digest().to_owned();
+        let plan = draft.lock(&id).unwrap();
+        let run = Run::new(&plan, setup()).unwrap();
+        let edit = novel_edit(&plan);
+        let trial = run.record(&plan, report(&plan), Some(&edit)).unwrap();
+        driver.edit = Some(trial.result().unwrap().clone());
+        let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+        for refuses in [false, true] {
+            refused.set(refuses);
+            let grade = grader.grade(&trial).unwrap().unwrap();
+            assert_eq!(grade.record()["outcome"]["reason"], "build_break");
+            // Only the edit can explain why it lost.
+            assert_eq!(grade.explanation(), None);
+            reopened(&plan, &run, &trial, &grade);
         }
     }
 

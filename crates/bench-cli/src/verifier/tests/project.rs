@@ -367,10 +367,12 @@ fn a_hanging_question_or_project_test_loses_at_the_task_and_cpu_boundaries() {
     let probe = || Probe::RustFunction("cost".into());
     let limits = || ServiceLimits {
         cpu_percent: 100,
-        tasks: 64,
         timeout_seconds: 3,
         ..LIMITS
     };
+    // Almost as many as an edit can have. They share the processor time with the
+    // observer, which still has to stop them and wait until they are gone.
+    let most = LIMITS.tasks as usize - 124;
     let edit = |tree: &Tree, input: usize, threads: usize, end: &str| {
         let body = format!(
             r#"
@@ -388,8 +390,8 @@ fn a_hanging_question_or_project_test_loses_at_the_task_and_cpu_boundaries() {
     // An early crash gets the same grade as a hang. Only the time tells them
     // apart.
     let hang = "loop { std::thread::park() }";
-    let reaches = |driver: &mut Project<'_>, input, threads, queries: &[Query<'_>], seconds| {
-        for (end, late) in [(hang, true), ("std::process::exit(1)", false)] {
+    let reaches = |driver: &mut Project<'_>, input, queries: &[Query<'_>], seconds| {
+        for (end, threads, late) in [(hang, most, true), ("std::process::exit(1)", 50, false)] {
             let tree = edit(&tree, input, threads, end);
             let started = std::time::Instant::now();
             let seen = driver.observe(&tree, queries, 0);
@@ -408,12 +410,10 @@ fn a_hanging_question_or_project_test_loses_at_the_task_and_cpu_boundaries() {
         let run = Run::new(&plan, setup()).unwrap();
         let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
         let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
-        // Cargo and the test harness need more tasks than the standalone probe.
-        for (i, (input, threads, reason)) in [(10, 56, "requirement"), (0, 51, "regression")]
-            .into_iter()
-            .enumerate()
-        {
-            let tree = edit(start, input, threads, hang);
+        // Each of them several times, because every cleanup takes another time.
+        let losses = [(10, "requirement"), (0, "regression")];
+        for (i, (input, reason)) in losses.into_iter().cycle().take(6).enumerate() {
+            let tree = edit(start, input, most, hang);
             let trial = run.record(&plan, report(i), Some(&tree)).unwrap();
             let grade = grader.grade(&trial).unwrap().unwrap();
             let outcome = &grade.record()["outcome"];
@@ -422,16 +422,11 @@ fn a_hanging_question_or_project_test_loses_at_the_task_and_cpu_boundaries() {
             assert_eq!(outcome["status"], "fail");
         }
         let check_id = PROJECT_TESTS;
-        reaches(
-            driver,
-            0,
-            51,
-            &[Query {
-                check_id,
-                input: "",
-            }],
-            3,
-        );
+        let tests = Query {
+            check_id,
+            input: "",
+        };
+        reaches(driver, 0, &[tests], 3);
     });
     // Without the named tests, and with enough questions of one second to
     // stand out from the build.
@@ -440,7 +435,7 @@ fn a_hanging_question_or_project_test_loses_at_the_task_and_cpu_boundaries() {
             check_id,
             input: "10",
         });
-        reaches(&mut driver.unwrap(), 10, 56, &queries, 4);
+        reaches(&mut driver.unwrap(), 10, &queries, 4);
     });
 }
 

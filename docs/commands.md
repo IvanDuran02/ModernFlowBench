@@ -157,12 +157,15 @@ build that already runs ends at its own time limit. 1 GiB of memory, 2 GiB of
 disk space, 256 processes and 10,000 files stay free for everything else.
 
 **A build needs room for 1,280 processes and threads,** 1,024 of them for
-itself. It rarely uses that many, but so a limit of the computer never stops a
-build or a grade unnoticed. An ordinary computer has room for many more. A
-container or server with its own limit needs a `pids.max` of at least that plus
-what already runs there. Before, 304 were enough. If something is missing, the
-command names it with both numbers and nothing runs, for example "This needs
-1,280 free processes and threads, and only 600 are free."
+itself. It rarely uses that many, but a limit of the computer that stops a build
+or a grade [leaves no trace](grading.md#when-an-edit-uses-up-all-processes). So
+all of them have to be free before it starts. An ordinary computer has room for
+many more. A container or server with its own limit needs a `pids.max` of at
+least that plus what already runs there. The process limit of your user
+(`ulimit -u`) is [not checked](https://github.com/IvanDuran02/ModernFlowBench/issues/298).
+Before, 304 were enough. If something is missing, the command names it with both
+numbers and nothing runs, for example "This needs 1,280 free processes and
+threads, and only 600 are free."
 
 A Python API can be prepared, but this version cannot freeze tasks for one, and
 the result says so. JSON output follows the

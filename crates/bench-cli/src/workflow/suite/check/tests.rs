@@ -307,7 +307,7 @@ fn a_yes_tries_exactly_the_cases_on_the_screen_and_freezes_them() {
         "in /work/, for the unchanged project and each example edit\n",
         "Checks     the function cost, with up to 4 questions per build\nLimits     512 MiB memory, 256 MiB",
         "30 s per build\n           2 s per question\n",
-        "At most    38 builds in 45 min. Usually much less.\nSandbox    No network",
+        "At most    38 builds in 1 h 23 min. Usually much less.\nSandbox    No network",
         "Keeps      A copy of the project, the cases and all answers in private state",
     ] {
         assert!(seen.contains(part), "{part}\n{seen}");
@@ -806,8 +806,9 @@ fn the_screen_names_the_most_builds_and_everything_that_runs() {
         "{refused:?}"
     );
     assert_eq!((driver.calls, most.0), (38, 38));
-    // By hand: 47 seconds without questions, 7 more for each question.
-    assert_eq!(most.1, 2 * 47 + 18 * (47 + 3 * 7) + 18 * (47 + 4 * 7));
+    // By hand: 107 seconds without questions, 7 more for each question. A minute
+    // of it is only for programs that are slow to stop.
+    assert_eq!(most.1, 2 * 107 + 18 * (107 + 3 * 7) + 18 * (107 + 4 * 7));
 
     let mut tested = example();
     let names: Vec<_> = (10..24).map(|n| format!("small{n}")).collect();
@@ -835,7 +836,7 @@ fn the_screen_names_the_most_builds_and_everything_that_runs() {
         seen.contains("           small21\n           and 2 more\nLimits "),
         "{seen}"
     );
-    assert_eq!(allowed.value.most, (3 + 4 * 18, most.1 + 47 + 36 * 47));
+    assert_eq!(allowed.value.most, (3 + 4 * 18, most.1 + 107 + 36 * 107));
     let times = [90, 91, 3600, 3601, 7260].map(time);
     assert_eq!(times, ["90 s", "2 min", "1 h", "1 h 1 min", "2 h 1 min"]);
 }

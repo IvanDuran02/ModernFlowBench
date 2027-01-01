@@ -6,6 +6,7 @@ import io
 import json
 import os
 import runpy
+import signal
 import subprocess
 import sys
 import time
@@ -21,7 +22,8 @@ if not __debug__:
 helpers = Path(__file__).resolve().parents[1] / "crates/bench-cli/src/verifier"
 etc = {f"/etc/{name}": name.encode() for name in ["hosts", "host.conf", "gai.conf"]}
 observer = runpy.run_path(str(helpers / "collect.py"),
-                          init_globals={"BUILD": "trusted helper", "MANIFEST": "manifest helper", "NAMES": etc})
+                          init_globals={"BUILD": "trusted helper", "MANIFEST": "manifest helper", "NAMES": etc,
+                                        "SPARE": 60})
 collect = observer["collect"]
 check = observer["checked_tests"]
 tests = dict(target="rates", names=["small", "zero"])
@@ -516,16 +518,16 @@ def quiet(*_):
     return 0, 0, time.perf_counter()
 
 
-def time_slices(stuck, build=3):
+def time_slices(ends, lost=None, build=3):
+    """The sandboxes of the questions end so many seconds after their time. One
+    that is `lost` takes the observation with it, at this time."""
     observe = observer["observe"]
-    clock = 0
-    remaining = 1
-    launches = 0
+    clock = gone = launches = 0
 
     def launch(group, args, until, command, data, bound, program, manifest):
         assert manifest is None, "no overlay on the hidden probe"
-        nonlocal clock, remaining, launches
-        assert remaining == 1, "earlier sandbox must be gone before launch"
+        nonlocal clock, gone, launches
+        assert clock >= gone, "earlier sandbox must be gone before launch"
         launches += 1
         if command == build_helper:
             assert until == 7, "one deadline until the first question"
@@ -533,19 +535,16 @@ def time_slices(stuck, build=3):
             return libraries + (b"" if program else binary)
         assert until - clock == 2, "independent time per question"
         clock = until
-        remaining = 3
+        gone = clock + ends[launches - 3]
         return None if data == b"one" else b"ok"
 
     def cleanup(_):
-        nonlocal remaining, clock
+        nonlocal clock
         clock += 1
-        assert clock <= 14 or not stuck, "bounded cleanup wait"
-        if not stuck:
-            remaining -= 1
 
     def tasks(path):
         assert path.name == "pids.current", "count all tasks before another clock starts"
-        return str(remaining)
+        return "1" if clock >= gone else "3"
 
     with patch.dict(observe.__globals__, launch_target=launch, processors=quiet), \
             patch("time.monotonic", lambda: clock), patch("time.sleep", cleanup), \
@@ -553,18 +552,25 @@ def time_slices(stuck, build=3):
         try:
             result = observe(Path("unit"), [], hidden(), 7, 2)
         except RuntimeError:
-            assert stuck and launches == 3 and clock == 14, "five seconds to reap the first target"
+            assert clock == lost, "a sandbox that never ends"
             return
         if build == 7:
             assert (result, launches) == ("broken", 1), "no time left to ask about the libraries"
             return
-        assert not stuck and launches == 5, "stuck cleanup loses evidence"
+        assert lost is None and launches == 5, "a slow end is no lost evidence"
         assert result == {"answers": [None, "ok", "ok"]}, "one late question"
 
 
-time_slices(False)
-time_slices(True)
-time_slices(False, build=7)
+never = 10**6
+time_slices([2, 2, 2])
+# Five seconds for each of them and a minute for all together.
+time_slices([65, 5, 5])
+time_slices([25, 25, 25])
+# The first question ends at 8 s. The observer looks once a second here.
+for ends, lost in [([never] * 3, 8 + 66), ([67, 0, 0], 8 + 66), ([5, 5, never], 8 + 5 + 7 + 2 + 66),
+                   ([35, 35, never], 8 + 35 + 37 + 2 + 6), ([0, 65, 7], 8 + 2 + 65 + 2 + 6)]:
+    time_slices(ends, lost)
+time_slices([0, 0, 0], build=7)
 
 
 def strict_limits():
@@ -697,17 +703,18 @@ def load_from_outside():
     observe = observer["observe"]
     stages = ["build", "libraries", b"one", b"two", b"three"]
 
-    def run(stopped, share, crowded=None, limit="Late", strict=False, tests=False, build=1, count=10, rest=None):
+    def run(stopped, share, crowded=None, limit="Late", strict=False, tests=False, build=1, count=10, rest=None, late=0):
         """`share` of all processors belongs to others, only in the stages in
         `crowded` if there are any. These are other programs, or with `rest` the
-        kernel. Its shares are for each half second after a stopped program."""
+        kernel. Its shares are for each half second after a stopped program.
+        The observer can be `late` to stop it, in seconds."""
         now = others = 0
         seen, rest, kernel = [], rest and iter(rest), rest is not None
 
         def launch(group, args, until, command, data, bound, program=None, manifest=None):
             nonlocal now, others
             seen.append(data if command == ["/probe"] else "libraries" if program else "build")
-            spent = until - now if seen[-1] == stopped else build if seen[-1] == "build" else 1
+            spent = until - now + late if seen[-1] == stopped else build if seen[-1] == "build" else 1
             now += spent
             others += spent * count * share * (not crowded or seen[-1] in crowded)
             if seen[-1] == stopped:
@@ -734,6 +741,8 @@ def load_from_outside():
                 return reason.args[0]["processors"]
             except observer["Stopped"]:
                 return "lost"
+            except RuntimeError as error:
+                raise AssertionError("the sandbox was gone in time") from error
 
     missing = {"answers": ["ok", None, "ok"]}
     for stopped, counts in [("build", "broken"), ("libraries", "broken"), (b"two", missing)]:
@@ -746,6 +755,8 @@ def load_from_outside():
             for strict in [False, True]:
                 assert run(stopped, share, strict=strict) == told, f"{stopped!r} was stopped by load"
         assert run(stopped, 1, limit="Stopped") == counts, "load does not use the memory of a program"
+        for share, told in [(0, counts), (0.3, 30)]:
+            assert run(stopped, share, late=99) == told, "a late observer changes nothing"
         # A program can give the kernel this work. Then it ends with the program,
         # at the latest after a second.
         ends, goes_on = (0,) * 9, (0, 0.11, 0.11, 0)
@@ -887,7 +898,10 @@ def regression_timeout():
 regression_timeout()
 
 
-def simulate(status=0, output=b"answer", tasks=0, kills=0, own=0, timeout=False, launched=1, report=True, overlay=None):
+def simulate(status=0, output=b"answer", tasks=0, kills=0, own=0, timeout=False, launched=7, report=True, overlay=None,
+             gone=0):
+    """`gone` is 1 if the program is over before the observer looks for it, and 2
+    if it ends just before the observer stops it."""
     # The only real handles are anonymous input and status pipes. The counters
     # start above zero, because an earlier program of the service can add to them.
     late = {"pids.events": f"max {tasks + 3}\n", "memory.events": f"max 9\noom {own + 3}\noom_kill {kills + 3}\n"}
@@ -913,30 +927,62 @@ def simulate(status=0, output=b"answer", tasks=0, kills=0, own=0, timeout=False,
                 assert int(argv[7]) in kwargs["pass_fds"] and os.read(int(argv[7]), 100) == overlay[1], "mount data"
             assert os.read(kwargs["stdin"], 100) == b"question", "single target input"
             assert kwargs["stderr"] == subprocess.DEVNULL, "discard diagnostics"
-            with patch.object(Path, "write_text", autospec=True) as write:
+            with patch.object(Path, "write_text", autospec=True) as write, patch("os.nice") as nice:
                 assert kwargs.get("preexec_fn"), "set the sandbox OOM preference"
                 kwargs["preexec_fn"]()
                 assert write.call_args.args == (Path("/proc/self/oom_score_adj"), "1000"), "protect observer"
+                assert nice.call_args_list == [((19,),)], "the observer comes before the program"
             os.write(int(argv[2]), json.dumps({"child-pid": launched}).encode() + b"\n")
             if report:
                 os.write(int(argv[2]), json.dumps({"exit-code": status}).encode() + b"\n")
             return start.return_value
 
+        def parsed(line, loads=json.loads):
+            armed = signal.getitimer(signal.ITIMER_REAL)[0] > 0
+            assert armed or "child-pid" not in line, "a busy program cannot delay the start of its own clock"
+            return loads(line)
+
         start.side_effect = spawn
-        return launch(Path("unit"), ["/work"], time.monotonic() + 30, ["cargo" if overlay else "/probe"],
-                      b"question", 6, None if overlay else binary, overlay)
+        over = [ProcessLookupError() if gone == n else None for n in (1, 2)]
+        with patch("json.loads", parsed), patch("os.pidfd_open", side_effect=over[0], return_value=os.dup(1)) as find, \
+                patch("signal.pidfd_send_signal", side_effect=over[1]) as kill:
+            handle, error, answer = find.return_value, None, None
+            try:
+                answer = launch(Path("unit"), ["/work"], time.monotonic() + 30, ["cargo" if overlay else "/probe"],
+                                b"question", 6, None if overlay else binary, overlay)
+            except ProcessLookupError as reason:
+                raise AssertionError("a program can end at any time") from reason
+            except (RuntimeError, ValueError, observer["Outside"]) as reason:
+                error = reason
+        stopped = timeout or len(output) > 6
+        assert find.call_args_list == [((launched,),)] * bool(launched), "the first process in the sandbox"
+        assert kill.call_args_list == [((handle, signal.SIGKILL),)] * (stopped and gone != 1), "it ends the others"
+        assert child.kill.called == stopped, "Bubblewrap too"
+        try:
+            os.close(handle)
+        except OSError:
+            handle = None
+        assert (handle is None) == (bool(launched) and gone != 1), "nothing stays open"
+        if error:
+            raise error
+        return answer
 
 
 try:
     assert simulate() == b"answer", "observed response"
     assert simulate(overlay=(source["path"], b"normalized")) == b"answer", "mounted manifest"
+    assert simulate(gone=1) == b"answer", "a quick program"
+    assert simulate(gone=2, output=b"answer!") is None, "a program that ends while it is stopped"
 except (observer["Stopped"], observer["Outside"]) as error:
     raise AssertionError("what happened to an earlier program does not count") from error
 # A program can go on without the process, or wait for it until its time limit.
 for name, limit in [("memory", dict(kills=1, own=1, report=False)), ("processes", dict(tasks=1)),
                     ("memory", dict(kills=1, own=1)), ("time", dict(timeout=True)), ("time", dict(timeout=True, own=1)),
+                    ("time", dict(timeout=True, gone=1)), ("time", dict(timeout=True, gone=2)),
                     ("memory", dict(timeout=True, kills=2, own=1)), ("processes", dict(tasks=1, status=101)),
-                    ("processes", dict(tasks=1, timeout=True)), ("processes", dict(tasks=1, kills=1, own=1))]:
+                    ("processes", dict(tasks=1, timeout=True)), ("processes", dict(tasks=1, kills=1, own=1)),
+                    ("processes", dict(tasks=1, output=b"answer!", report=False)),
+                    ("memory", dict(kills=1, own=1, output=b"answer!", report=False))]:
     try:
         simulate(**limit)
     except observer["Stopped"] as stopped:
@@ -959,7 +1005,7 @@ for limit in [dict(kills=1), dict(kills=1, report=False), dict(kills=1, timeout=
     except (observer["Stopped"], ValueError) as error:
         raise AssertionError(f"not the program's own limit: {limit}") from error
     raise AssertionError(f"the program was killed: {limit}")
-for bad in [dict(status=1), dict(output=b"answer!")]:
+for bad in [dict(status=1), dict(output=b"answer!"), dict(output=b"answer!", report=False)]:
     assert simulate(**bad) is None, "crash or extra output"
 for bad in [dict(launched=0), dict(report=False)]:
     try:

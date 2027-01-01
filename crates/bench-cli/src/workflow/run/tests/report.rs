@@ -350,7 +350,6 @@ fn a_report_shows_what_went_wrong_on_the_way() {
     assert_eq!(arm["provider"]["calls"]["unsent"], 2);
     assert_eq!(arm["provider"]["calls"]["uncertain"], 1);
 
-    let record = plan.objects().get(plan.draft().digest()).unwrap().to_vec();
-    fs::write(root.join("plan.json"), record).unwrap();
+    keep_plan(&plan, &root);
     copy(bench.state(), &root.join("state"));
 }

@@ -9,7 +9,7 @@ use crate::{
     prepare::{Error, Installation, Offline, rust},
     stages::{self, Tried},
     suite::{self, Store},
-    supervisor::Limits,
+    supervisor::{self, Limits},
     verifier::project::{Project, Slowest, Timed, claim, longest},
     workflow::prepare::{SANDBOX, limits, origin, room, shown, tools, work},
 };
@@ -61,6 +61,9 @@ pub struct Rejected {
     pub candidate_id: String,
     pub task: String,
     pub reason: &'static str,
+    /// The example edit without a result and why, if that is known. Only right
+    /// after the examples ran.
+    pub detail: Option<String>,
 }
 
 /// A correct example that needed more than a third of a time limit.
@@ -97,6 +100,15 @@ impl From<Refused<Stop>> for Stop {
     }
 }
 
+impl From<supervisor::Error> for Stop {
+    fn from(error: supervisor::Error) -> Self {
+        Self::Room(match error {
+            supervisor::Error::Insufficient(lack) => Some(lack),
+            _ => None,
+        })
+    }
+}
+
 impl From<Error> for Stop {
     fn from(error: Error) -> Self {
         let error = match packages::refused(error) {
@@ -107,7 +119,7 @@ impl From<Error> for Stop {
             Error::Tool(name) => Self::Tool(Some(name)),
             Error::Unsupported(text) => Self::Unsupported(text),
             // Registry packages need room before the first build.
-            Error::Capacity(_) => Self::Room,
+            Error::Capacity(short) => short.into(),
             Error::Storage => Self::Work,
             _ => Self::Lost(vec![]),
         }
@@ -435,7 +447,7 @@ fn verifier<'a>(
 ) -> Result<Project<'a>, Stop> {
     // The verifier would only report a lost answer.
     let claim = demand(tree, parts, pin);
-    room(free).admit(claim).map_err(|_| Stop::Room)?;
+    room(free).admit(claim)?;
     let (_, installed) = rust::library(toolchain, "any")?;
     Ok(Project::open(
         store,
@@ -592,6 +604,7 @@ impl Check {
             candidate_id: row.candidate_id.clone(),
             task: cases[&row.candidate_id].0.into(),
             reason: row.reason,
+            detail: row.detail.clone(),
         };
         rows.iter().map(row).collect()
     }

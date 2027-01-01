@@ -8,7 +8,7 @@ use modernflowbench::{
             answer::{failed, list, points},
             lock, propose,
         },
-        suite::check::time,
+        suite::{self, check::time},
     },
 };
 use modernflowbench_core::suite::{MAX_TIMEOUT_SECONDS, Namespace, Profile};
@@ -113,6 +113,9 @@ fn problem(stop: &Stop, request: &Request, result: &mut Value) -> Problem {
     let list = seen(stop, request);
     if let Some(list) = &list {
         eprintln!("{list}\n");
+    }
+    if let Stop::Suite(suite::Stop::Room(Some(lack))) = stop {
+        eprintln!("{lack}");
     }
     let problem = failed(stop, list.is_some());
     result["next"] = match problem.1 {

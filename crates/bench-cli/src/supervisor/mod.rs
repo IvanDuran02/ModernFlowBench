@@ -3,7 +3,7 @@
 mod capacity;
 mod inputs;
 
-pub use capacity::{Capacity, Limits, Load, Pool, Pressure};
+pub use capacity::{Capacity, Lack, Limits, Load, Pool, Pressure};
 pub use inputs::{CacheKey, Fixture, Snapshot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,7 +12,7 @@ pub enum Error {
     Busy,
     Duplicate,
     Expired,
-    Insufficient(Pool, u64),
+    Insufficient(Lack),
     Invalid,
     Ownership,
     Quota(Pool),

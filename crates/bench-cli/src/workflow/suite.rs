@@ -7,6 +7,7 @@ use crate::{
     preflight::{self, Snapshot},
     prepare::{self, Error},
     stages,
+    supervisor::Lack,
     verifier::project,
 };
 use check::Rejected;
@@ -59,7 +60,8 @@ pub enum Stop {
     /// The folder for build copies is unusable. It never holds results.
     Work,
     Unmeasured,
-    Room,
+    /// What is missing, if that is known.
+    Room(Option<Lack>),
     /// A tool is missing or not the prepared one.
     Tool(Option<String>),
     /// The unchanged project did not build twice.

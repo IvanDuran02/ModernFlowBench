@@ -63,6 +63,9 @@ for name, value in [("argv", []), ("root", ".."), ("artifact", "/tmp/file"), ("s
 for key, value in [("tasks", 7), ("cpu_percent", 6401), ("timeout_seconds", 3601),
                    ("memory_bytes", 1 << 25), ("scratch_bytes", 1048577)]:
     assert not validator.is_valid({**expected, "limits": {**expected["limits"], key: value}}), f"invalid {key}"
+# An older record keeps its own limit. New ones get the most that is allowed.
+for most, valid in [(48, True), (1024, True), (1025, False)]:
+    assert validator.is_valid({**expected, "limits": {**expected["limits"], "tasks": most}}) == valid, f"{most} tasks"
 
 # Check the trusted helpers with plain files. No sandbox or project process.
 helpers = root.parents[3] / "bench-cli/src/prepare"

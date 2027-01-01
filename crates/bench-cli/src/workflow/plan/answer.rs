@@ -415,7 +415,7 @@ mod tests {
         for stop in [
             Stop::Lost("task".into()),
             Stop::Suite(suite::Stop::Lost(vec![])),
-            Stop::Suite(suite::Stop::Room),
+            Stop::Suite(suite::Stop::Room(None)),
         ] {
             assert_eq!(answer(stop), (3, "incomplete"));
         }

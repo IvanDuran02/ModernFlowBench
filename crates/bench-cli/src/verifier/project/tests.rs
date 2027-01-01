@@ -159,7 +159,7 @@ fn the_observer_needs_its_own_time_and_survives_an_oom_kill() {
     let dir = crate::broker::tests::Scratch::new();
     let store = Store::create(&dir.0.join("store")).unwrap();
     let extra = packages::offline(&store, &["rate-1.0.0"]);
-    for (questions, seconds) in [(0, 40), (1, 48), (60, 520), (1000, 8040)] {
+    for (questions, seconds) in [(0, 100), (1, 108), (60, 580), (1000, 8100)] {
         let cmd = command(&tools, Path::new("/source"), &extra, &pin, questions, 0);
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
         for (place, path) in extra.mounts() {
@@ -190,7 +190,7 @@ fn idle<'a>(store: &'a Store, base: &'a Tree, record: &'a Record, tool: &Path) -
             available: Limits {
                 cpu_millis: 1000,
                 ram_bytes: 512 << 20,
-                processes: 48,
+                processes: prepared::LIMITS.tasks,
                 // Four files and five folders with packages stay all the time.
                 scratch_bytes: (256 << 20) + 4 * 4096,
                 files: base.files().len() as u64 + 1 + 9,
@@ -201,6 +201,7 @@ fn idle<'a>(store: &'a Store, base: &'a Tree, record: &'a Record, tool: &Path) -
         },
         strict: false,
         slowest: Cell::default(),
+        refused: Cell::default(),
     }
 }
 
@@ -614,6 +615,10 @@ fn collector_keeps_check_names_private_and_never_trusts_a_report() {
             json!({"outside":"memory"}),
             Observation::Outside(Outside::Memory),
         ),
+        (
+            json!({"stopped":"processes"}),
+            Observation::Stopped(Limit::Processes),
+        ),
     ] {
         let mut replies = vec![serde_json::from_value(reply).unwrap()];
         let seen = collect(&base, &record.recipe, &pin, &edited, &questions, |_, _| {
@@ -622,14 +627,22 @@ fn collector_keeps_check_names_private_and_never_trusts_a_report() {
         assert_eq!(seen, Some(expected));
     }
     // The same can happen while the project's own tests run.
-    let mut replies = vec![
-        Response::Outside(Outside::Memory),
-        Response::Answers(vec![Some("63".into())]),
-    ];
-    let seen = collect(&base, &record.recipe, &pin, &edited, &questions, |_, _| {
-        replies.pop()
-    });
-    assert_eq!(seen, Some(Observation::Outside(Outside::Memory)));
+    for (reply, expected) in [
+        (
+            Response::Outside(Outside::Memory),
+            Observation::Outside(Outside::Memory),
+        ),
+        (
+            Response::Stopped(Limit::Time),
+            Observation::Stopped(Limit::Time),
+        ),
+    ] {
+        let mut replies = vec![reply, Response::Answers(vec![Some("63".into())])];
+        let seen = collect(&base, &record.recipe, &pin, &edited, &questions, |_, _| {
+            replies.pop()
+        });
+        assert_eq!(seen, Some(expected));
+    }
     for response in [
         None,
         Some(Response::Tests(true)),

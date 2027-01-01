@@ -22,7 +22,7 @@ use crate::{
     prepare::{self, Copies, Installation, Offline, rust},
     preset::{Account, Preset},
     stages,
-    supervisor::{Error as Short, Limits, Pool},
+    supervisor::{Error as Short, Lack, Limits, Pool},
     trial::{
         self, Receipt, Runner, Visible, Wait,
         grading::{Barred, Grades, Progress},
@@ -163,7 +163,7 @@ pub enum Halt {
     NotStarted(Option<String>),
     Sandbox(&'static str),
     /// Too little of this is free, if it is known.
-    Room(Option<Pool>),
+    Room(Option<Lack>),
     /// Too little disk space for an agent. So many bytes are missing next to
     /// the tools and packages, or 0 if that is unknown. `None` for private
     /// state.
@@ -287,7 +287,7 @@ impl From<prepare::Error> for Halt {
         use prepare::Error as E;
         match error {
             E::Tool(name) => Self::Tool(Some(name)),
-            E::Capacity(Short::Insufficient(pool, _)) => Self::Room(Some(pool)),
+            E::Capacity(Short::Insufficient(lack)) => Self::Room(Some(lack)),
             E::Capacity(_) => Self::Unmeasured,
             E::Space(bytes) => Self::Space(Some(bytes)),
             E::Copies(why) => Self::Supply(why),
@@ -413,14 +413,14 @@ impl Job {
         for (folder, claims) in [Some(own), packages].into_iter().flatten() {
             let free = room(machine.free(&folder)?);
             for claim in claims {
-                free.admit(claim).map_err(|_| suite::Stop::Room)?;
+                free.admit(claim).map_err(suite::Stop::from)?;
             }
         }
         Ok(job)
     }
 
     fn trial(&self) -> Result<Limits, Stop> {
-        let agent = trial::demand(&self.agent.limits()).map_err(|_| suite::Stop::Room)?;
+        let agent = trial::demand(&self.agent.limits()).map_err(|_| suite::Stop::Room(None))?;
         let parts = &self.grading.parts;
         Ok(Offline::beside(&parts.record, &parts.packages, agent))
     }
@@ -871,7 +871,7 @@ impl<'a> Course<'a> {
                 suite::Stop::Tool(name) => Halt::Tool(name),
                 suite::Stop::Busy => Halt::Busy,
                 // Something else was faster.
-                suite::Stop::Room => Halt::Room(None),
+                suite::Stop::Room(lack) => Halt::Room(lack),
                 suite::Stop::Unmeasured => Halt::Unmeasured,
                 suite::Stop::Lost(_) => Halt::Verifier,
                 _ => Halt::Storage,
@@ -1021,8 +1021,8 @@ impl<'a> Course<'a> {
             let free = self.machine.free(folder);
             match room(free.map_err(|_| Halt::Unmeasured)?).admit(claim) {
                 Ok(()) => break,
-                Err(Short::Insufficient(pool, _)) if !told => {
-                    (self.tell)(Event::Room(pool));
+                Err(Short::Insufficient(lack)) if !told => {
+                    (self.tell)(Event::Room(lack.pool));
                     told = true;
                 }
                 Err(Short::Insufficient(..)) => (),

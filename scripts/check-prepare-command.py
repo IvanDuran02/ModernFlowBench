@@ -341,7 +341,7 @@ fn main() {
         other = ["--inventory", discover(rust), "--toolchain", toolchain]
         code, screen, _, asked = person(*other, keys=b"y\n")
         assert asked and code == 2 and b"higher --memory-mib" in screen, screen
-        for threads, reason in [(1, "ok"), (200, "config")]:
+        for threads, reason in [(200, "ok"), (1100, "config")]:
             (rust / "build.rs").write_text(f"""fn main() {{
     let wait = || std::thread::sleep(std::time::Duration::from_millis(500));
     let all: Vec<_> = (0..{threads}).map(|_| std::thread::spawn(wait)).collect();

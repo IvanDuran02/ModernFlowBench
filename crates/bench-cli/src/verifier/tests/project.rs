@@ -11,7 +11,7 @@ use crate::{
     verifier::project::{Project, Timed, review},
 };
 use modernflowbench_core::suite::{
-    Environment, Locked, MAX_BYTES, MAX_FILES, Outside, Refusal,
+    Environment, Limit, Locked, MAX_BYTES, MAX_FILES, Outside, Refusal,
     fixture::{Fixture, text},
     prepared::{LIMITS, Limits as ServiceLimits, Record},
     verification::{PROJECT_TESTS, Probe, RustTests},
@@ -111,7 +111,7 @@ fn capacity() -> Capacity {
             ram_bytes: (512 << 20) + MAX_BYTES as u64,
             scratch_bytes: (256 << 20) + 2 * MAX_BYTES as u64,
             files: 2 * MAX_FILES as u64,
-            processes: 256,
+            processes: LIMITS.tasks,
         },
         committed: Limits::default(),
         emergency: Limits::default(),
@@ -367,10 +367,12 @@ fn a_hanging_question_or_project_test_loses_at_the_task_and_cpu_boundaries() {
     let probe = || Probe::RustFunction("cost".into());
     let limits = || ServiceLimits {
         cpu_percent: 100,
-        tasks: 64,
         timeout_seconds: 3,
         ..LIMITS
     };
+    // Almost as many as an edit can have. They share the processor time with the
+    // observer, which still has to stop them and wait until they are gone.
+    let most = LIMITS.tasks as usize - 124;
     let edit = |tree: &Tree, input: usize, threads: usize, end: &str| {
         let body = format!(
             r#"
@@ -388,8 +390,8 @@ fn a_hanging_question_or_project_test_loses_at_the_task_and_cpu_boundaries() {
     // An early crash gets the same grade as a hang. Only the time tells them
     // apart.
     let hang = "loop { std::thread::park() }";
-    let reaches = |driver: &mut Project<'_>, input, threads, queries: &[Query<'_>], seconds| {
-        for (end, late) in [(hang, true), ("std::process::exit(1)", false)] {
+    let reaches = |driver: &mut Project<'_>, input, queries: &[Query<'_>], seconds| {
+        for (end, threads, late) in [(hang, most, true), ("std::process::exit(1)", 50, false)] {
             let tree = edit(&tree, input, threads, end);
             let started = std::time::Instant::now();
             let seen = driver.observe(&tree, queries, 0);
@@ -408,29 +410,23 @@ fn a_hanging_question_or_project_test_loses_at_the_task_and_cpu_boundaries() {
         let run = Run::new(&plan, setup()).unwrap();
         let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
         let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
-        // Cargo and the test harness need more tasks than the standalone probe.
-        for (i, (input, threads, reason)) in [(10, 56, "requirement"), (0, 51, "regression")]
-            .into_iter()
-            .enumerate()
-        {
-            let tree = edit(start, input, threads, hang);
+        // Each of them several times, because every cleanup takes another time.
+        let losses = [(10, "requirement"), (0, "regression")];
+        for (i, (input, reason)) in losses.into_iter().cycle().take(6).enumerate() {
+            let tree = edit(start, input, most, hang);
             let trial = run.record(&plan, report(i), Some(&tree)).unwrap();
             let grade = grader.grade(&trial).unwrap().unwrap();
             let outcome = &grade.record()["outcome"];
-            assert_eq!(outcome["reason"], reason);
+            // Other programs on a busy computer can be the reason for "grader".
+            assert_eq!(outcome["reason"], reason, "{:?}", grade.explanation());
             assert_eq!(outcome["status"], "fail");
         }
         let check_id = PROJECT_TESTS;
-        reaches(
-            driver,
-            0,
-            51,
-            &[Query {
-                check_id,
-                input: "",
-            }],
-            3,
-        );
+        let tests = Query {
+            check_id,
+            input: "",
+        };
+        reaches(driver, 0, &[tests], 3);
     });
     // Without the named tests, and with enough questions of one second to
     // stand out from the build.
@@ -439,8 +435,117 @@ fn a_hanging_question_or_project_test_loses_at_the_task_and_cpu_boundaries() {
             check_id,
             input: "10",
         });
-        reaches(&mut driver.unwrap(), 10, 56, &queries, 4);
+        reaches(&mut driver.unwrap(), 10, &queries, 4);
     });
+}
+
+/// The answers are right in every row. Only the limit decides.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn threads_cost_a_correct_edit_nothing_until_it_uses_up_all_of_them() {
+    let f = units();
+    let tree = f.tree().unwrap();
+    // All of them exist at the same time.
+    let threads = |count: &str| {
+        format!(
+            r#"
+            let count: usize = {count};
+            let gate = std::sync::Arc::new(std::sync::Barrier::new(count + 1));
+            let all: Vec<_> = (0..count).map(|_| {{
+                let gate = gate.clone();
+                std::thread::spawn(move || {{ gate.wait(); }})
+            }}).collect();
+            gate.wait();
+            for one in all {{ one.join().unwrap(); }}
+        "#
+        )
+    };
+    let program = |count: &str| {
+        let body = format!("{} {REFERENCE}", threads(count));
+        (LIB, library(&body))
+    };
+    let script = |count: &str| ("build.rs", format!("fn main() {{ {} }}", threads(count)));
+    // No check asks for as much, so this never ends by itself.
+    let endless = format!(
+        "while n < 1_000_000 {{ std::thread::spawn(|| std::thread::park()); }} {REFERENCE}"
+    );
+    let all = "std::thread::available_parallelism().unwrap().get()";
+    let used_up = |tasks: u64, missing: &str| {
+        Some(format!(
+            "The edit used up all {tasks} processes and threads that the verifier allows, so {missing}."
+        ))
+    };
+    let (answer, build) = (
+        "at least one answer does not count",
+        "the build does not count",
+    );
+    for (tasks, rows) in [
+        (
+            LIMITS.tasks,
+            vec![
+                (program("60"), "verified", None),
+                (program(all), "verified", None),
+                (script("60"), "verified", None),
+                (
+                    (LIB, library(&endless)),
+                    "regression",
+                    used_up(1024, answer),
+                ),
+            ],
+        ),
+        (
+            48,
+            vec![
+                (program("60"), "regression", used_up(48, answer)),
+                (script("60"), "build_break", used_up(48, build)),
+            ],
+        ),
+    ] {
+        let limits = ServiceLimits { tasks, ..LIMITS };
+        let probe = Probe::RustFunction("cost".into());
+        with_limits(&tree, probe, limits, 5, |driver| {
+            let draft = f.propose(request(), driver).unwrap();
+            let id = draft.digest().to_owned();
+            let plan = draft.lock(&id).unwrap();
+            let run = Run::new(&plan, setup()).unwrap();
+            let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+            let mut trees = vec![];
+            let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
+            for (i, ((file, text), reason, why)) in rows.into_iter().enumerate() {
+                let mut files = start.files().clone();
+                files.insert(LIB.into(), File::new(false, library(REFERENCE).as_bytes()));
+                files.insert(file.into(), File::new(false, text.as_bytes()));
+                let tree = Tree::new(files).unwrap();
+                let trial = run.record(&plan, report(i), Some(&tree)).unwrap();
+                let grade = grader.grade(&trial).unwrap().unwrap();
+                assert_eq!(
+                    grade.record()["outcome"]["reason"],
+                    reason,
+                    "{tasks}: {text}"
+                );
+                assert_eq!(grade.explanation(), why.as_deref(), "{tasks}: {text}");
+                trees.push((tree, why.is_some()));
+            }
+            drop(grader);
+            // An example edit shows nothing then, and the reason is its limit.
+            driver.strict = true;
+            let queries = [
+                Query {
+                    check_id: PROJECT_TESTS,
+                    input: "",
+                },
+                Query {
+                    check_id: "small",
+                    input: "3",
+                },
+            ];
+            for (tree, stopped) in trees {
+                let seen = driver.observe(&tree, &queries, 0);
+                let limit = Observation::Stopped(Limit::Processes);
+                assert_eq!(seen == limit, stopped, "{seen:?}");
+            }
+        });
+    }
 }
 
 /// A program that answers each question on its own.

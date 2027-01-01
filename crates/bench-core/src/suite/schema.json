@@ -85,20 +85,21 @@
               "additionalProperties": false,
               "required": ["answers"],
               "properties": {
-                "answers": {
-                  "type": "array",
-                  "maxItems": 1000,
-                  "items": {
-                    "type": "array",
-                    "prefixItems": [{ "$ref": "#/$defs/id" }, { "anyOf": [{ "$ref": "#/$defs/text" }, { "type": "null" }] }],
-                    "items": false,
-                    "minItems": 2
-                  }
-                }
+                "answers": { "$ref": "#/$defs/answers" }
               }
             }
           ]
         }
+      }
+    },
+    "answers": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+        "type": "array",
+        "prefixItems": [{ "$ref": "#/$defs/id" }, { "anyOf": [{ "$ref": "#/$defs/text" }, { "type": "null" }] }],
+        "items": false,
+        "minItems": 2
       }
     },
     "explainedObservation": {
@@ -131,6 +132,36 @@
                       "properties": { "processors": { "type": "integer", "minimum": 0, "maximum": 100 } }
                     }
                   ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["stopped"],
+              "properties": { "stopped": { "enum": ["time", "memory", "processes"] } }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["refused"],
+              "properties": {
+                "refused": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["processes", "answers"],
+                  "properties": {
+                    "processes": { "type": "integer", "minimum": 1, "maximum": 1024 },
+                    "answers": {
+                      "anyOf": [
+                        { "type": "null" },
+                        {
+                          "$ref": "#/$defs/answers",
+                          "contains": { "type": "array", "prefixItems": [true, { "type": "null" }], "minItems": 2 }
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -234,7 +265,7 @@
           "properties": {
             "memory_bytes": { "type": "integer", "multipleOf": 4096, "minimum": 67108864, "maximum": 68719476736 },
             "scratch_bytes": { "type": "integer", "multipleOf": 4096, "minimum": 1048576, "maximum": 68719476736 },
-            "tasks": { "type": "integer", "minimum": 8, "maximum": 64 },
+            "tasks": { "type": "integer", "minimum": 8, "maximum": 1024 },
             "cpu_percent": { "type": "integer", "minimum": 100, "maximum": 6400 },
             "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
           }

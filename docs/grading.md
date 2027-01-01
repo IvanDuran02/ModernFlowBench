@@ -113,13 +113,14 @@ Project code can print the same messages as Cargo. They only select paths inside
 
 ### Say why there are no answers
 
-`Grade::explanation()` returns a sentence for a person in three cases. It is `None` for every other grade.
+`Grade::explanation()` returns a sentence for a person in four cases. It is `None` for every other grade.
 
 - **A missing package.** The grade is `fail/build_break`, and Cargo named a package that it could not get. Builds are offline, so an edit cannot add a package that was not prepared. After a failed build the verifier runs `cargo metadata --frozen` once and reads its error message. It accepts only a package name of at most 64 ASCII letters, digits, hyphens and underscores that starts with a letter. Any other failure is a broken build without an explanation.
 - **A probe or program that cannot run separately.** The grade is `invalid/grader` for one of the reasons above.
+- **The edit used up all processes.** The grade is what it would be without the reason, and the sentence says [how many the verifier allows](#when-an-edit-uses-up-all-processes).
 - **Other programs got in the way.** The grade is `invalid/grader`, and `Grade::outside()` gives [the reason](#when-other-programs-get-in-the-way) as a value.
 
-**An explanation never decides anything.** The scorer treats these cases exactly like `broken` and `lost`. Comparisons between observations ignore the name and the percentage, and a missing package still needs two healthy builds of the unchanged project to count as a loss. When a solution fails while you import a case, `Rejection::detail` gives the same sentence with the ID of the solution. The frozen suite does not contain it.
+**An explanation never decides anything.** The scorer treats these cases exactly like `broken`, `lost` or the same answers without a reason. Comparisons between observations ignore the name and the numbers, and a missing package still needs two healthy builds of the unchanged project to count as a loss. When a solution fails while you import a case, `Rejection::detail` gives the same sentence with the ID of the solution. The frozen suite does not contain it.
 
 ### Add the project's tests
 
@@ -149,11 +150,40 @@ Call `verifier::project::review` with the prepared record, probe, optional regre
 
 Each observation stages one read-only [suite-sized project](suite.md#limits) at a time, including relative file links. Budget separately for the source copy, filesystem metadata and controller memory. Service scratch is a fresh bounded memory filesystem. The networkless build returns at most 64 MiB of executable. Bubblewrap and the observer keep copies of it within the limits of the service, and copying it counts against the time of each question. At 512 MiB, a program of 60 MiB could not use another 300 MiB, while one of 15 MiB could use 400 MiB. The controller also claims the disk space, files and folders of the [unpacked packages](prepare.md#unpacked-packages) for every sandbox. Every question starts a new sandbox. Each input and response has a 64 KiB limit, with up to 1,000 questions and equal shares of a 7 MiB budget for JSON-encoded answers. Large answers cannot displace later ones. Test output stops at 1 MiB. No project diagnostics go to logs. The host, ambient system files and installation must meet the [same trust assumptions as preparation](prepare.md#which-tools-are-pinned).
 
-The build and each question get independent deadlines. The service budgets the build limit and the full limit for every question. It also allows five seconds per question for the observer to resume after CPU throttling and reap the sandbox. Before the next clock starts, the observer checks that it is the only task left in the service. Missing that cleanup deadline loses the observation. Individual deadlines stay fixed. The separate regression build and run get one build limit together. The outer service limit includes five seconds for startup and five for collection and shutdown. Its client gets five more seconds. None of these allowances increases the time available to project code.
+The build and each question get independent deadlines. The service budgets the build limit and the full limit for every question. It also allows five seconds per question for the observer to resume after CPU throttling and reap the sandbox. Before the next clock starts, the observer checks that it is the only task left in the service. Individual deadlines stay fixed. The separate regression build and run get one build limit together. The outer service limit includes five seconds for startup and five for collection and shutdown. Its client gets five more seconds. None of these allowances increases the time available to project code.
+
+**A program that is slow to stop still had its time.** The observer shares its processor time with the program, and a hang with a thousand busy threads can make the end take long. So every program in the sandbox has the lowest priority (`nice` 19), which only orders the processes of this one service. The observer starts the clock before the program and ends all its processes at once. If that still takes more than the five seconds, all questions of a build share another minute. Only a sandbox that is not gone by then loses the observation. We measured the time from the limit until the sandbox was gone, with 2 and 24 processors and a quota of one:
+
+| Program | Without this | With it |
+| --- | --- | --- |
+| 900 busy threads | 0.5 to 8.8 s | 0.2 to 1.3 s |
+| Starts busy threads without end | 1.3 to 32 s | 0.3 to 4.4 s |
 
 The sandbox has a higher out-of-memory kill priority than the outside observer. If a confirmed launch loses its exit report, a new kill at the service's own memory limit counts as a missing answer. Without that evidence, the missing report is a verifier fault. A timeout, crash, denied task, excessive output or missing test result during a check gives no answer. Two matching observations and a healthy contemporaneous control are required for a loss under [C07](../plan/m0/02-laws.md). A confirmed broken build gives `fail/build_break`. Different observations give `invalid/uncertain`. Lost service evidence, a changed tool or a failed health check cannot count against the agent.
 
-`Project::strict` is for the example edits of a suite, as in [`bench suite validate`](commands.md#try-the-cases). There a timeout, a kill for memory or a denied task loses the whole observation, because it says nothing about what the checks can do.
+`Project::strict` is for the example edits of a suite, as in [`bench suite validate`](commands.md#try-the-cases). There a timeout, a kill for memory or a denied task loses the whole observation, because it says nothing about what the checks can do. `Rejection::detail` names the limit.
+
+### When an edit uses up all processes
+
+A build, a test run and every question may have at most 1,024 processes and threads at the same time. The example for `bench plan` does not give an agent more, **so an edit has at least as much room in its grade as when the agent tried it.** If you allow your agents more, that no longer holds. If the verifier refuses one more, the build or answer does not count, also if the program goes on without it. This can lose, like a program that uses up its own memory, because only the edit itself can need that many. Two matching observations and the healthy control at the same limit are still required.
+
+**The grade never hides it.** `Grade::explanation()` says that the edit used up all processes and threads, for a missing answer and for a build. An `invalid/grader` names it as well, for the edit or for the control, unless it has a more direct cause such as load from other programs. The evidence has the number in an [`observation-2`](suite.md#private-formats). If only one of two observations has this reason, the grade is the same as without it and still names it.
+
+**Before, the limit was 48 and at most 64, and that could cost a correct edit its grade.** We measured edits that gave only correct answers, on a computer with 24 processors:
+
+| Limit | What the edit starts | Grade |
+| --- | --- | --- |
+| 48 | 2 threads, or one for each of the 24 processors | pass |
+| 48 | 60 threads | `fail/regression` |
+| 48 | 60 threads in its build script | `fail/build_break` |
+| 24 | One thread for each of the 24 processors | `fail/regression` |
+| 1,024 | 60 threads, in the program or in its build script | pass |
+
+Many programs start one thread per processor. So with a low limit the same edit can pass on a small computer and lose on a large one. The builds themselves need few: a workspace with 58 packages needed at most 15, because Cargo gets one job.
+
+**Older suites and environments stay valid.** Only the maximum and the default changed. So their bytes and digests are the same, and they keep the limit that is written in them.
+
+**A limit above the service leaves no trace.** If a container or the limit of the whole user session refuses a process, the service's own counter stays at zero, and the edit looks like one that fails by itself. In a test with nine such refusals it stayed at zero. That is why every build and grade starts only when [all 1,024 are free](commands.md#prepare-a-discovered-project) on the computer and in the groups that it runs in. Do not start other programs there that could use them up. The process limit of your user (`ulimit -u`, or `LimitNPROC` in systemd) is [not checked yet](https://github.com/IvanDuran02/ModernFlowBench/issues/298). By default the kernel sets it to half of all threads that the computer allows.
 
 ### When other programs get in the way
 
@@ -263,7 +293,7 @@ For isolated checks the grade's `verifier_digest` must also resolve to a `verifi
 | `probe` | `"executable"`, `{"rust_function":"cost"}` or `{"rust_source":"…"}`. Names are ASCII Rust paths up to 256 bytes. Source is 1 to 65,536 UTF-8 bytes. |
 | `regression` | `null` or one Cargo integration `target` (1–128 ASCII letters, digits, hyphens or underscores, no leading hyphen) and sorted `names` (1–1,000 distinct ASCII Rust paths). |
 | `limits.memory_bytes`, `limits.scratch_bytes` | 64 MiB through 64 GiB RAM including scratch, no swap. Scratch from 1 MiB through the RAM limit. Both values must be multiples of 4,096 bytes. Preparation defaults to 512 MiB RAM and 256 MiB scratch. |
-| `limits.tasks`, `limits.cpu_percent`, `limits.timeout_seconds` | 8–64 tasks, 100–6,400 percent of one CPU, 1–3,600 seconds per build or regression run. Defaults 48, 100 and 30. Same for every arm. |
+| `limits.tasks`, `limits.cpu_percent`, `limits.timeout_seconds` | 8–1,024 [processes and threads](#when-an-edit-uses-up-all-processes), 100–6,400 percent of one CPU, 1–3,600 seconds per build or regression run. Defaults 1,024, 100 and 30. Same for every arm. Suites from before the higher limit have at most 64, usually 48. |
 | `question_timeout_seconds` | 1–3,600 seconds for each external question. The example uses 2. |
 
 The frozen [grade](../plan/m0/schemas/local.schema.json) points to this document through each check, or through `adjudication_digest` without checks. Its ID starts with `grade_` and the first 32 hex digits of the evidence digest. The manifest names the capture or attempt, the rechecked suite and any original grade. The manifest time is the stamp of the recheck in Unix milliseconds. The driver identity is its SHA-256 over the build, toolchain and limits.

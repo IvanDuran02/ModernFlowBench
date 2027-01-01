@@ -598,7 +598,10 @@ fn nothing_starts_without_a_yes_to_this_screen() {
     // Little memory now would only make the person wait after the yes.
     bench.room(&[LITTLE]);
     let room = refused(Visit::saying(true));
-    assert!(matches!(room, Stop::Suite(suite::Stop::Room)), "{room:?}");
+    assert!(
+        matches!(room, Stop::Suite(suite::Stop::Room(Some(_)))),
+        "{room:?}"
+    );
 }
 
 #[test]

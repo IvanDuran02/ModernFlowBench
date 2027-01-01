@@ -74,7 +74,7 @@ pub struct Subject<T> {
     pub value: T,
 }
 
-/// Only [`obtain`] can make one.
+/// Only [`obtain`] and [`renew`] can make one.
 #[derive(Debug)]
 pub struct Allowed<T> {
     digest: Sha,
@@ -109,6 +109,29 @@ pub fn obtain<T, E>(
     state: &Path,
     operation: Operation,
     ask: Option<Ask>,
+    derive: impl FnMut() -> Result<Subject<T>, E>,
+) -> Result<Allowed<T>, Refused<E>> {
+    settle(state, operation, None, ask, derive)
+}
+
+/// Ask in any case, also after a yes to the same subject. That one may have
+/// been used up. Then the person reads `known` first, which belongs neither to
+/// the digest nor to the screen that is compared after the answer.
+pub fn renew<T, E>(
+    state: &Path,
+    operation: Operation,
+    known: &str,
+    ask: Option<Ask>,
+    derive: impl FnMut() -> Result<Subject<T>, E>,
+) -> Result<Allowed<T>, Refused<E>> {
+    settle(state, operation, Some(known), ask, derive)
+}
+
+fn settle<T, E>(
+    state: &Path,
+    operation: Operation,
+    known: Option<&str>,
+    ask: Option<Ask>,
     mut derive: impl FnMut() -> Result<Subject<T>, E>,
 ) -> Result<Allowed<T>, Refused<E>> {
     let Subject {
@@ -116,12 +139,17 @@ pub fn obtain<T, E>(
         screen,
         value,
     } = derive().map_err(Refused::Subject)?;
-    if granted(state, operation, &digest).map_err(Refused::Storage)? {
+    let before = granted(state, operation, &digest).map_err(Refused::Storage)?;
+    if before && known.is_none() {
         return Ok(Allowed { digest, value });
     }
     drop(value);
     let ask = ask.ok_or(Refused::Unattended)?;
-    if !ask(&screen) {
+    let shown = match known.filter(|_| before) {
+        Some(known) => format!("{known}\n\n{screen}"),
+        None => screen.clone(),
+    };
+    if !ask(&shown) {
         return Err(Refused::Declined);
     }
     let now = derive().map_err(Refused::Subject)?;

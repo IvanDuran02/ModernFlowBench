@@ -585,9 +585,12 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
    and pass on: disks and folders, labels of disks, the kernel and the NIS
    domain.
 2. After a yes it reads all of this again. If anything differs, nothing starts.
-   The yes is kept for this plan and this text. A new name of a disk or another
-   part asks again, and without a terminal the command then stops. These names
-   are compared before each launch as well.
+   The yes is kept for this run and this text, so `resume` does not ask again. A
+   new name of a disk or another part does ask again, and without a terminal the
+   command then stops. These names are compared before each launch as well.
+   **`run` asks whenever it has to make the run**, also if you have already
+   allowed this plan. Otherwise an old yes could send all calls a second time
+   after the run was moved away or deleted. The screen then says this first.
 3. A finished run of an earlier command that has no grade yet gets it now. This
    needs the same checks as step 5, but no key. If every place was used and no
    second attempt is due, no key is needed at all.
@@ -755,7 +758,8 @@ below after `>`.
 
 Later the same operation with the same digest needs no question. Without a
 terminal, with `--ci`, `--format json` or `CI=true`, only a stored grant
-counts.
+counts. The one exception is a `bench run` that has to make its run: it
+[always asks](#run-the-comparison), and its grant only serves `bench resume`.
 
 A grant is a file `grant_<32 lowercase hex digits>.json` in private state. It
 uses the lock, permissions, size limit, checksum and publication steps of the

@@ -1,4 +1,5 @@
 mod again;
+mod copies;
 mod lost;
 mod other;
 mod power;
@@ -959,8 +960,11 @@ fn two_first_runs_share_one_ledger() {
     assert!(visit.model.connected == 0 && missing(&bench.dir()));
     assert!(missing(&place.with_file_name("new_broker")));
 
+    // Nothing of that yes is left, because it did not lead to a run.
     held.take();
-    let shown = bench.go(How::First, &mut Visit::alone()).unwrap();
+    let stop = bench.go(How::First, &mut Visit::alone()).err();
+    assert!(matches!(stop, Some(Stop::Unattended)), "{stop:?}");
+    let shown = bench.go(How::First, &mut Visit::saying(true)).unwrap();
     assert_eq!(shown.code, Some(0));
 }
 

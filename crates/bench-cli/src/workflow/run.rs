@@ -50,6 +50,9 @@ use std::{
 const RUNS: &str = "runs";
 const LEDGER: &str = "broker";
 const SEEN: &str = "provider.log";
+/// Nothing here knows whether the calls of such a plan were already made.
+const GONE: &str = "You have already allowed this plan, but it has no run here. If its run was
+moved away or deleted, all of its calls are sent again.";
 /// Waiting this long since the last recheck makes the controls old.
 const OLD_MS: i64 = 60 * 60 * 1000;
 /// Launches in a row that did not get to the task.
@@ -633,8 +636,8 @@ fn run_with(
     let job = match over {
         Some(_) => Job::read(machine, state, id)?,
         None => {
-            // Every look at the agent and its tools takes a while. With a yes
-            // from earlier there is no question in between.
+            // Every look at the agent and its tools takes a while. If the run
+            // goes on with a yes from earlier, there is no question in between.
             let mut warn = || {
                 if provider.asks() {
                     tell(Event::Key);
@@ -651,7 +654,13 @@ fn run_with(
                 }
             });
             let ask = ask.as_mut().map(|ask| ask as Ask<'_>);
-            permission::obtain(state, Operation::Run, ask, derive)?.value
+            // A yes allows the calls of one run. If that is gone, an old yes
+            // would send them again.
+            match how {
+                How::First => permission::renew(state, Operation::Run, GONE, ask, derive),
+                How::Again => permission::obtain(state, Operation::Run, ask, derive),
+            }?
+            .value
         }
     };
     let broker = match held {

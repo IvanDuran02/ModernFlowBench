@@ -210,9 +210,10 @@ def boot(task):
         if ran.get("code") is not None:
             break
     after = look(state)
-    # Each place has one call at most, and each call at most one request.
+    # No place has a second attempt, no attempt a second call, and no call a
+    # second request.
     calls = after["ledger"]
-    once = total <= len(calls) == len({place for _, place in calls})
+    once = total <= len(calls) == len({lease for _, lease in calls}) <= PLACES
     problems = [] if once else [f"{total} requests for {calls}"]
     if ran.get("code") not in (0, 3) or ran["places"] != [PLACES, PLACES]:
         problems.append("the run did not end")

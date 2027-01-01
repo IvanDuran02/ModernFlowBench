@@ -213,8 +213,12 @@ mod inner {
     fn helper() {}
 }
 mod elsewhere;
+impl Thing {
+    fn sixth(&self) {}
+}
 """, "a.py": """import os
 LIMIT = 1
+SECOND = 2
 class Thing:
     def third(self): return 1
     def fourth(self): return 2
@@ -233,6 +237,9 @@ def first():
         # What is gone counts for the item that it was in.
         ("a.rs", '    fn third(&self) -> [u8; 2] { r#"  } "# }\n', "", [("impl Thing {", False)]),
         ("a.rs", "#[cfg(unix)]\nfn second() { /* } /* */ */ }\n", "", everything),
+        # Items can have the same name, as the blocks of one type do.
+        ("a.rs", "fn sixth(&self) {}", "fn sixth(&self) { check(); }", [("fn sixth(&self) { check(); }", False)]),
+        ("a.rs", "impl Thing {\n    fn sixth(&self) {}\n}\n", "", everything),
         ("a.rs", "fn fifth() {}", "fn fifth() { check(); }", [("#[test]", True)]),
         ("a.rs", "    #[test]\n", "", [("fn fifth() {}", False)]),
         ("a.rs", "fn helper() {}", "fn helper() { check(); }", [("fn helper() { check(); }", False)]),
@@ -246,7 +253,9 @@ def first():
         ("a.rs", "struct Thing {", "macro_rules! check { () => {} }\nstruct Thing {", everything),
         ("a.rs", "struct Thing {", "thread_local! { static A: u8 = 1; }\nstruct Thing {", everything),
         ("a.rs", "use std::io;", "#![allow(unused)]\nuse std::io;", everything),
+        ("a.rs", "struct Thing {", "struct_of! { u8 }\nstruct Thing {", everything),
         ("a.rs", "mod elsewhere;\n", "", everything),
+        ("a.rs", "mod elsewhere;\n", "mod elsewhere;\nmod another;\n", everything),
         # So does a file that this cannot read.
         ("a.rs", "struct Thing {", "struct Thing", everything),
         ("a.rs", "/* */ */", "/* */", everything),
@@ -259,6 +268,7 @@ def first():
         ("a.py", "@cached\ndef first():\n    pass  # Words\n", "", everything),
         ("a.py", "import os", "import sys", everything),
         ("a.py", "LIMIT = 1", "LIMIT = 2", everything),
+        ("a.py", "LIMIT = 1\nSECOND = 2\n", "SECOND = 2\nLIMIT = 1\n", everything),
         ("a.py", "def first():", "def first(:", everything),
     ]:
         text = sources[path]

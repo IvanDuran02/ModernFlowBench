@@ -17,8 +17,11 @@ EVENTS = {"push", "pull_request", "schedule", "workflow_dispatch", "workflow_cal
 READ = {"contents": "read", "actions": "read"}
 LOCAL = "./.github/workflows/"
 # The only workflow that can follow a run of a pull request with the right to write. Its job has to skip such a
-# run, may write nothing but issues, and can neither load code nor put the text of a run into a command.
+# run, may write nothing but issues, and can neither use an action or a container nor get more than this of a run.
 ALERT = "alert.yml"
+ALERT_JOB = {"name", "if", "runs-on", "timeout-minutes", "permissions", "steps"}
+ALERT_ENV = {"GH_TOKEN": "${{ github.token }}", "NAME": "${{ github.event.workflow_run.name }}",
+             "RUN": "${{ github.event.workflow_run.html_url }}"}
 OWN_RUNS = ("contains(fromJSON('[\"schedule\", \"workflow_dispatch\"]'), github.event.workflow_run.event)"
             " && github.event.workflow_run.conclusion != 'success'")
 
@@ -60,7 +63,9 @@ def problems(sources):
                     found.append(f"{name}: {title} does not skip pull requests")
                 if rights != {"issues": "write"}:
                     found.append(f"{name}: {title} needs issues only")
-                if "uses" in job or any("uses" in step or "${{" in step["run"] for step in job["steps"]):
+                only = all(step.keys() == {"env", "run"} and step["env"] == ALERT_ENV and "${{" not in step["run"]
+                           for step in job["steps"])
+                if flow.keys() - {"name", True, "permissions", "jobs"} or job.keys() - ALERT_JOB or not only:
                     found.append(f"{name}: {title} uses more than the name and the link of the run")
     return found
 
@@ -76,7 +81,8 @@ def check_alert(sources):
     [step] = job["steps"]
     with tempfile.TemporaryDirectory() as folder:
         gh = Path(folder, "gh")
-        gh.write_text('#!/bin/sh\ncase "$*" in *--jq*) echo "$OPEN" ;; *) printf "%s\\n" "$@" ;; esac\n')
+        gh.write_text('#!/bin/sh\ncase "$*" in *--jq*) printf "%s\\n" "$@" > "$0.asked"; echo "$OPEN" ;; '
+                      '*) printf "%s\\n" "$@" ;; esac\n')
         gh.chmod(0o700)
         for number, called in [("", ["repos/some/project/issues", "-f", "title=CI failed on main"]),
                                ("7", ["repos/some/project/issues/7/comments"])]:
@@ -86,6 +92,10 @@ def check_alert(sources):
                                    check=True, timeout=10).stdout.split("\n")
             want = ["api", "--silent", *called, "-f", "body=https://github.com/run/1 did not pass. Its page names what failed."]
             assert shown[:len(want)] == want, shown
+            # Every page of the open issues, and only one of ours with this title.
+            ours = '.[] | select(.title == "CI failed on main" and .user.login == "github-actions[bot]") | .number'
+            asked = Path(folder, "gh.asked").read_text().splitlines()
+            assert asked == ["api", "--paginate", "repos/some/project/issues?state=open&per_page=100", "--jq", ours], asked
 
 
 def check():
@@ -122,6 +132,10 @@ def check():
         ("alert.yml", "    permissions:\n      issues: write\n", "", "needs issues only"),
         ("alert.yml", "    steps:\n", "    steps:\n      - uses: actions/checkout@v7\n", "uses more than the name"),
         ("alert.yml", 'title="$NAME', 'title="${{ github.event.workflow_run.display_title }}', "uses more than the name"),
+        ("alert.yml", "workflow_run.name }}", "workflow_run.display_title }}", "uses more than the name"),
+        ("alert.yml", hosted, hosted + "    container: someone/image\n", "uses more than the name"),
+        ("alert.yml", "jobs:\n", "env:\n  WORDS: ${{ github.event.workflow_run.head_commit.message }}\njobs:\n",
+         "uses more than the name"),
         ("alert.yml", "  workflow_run:\n", "  issue_comment:\n  workflow_run:\n", "event issue_comment"),
     ]:
         assert old in sources[name], f"Update the example for {name}: {answer}"

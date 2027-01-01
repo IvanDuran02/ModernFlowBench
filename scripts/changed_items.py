@@ -1,6 +1,7 @@
 """Find the functions, types and other items of a source file that differ between two versions.
 
-Items are compared by content, so a deletion counts too. Comments, layout and order do not.
+Items are compared by content, so a deletion counts too. Comments, layout and the order of items do not.
+The statements of a Python file outside its functions and classes run in order, so they are compared as one list.
 What this cannot read or place counts as a change of the whole file, so that the check of
 the known mistakes runs too much rather than too little."""
 
@@ -28,7 +29,7 @@ TOKEN = re.compile(
 ITEM = re.compile(
     r"(?:pub(?:\s*\([^)]*\))?\s+)?"
     r'(?:(?:default|async|unsafe|const(?=\s+(?:fn|unsafe|async|extern)\b)|extern\s*(?:"\s*")?(?=\s*(?:fn|unsafe)\b))\s+)*'
-    r"(?P<kind>fn|struct|enum|union|impl|mod|const|static|trait|type|use|macro_rules!|extern|[\w:]+!)\s*(?P<name>\w*)")
+    r"(?P<kind>(?:fn|struct|enum|union|impl|mod|const|static|trait|type|use|extern)\b|macro_rules!|[\w:]+!)\s*(?P<name>\w*)")
 NAMED = {"fn", "struct", "enum", "union", "const", "static", "type", "macro_rules!", "mod"}
 # Any other item of the file can depend on one of these, as on a macro. A module counts if it is in another file.
 WIDE = {"const", "static", "type", "use", "attribute", "mod"}
@@ -119,8 +120,7 @@ def python(text):
                 inner, node.body = list(parse(node.body)), []
                 yield Item(("class", node.name), *place, ast.dump(node), inner)
             else:
-                kind = "use" if isinstance(node, (ast.Import, ast.ImportFrom)) else "const"
-                yield Item((kind, ast.dump(node)), *place, "")
+                yield Item(("const", "statements"), *place, ast.dump(node))
 
     return list(parse(ast.parse(text).body))
 

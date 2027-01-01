@@ -153,6 +153,15 @@ impl<'a> Grader<'a> {
         &self.controls.checked.env.identity
     }
 
+    /// Whether the driver is still the one that agreed with the controls. If a
+    /// tool has changed since, nobody knows what a new grade has seen.
+    pub fn unchanged(&self) -> Result<()> {
+        if *self.driver.identity() != *self.identity() {
+            return Err(Refusal::Driver);
+        }
+        Ok(())
+    }
+
     /// Identity of the complete control transcript, including its stamp.
     #[must_use]
     pub fn recheck_digest(&self) -> &str {

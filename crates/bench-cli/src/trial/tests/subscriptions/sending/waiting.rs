@@ -85,19 +85,20 @@ fn a_timeout_counts_if_all_of_the_wait_came_back() {
     });
 }
 
-/// Two seconds are left to wait, and five to work.
+/// Three seconds are left to wait, and four to work. Only both together are
+/// enough for the shorter pause.
 #[test]
 fn a_pause_has_to_leave_time_before_the_last_possible_deadline() {
     let cases = [(false, true), (false, false), (true, true), (true, false)];
     at_once(&cases, |&(broken, fits)| {
-        let plan = plan(5, 3);
+        let plan = plan(4, 3);
         let fake = worker(false);
         let (mut runner, _dir, broker, _) = start(&fake, &plan);
-        WAITED.set(BACK_MS - 2000);
+        WAITED.set(BACK_MS - 3000);
         let (mut calls, mut last) = (0, None);
         let (trial, waited) = send(&mut runner, &broker, |call| {
             calls += 1;
-            let pause = if fits { 4500 } else { 7000 };
+            let pause = if fits { 4700 } else { 7000 };
             match calls {
                 1 if broken => broke(Some(boot_ms() + pause)),
                 1 => busy(pause),
@@ -112,18 +113,18 @@ fn a_pause_has_to_leave_time_before_the_last_possible_deadline() {
         let first = if broken { Broken } else { Refused };
         let limit = trial.provider().unwrap().provider_limit;
         if fits {
-            // It waited longer than it got back, so less than five are left.
+            // It waited longer than it got back, so less than four are left.
             assert_eq!(report.end, End::Collected, "{case}");
             assert_eq!(outcomes(&trial), [first, Accepted], "{case}");
-            assert!(waited >= BACK_MS + 2000, "{case} {waited}");
+            assert!(waited >= BACK_MS + 1500, "{case} {waited}");
             let left = last.unwrap().send;
-            assert!(left <= Duration::from_millis(2500), "{case} {left:?}");
+            assert!(left <= Duration::from_millis(2300), "{case} {left:?}");
             check_grade(runner, &fake, &plan, "requirement");
             return Some(());
         }
         assert_eq!(outcomes(&trial), [first], "{case}");
         // Nobody begins such a pause.
-        assert!(waited < BACK_MS - 1000, "{case} {waited}");
+        assert!(waited < BACK_MS - 2000, "{case} {waited}");
         let turn = runner.turn().unwrap().unwrap();
         if broken {
             assert_eq!((report.end, limit), (End::Unsettled, None), "{case}");

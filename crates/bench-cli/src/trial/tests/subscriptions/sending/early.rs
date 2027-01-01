@@ -83,22 +83,26 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
     let wrong = pass.replacen("refused", "4", 1);
     assert_ne!(pass, wrong);
     let (soon, late) = (Duration::from_millis(200), Duration::from_millis(3300));
+    let moved = Duration::from_millis(1500);
     let cases = [
-        (&pass, soon, true, End::Collected, "verified"),
-        (&wrong, soon, true, End::Collected, "requirement"),
-        (&pass, soon, false, End::Collected, "verified"),
+        (&pass, 0, soon, true, End::Collected, "verified"),
+        (&wrong, 0, soon, true, End::Collected, "requirement"),
+        (&pass, 0, soon, false, End::Collected, "verified"),
+        // In time only because of an earlier wait for the provider.
+        (&pass, 2000, moved, true, End::Collected, "verified"),
         // Nobody reads it, because it may have come too late.
-        (&pass, late, true, End::Timeout, "task_timeout"),
-        (&pass, late, false, End::Timeout, "task_timeout"),
+        (&pass, 0, late, true, End::Timeout, "task_timeout"),
+        (&pass, 0, late, false, End::Timeout, "task_timeout"),
     ];
     std::thread::scope(|scope| {
-        for (edit, after, complete, end, grade) in cases {
+        for (edit, waited, after, complete, end, grade) in cases {
             let plan = &plan;
             scope.spawn(move || {
                 twice(|| {
                     let fake = finishing(edit.clone(), after);
                     let (mut runner, _dir, broker, _) = start(&fake, plan);
                     let began = boot_ms();
+                    WAITED.set(waited);
                     let mut provider = Counting(vec![], |call: &Call<'_>| {
                         sending_ends(call);
                         sleep(Duration::from_millis(700));
@@ -131,6 +135,7 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
                     assert!(!runner.lost_a_reply(), "{name}");
                     // The rest of the call was no time of the worker.
                     let ms = trial.report().duration_ms.unwrap();
+                    let waited = waited as u64;
                     let receipt = runner.receipts().unwrap().remove(0);
                     let activity = runner.activity(&receipt).unwrap().unwrap();
                     let observed = activity.observed().get().unwrap();
@@ -139,11 +144,13 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
                     assert!(busy[0][1] <= ms, "{name}: {busy:?} {ms}");
                     assert_eq!(
                         trial.provider().unwrap().allowance_wait_ms,
-                        Measure::known(0)
+                        Measure::known(waited)
                     );
                     assert_eq!(trial.report().paused_ms, Some(0), "{name}");
                     if end == End::Collected {
-                        assert!(ms < 3_000, "{name}: {ms}");
+                        assert!(ms < 3_000 + waited, "{name}: {ms}");
+                        // Without the wait this would be too late.
+                        assert!(waited == 0 || ms >= 3_000, "{name}: {ms}");
                         let [Wait::Bill(until)] = waits[..] else {
                             panic!("{name}: {waits:?}")
                         };

@@ -221,7 +221,7 @@ fn without_time_for_another_request_a_broken_reply_is_no_loss() {
             match (name, calls) {
                 ("after the deadline", 1) => {
                     sending_ends(call);
-                    broke(None)
+                    broke(Some(boot_ms() + 1000))
                 }
                 ("before the pause ends", 1) => broke(Some(boot_ms() + HOUR)),
                 ("waking up too late", 1) => broke(Some(boot_ms() + 1000)),

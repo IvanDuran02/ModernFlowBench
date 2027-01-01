@@ -2314,8 +2314,10 @@ mod subscriptions {
         repeat.attempt = "3".repeat(32).try_into().unwrap();
         assert!(close(vec![first, again, grade(repeat, second)]).is_err());
 
+        // The same verdict for another reason does not allow a repeat.
         provider.provider_limit = None;
-        row.duration_ms = Some(plan.timeout_seconds() * 1000 + 1000);
+        provider.allowance_wait_ms = Measure::known(600_001);
+        row.duration_ms = Some(plan.longest_seconds() * 1000);
         for end in [End::Refused, End::Cancelled, End::Interrupted, End::Timeout] {
             row.end = end;
             assert!(close(vec![grade(row.clone(), provider.clone()), last.clone()]).is_err());

@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use modernflowbench_core::suite::{
-    File, Request as Proposed,
+    File, ProviderLimit, Request as Proposed,
     fixture::{Prepared, cargo_lock},
     prepared::Tool,
 };
@@ -599,10 +599,20 @@ fn a_provider_limit_permits_no_repeat_after_a_tool_changed() {
         }));
         let (mut runner, _ledger, broker, _) = signed_in(runner);
         let trial = next(&mut runner, &broker, |_| limited()).unwrap();
-        assert_eq!(trial.report().end, End::Interrupted);
-        assert_eq!(trial.provider().unwrap().provider_limit.is_none(), changed);
-        let detail = trial.report().detail.as_deref().unwrap();
-        assert_eq!(detail == format!("prepared tool changed: {CC}"), changed);
+        let (report, limit) = (trial.report(), trial.provider().unwrap().provider_limit);
+        let (expected, reason) = match changed {
+            true => (None, format!("prepared tool changed: {CC}")),
+            false => (
+                Some(ProviderLimit::Allowance),
+                "Subscription allowance used up.".into(),
+            ),
+        };
+        // Together, so that a failure names its reason.
+        let detail = report.detail.as_deref().unwrap();
+        assert!(
+            report.end == End::Interrupted && limit == expected && detail.starts_with(&reason),
+            "expected {expected:?} {reason:?}, got {limit:?} {report:?}"
+        );
     }
 }
 

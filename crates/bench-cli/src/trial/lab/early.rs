@@ -64,8 +64,9 @@ impl Ends {
 enum Agent<'a> {
     /// Python after its request. `EDIT` is a correct edit.
     Script(&'a str),
-    /// A program that leaves while its request in the background is open.
-    Installed,
+    /// A program that closes the connection of its open request. Then it ends
+    /// like this.
+    Installed(&'static str),
 }
 
 struct Case<'a> {
@@ -96,10 +97,10 @@ fn check(case: &Case<'_>) {
             let script = worker(&format!("EDIT = {edit}\n{ask}\n{body}\ntime.sleep(60)"));
             (subscription_plan(&script, case.seconds), script)
         }
-        Agent::Installed => {
+        Agent::Installed(end) => {
             let edit = edit(&subscription_plan(b"", case.seconds));
             let start = "sys.stdin.read()\n";
-            let program = ending("open", "done", 0.3);
+            let program = ending("open", end, 0.3);
             assert!(program.contains(start));
             let program = program.replace(start, &format!("{start}{}\n", save(&edit)));
             executable(&path, program.as_bytes());
@@ -108,7 +109,7 @@ fn check(case: &Case<'_>) {
     };
     let runner = match case.agent {
         Agent::Script(_) => Runner::create(&dir, &plan, stamp, &script, quota(&plan)),
-        Agent::Installed => {
+        Agent::Installed(_) => {
             let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
             let none = Installation::default();
             Runner::create_installed(&dir, &plan, stamp, agent, none, quota(&plan))
@@ -127,7 +128,7 @@ fn check(case: &Case<'_>) {
     let report = trial.report();
     let name = match case.agent {
         Agent::Script(body) => format!("{body}\n{:?}: {report:?}", case.ends),
-        Agent::Installed => format!("{report:?}"),
+        Agent::Installed(end) => format!("{end}: {report:?}"),
     };
     assert_eq!((report.end, calls), (case.end, 1), "{name}");
     assert_eq!(report.oom_kills, Some(0), "{name}");
@@ -208,15 +209,21 @@ fn an_edit_counts_as_soon_as_its_agent_has_answered() {
                 });
             });
         }
-        scope.spawn(|| {
-            check(&Case {
-                agent: Agent::Installed,
-                seconds: 12,
-                ends: Ends::Late(true),
-                end: collected,
-                grade: "verified",
+        // One that gives up on a slow model and goes on is still too slow.
+        for (agent, complete, end, grade) in [
+            ("done", true, collected, "verified"),
+            ("stay", false, timeout, "task_timeout"),
+        ] {
+            scope.spawn(move || {
+                check(&Case {
+                    agent: Agent::Installed(agent),
+                    seconds: 12,
+                    ends: Ends::Late(complete),
+                    end,
+                    grade,
+                });
             });
-        });
+        }
     });
 }
 

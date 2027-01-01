@@ -7622,11 +7622,19 @@ CASES += [
      'ctrl_c_and_a_withdrawal_end_an_attempt_only_before_its_answer'),
     # What the reply says is part of the bill, not of the verdict.
     ('cli', 'trial/subscription.rs',
-     'if let Some(end @ (Ok(_) | Err((End::Cancelled | End::Interrupted, _)))) = over {',
-     'if let Some(end @ Err((End::Cancelled, _))) = over {',
+     '(end.is_ok() || answered)', '(end.is_err() && answered)',
      'an_answer_in_time_is_graded_however_long_the_call_takes'),
-    ('cli', 'trial/subscription.rs', 'if let Some(end @ (Ok(_) | Err((End::Cancelled | End::Interrupted, _)))) = over {', 'if let Some(end) = over {',
+    ('cli', 'trial/subscription.rs', '(end.is_ok() || answered)', 'end.is_ok()',
+     'ctrl_c_and_a_withdrawal_end_an_attempt_only_before_its_answer'),
+    ('cli', 'trial/subscription.rs', '(end.is_ok() || answered)', 'true',
      'a_mistake_during_a_call_is_judged_when_the_call_has_ended'),
+    # Closing the connection of a slow model is no way out of a loss.
+    ('cli', 'trial/subscription.rs', '(end.is_ok() || answered)',
+     '!matches!(end, Err((End::Exited | End::Protocol | End::Refused, _)))',
+     'a_mistake_during_a_call_is_judged_when_the_call_has_ended'),
+    ('cli', 'trial/mod.rs', 'if let Err(error @ broker::Error::Exhausted) = &result {',
+     'if let Err(error @ broker::Error::Exhausted) = &result\n            && !self.is_over(None)\n        {',
+     'a_request_beyond_the_approved_units_comes_before_an_answer'),
     ('cli', 'trial/subscription.rs',
      '            if let Some(end) = over {\n'
      '                return end.map(ControlFlow::Break);\n'

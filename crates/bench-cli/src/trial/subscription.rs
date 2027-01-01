@@ -386,9 +386,14 @@ impl Talk<'_> {
             // Whatever the reply says, the worker has never got it.
             let over = self.over(Some(to.approval()));
             if outcome == CallOutcome::Uncertain {
-                // The open call belongs to the bill, not to the answer. Without
-                // one, only a worker that is still waiting can be too slow.
-                if let Some(end @ (Ok(_) | Err((End::Cancelled | End::Interrupted, _)))) = over {
+                // The open call belongs to the bill, not to the answer. An
+                // answer that came after the end of the approval or after
+                // Ctrl+C has ended the attempt as well. Any other message means
+                // the same as after the reply, so this call decides.
+                let answered = self.heard.get_mut().unwrap().halted;
+                if let Some(end) = over
+                    && (end.is_ok() || answered)
+                {
                     self.timing.lost = !late;
                     return end.map(ControlFlow::Break);
                 }

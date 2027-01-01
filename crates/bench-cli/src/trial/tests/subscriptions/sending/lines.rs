@@ -37,6 +37,15 @@ impl Speaker<'_> {
         }
     }
 
+    /// A line that can never lead to an answer.
+    fn mistake(&mut self) {
+        let line = match self.installed {
+            true => installed::broken(&self.worker.session),
+            false => "nonsense\n".into(),
+        };
+        self.worker.write(line.as_bytes());
+    }
+
     /// Nothing more comes, and nobody reads either.
     fn rest(&mut self) {
         while self.worker.stream.write(&[]).is_ok() {
@@ -427,7 +436,8 @@ fn a_closed_connection_is_judged_as_if_there_were_no_deadline() {
 }
 
 /// A mistake ends nothing early. What it means still depends on how the call
-/// ends, as if the mistake had come after the reply.
+/// ends, as if the mistake had come after the reply. An installed program gives
+/// up on a slow model and goes on, and this is no way out of a loss.
 #[test]
 fn a_mistake_during_a_call_is_judged_when_the_call_has_ended() {
     type Said = fn(&Call<'_>) -> Outcome;
@@ -476,27 +486,39 @@ fn a_mistake_during_a_call_is_judged_when_the_call_has_ended() {
     ];
     scope(|scope| {
         for (name, said, outcome, end, grade) in cases {
-            scope.spawn(move || {
-                let (wrote, written) = signal();
-                let work = move |speaker: &mut Speaker<'_>| {
-                    speaker.ask();
-                    speaker.worker.write(b"nonsense\n");
-                    wrote();
-                    speaker.rest();
+            for installed in [false, true] {
+                // Without an open call the mistake itself counts.
+                let (end, grade) = match end {
+                    End::Protocol if installed => (End::Interrupted, "uncertain"),
+                    end => (end, grade),
                 };
-                let send = |call: &Call<'_>| {
-                    written();
-                    sleep(Duration::from_millis(300));
-                    said(call)
-                };
-                let expected = Expected {
-                    name,
-                    end,
-                    grade,
-                    calls: &[outcome],
-                };
-                check((false, 3, None), work, send, |_| (), &expected);
-            });
+                scope.spawn(move || {
+                    let (wrote, written) = signal();
+                    let work = move |speaker: &mut Speaker<'_>| {
+                        speaker.ask();
+                        speaker.mistake();
+                        wrote();
+                        speaker.rest();
+                    };
+                    let send = |call: &Call<'_>| {
+                        written();
+                        sleep(Duration::from_millis(300));
+                        said(call)
+                    };
+                    let expected = Expected {
+                        name,
+                        end,
+                        grade,
+                        calls: &[outcome],
+                    };
+                    let trial = check((installed, 3, None), work, send, |_| (), &expected);
+                    // Nobody knows whether the connection is still there.
+                    assert_eq!(trial.cut_off(), name == "no outcome", "{name}");
+                    if end == End::Interrupted {
+                        assert_eq!(ended(&trial).1, harness::broken_exchange().1);
+                    }
+                });
+            }
         }
     });
 }

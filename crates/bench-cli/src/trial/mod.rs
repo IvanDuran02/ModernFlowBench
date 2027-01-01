@@ -1376,6 +1376,11 @@ impl Talk<'_> {
         {
             return Err((End::Unsettled, format!("{error:?}")));
         }
+        // Nothing but the number of its requests is up to the worker. This one
+        // came before all that it has written since, also before an answer.
+        if let Err(error @ broker::Error::Exhausted) = &result {
+            return Err((End::Refused, format!("{error:?}")));
+        }
         if let Some(end) = self.over(Some(to.approval())) {
             return end.map(ControlFlow::Break);
         }
@@ -1387,8 +1392,6 @@ impl Talk<'_> {
         };
         let detail = format!("{error:?}");
         match error {
-            // Nothing but the number of its requests is up to the worker.
-            broker::Error::Exhausted => return Err((End::Refused, detail)),
             // It was too late, for the trial or only for the approval.
             broker::Error::Expired => self.valid()?,
             broker::Error::Unreachable => return Err(no_connection()),

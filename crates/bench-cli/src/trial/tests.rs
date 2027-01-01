@@ -2587,6 +2587,32 @@ fn a_refused_or_unsettled_request_ends_the_trial() {
     }
 }
 
+/// The same worker must not pass by chance, because its answer was already here
+/// when somebody looked.
+#[test]
+fn a_request_beyond_the_approved_units_comes_before_an_answer() {
+    let plan = locked();
+    let fake = Fake::new(|inside, _| {
+        assert!(inside.ask(1).is_some());
+        let line = |name: &str, value: Value| {
+            let line = json!({"version":2,"session":inside.session,name:value});
+            line.to_string() + "\n"
+        };
+        let ask = line("infer", json!({"id":2,"input":"question"}));
+        let both = ask + &line("answer", json!("done"));
+        inside.write(both.as_bytes());
+        assert_eq!(inside.line(), None);
+    });
+    let account = Account::new(1, 1);
+    let mut runner = fake.create_for(&plan, &account).unwrap();
+    let trial = run_asking(&mut runner, &account).unwrap();
+    let report = trial.report();
+    let ended = (report.end, report.detail.as_deref());
+    assert_eq!(ended, (End::Refused, Some("Exhausted")));
+    assert_eq!(report.operations.len(), 2);
+    assert_eq!(account.broker.calls(), Ok(1));
+}
+
 /// A request that nobody could write down is not sent.
 #[test]
 fn a_request_needs_a_journal() {

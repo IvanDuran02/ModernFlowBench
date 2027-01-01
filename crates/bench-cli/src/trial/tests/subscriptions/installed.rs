@@ -21,6 +21,11 @@ pub(super) fn answer(session: &str, length: usize) -> String {
     line(session, "answer", json!("x".repeat(length - least)))
 }
 
+/// The connection between the program and its relay is gone.
+pub(super) fn broken(session: &str) -> String {
+    line(session, "error", json!("broken_exchange"))
+}
+
 /// Everything behind the first request. The answer at the end must not count
 /// if something before it settles the attempt.
 fn queue(case: &str, session: &str, effort: &str) -> String {
@@ -35,7 +40,7 @@ fn queue(case: &str, session: &str, effort: &str) -> String {
         "longest lines" => return long(2, MAX_REQUEST) + &answer(session, MAX_FRAME),
         "script" => return answer(session, 200).replace(":3", ":2"),
         "answer" => String::new(),
-        "broken" => error("broken_exchange"),
+        "broken" => broken(session),
         "too large" => error("request_too_large"),
         "too long" => long(2, MAX_REQUEST + 1),
         "more than anybody reads" => long(2, MAX_REQUEST) + &long(3, MAX_REQUEST),

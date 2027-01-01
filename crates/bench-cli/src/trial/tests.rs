@@ -55,6 +55,8 @@ thread_local! {
     /// Runs once, when the coordinator waits for the provider or for the rest of
     /// a line.
     static ON_PAUSE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// Runs once, when the provider has returned and nothing is written down.
+    pub(super) static RETURNED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     /// Runs whenever the journal of the run has a request that the broker does
     /// not know yet.
     pub(super) static RECORDED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
@@ -62,6 +64,12 @@ thread_local! {
 
 pub(super) fn waiting() {
     if let Some(action) = ON_PAUSE.take() {
+        action();
+    }
+}
+
+pub(super) fn returned() {
+    if let Some(action) = RETURNED.take() {
         action();
     }
 }
@@ -1525,7 +1533,7 @@ fn a_pause_during_the_final_read_is_seen() {
         heard: Default::default(),
         halt: &|_| true,
         after: 60_000,
-        offline: None,
+        offline: Default::default(),
         breaks: Default::default(),
         cancel: &never(),
         timing: Default::default(),

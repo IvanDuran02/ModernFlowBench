@@ -794,7 +794,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         heard: Default::default(),
         halt: &|_| true,
         after: 60_000,
-        offline: None,
+        offline: Default::default(),
         breaks: Default::default(),
         cancel: &cancel,
         timing: Default::default(),

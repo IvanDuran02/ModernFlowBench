@@ -462,7 +462,7 @@ fn nobody_waits_for_the_rest_of_a_line_that_cannot_count() {
             heard: Mutex::new(heard),
             halt: &|_| panic!("no answer"),
             after: 0,
-            offline: None,
+            offline: Default::default(),
             breaks: Default::default(),
             cancel: &never(),
             watch: Watch::new(Reading::now(), TimeLimit::at(deadline)),

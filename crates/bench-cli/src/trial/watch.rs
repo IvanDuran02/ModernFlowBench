@@ -82,6 +82,8 @@ struct Wait {
     from: i64,
     /// Waking up later than that is not the provider's fault.
     until: i64,
+    /// All waits before this one.
+    before: i64,
 }
 
 struct Observations {
@@ -240,27 +242,46 @@ impl Watch {
 
     /// The worker has got nothing for its time since `since`, and that goes on
     /// until `until` at most. Whoever notices this only after the deadline is
-    /// too late, except in an outage that was `known` before.
+    /// too late, except in an outage that was `known` before. A wait that goes
+    /// on already only gets another end.
     pub(super) fn wait(&self, since: Mark, until: i64, known: bool) {
         let (mut log, now) = self.observed();
+        // Without a worker nobody waits.
+        if log.ended.is_some() {
+            return;
+        }
+        if let Some(wait) = &mut log.wait {
+            wait.until = until;
+            let most = until.saturating_sub(wait.from).max(0);
+            let most = most.saturating_add(wait.before);
+            log.waited_ms = log.waited_ms.min(most);
+            return;
+        }
         if log.limit.back.is_some() && !known && now >= log.deadline() {
             return;
         }
-        let now = log.ended.map_or(now, |ended| now.min(ended));
-        let from = since.at;
-        let wait = Wait { from, until };
+        let (from, before) = (since.at, log.waited_ms);
+        let wait = Wait {
+            from,
+            until,
+            before,
+        };
         let paused_ns = log.paused_ns - since.paused_ns;
         log.waited_ms += log.wait_ms(&wait, from, now, paused_ns).max(0);
         log.wait = Some(wait);
     }
 
-    /// The worker can go on. Returns what counted as a wait, without a look at
-    /// pauses inside of it.
-    pub(super) fn go_on(&self) -> Option<(i64, i64)> {
-        let (mut log, now) = self.observed();
-        let wait = log.wait.take()?;
-        let now = log.ended.map_or(now, |ended| now.min(ended));
-        Some((wait.from, log.counted(&wait, now).max(wait.from)))
+    /// The worker can go on from this moment. Also returns what counted as a
+    /// wait, without a look at pauses inside of it.
+    pub(super) fn go_on(&self) -> (Mark, Option<(i64, i64)>) {
+        let (mut log, at) = self.observed();
+        let paused_ns = log.paused_ns;
+        let waited = log.wait.take().and_then(|wait| {
+            let now = log.ended.map_or(at, |ended| at.min(ended));
+            let to = log.counted(&wait, now);
+            (to > wait.from).then_some((wait.from, to))
+        });
+        (Mark { at, paused_ns }, waited)
     }
 
     pub(super) fn waited_ms(&self) -> u64 {
@@ -539,7 +560,7 @@ mod tests {
                 for _ in 3..looks.len() {
                     watch.look();
                 }
-                assert_eq!(watch.go_on(), Some((1000, end)), "{looks:?}");
+                assert_eq!(watch.go_on().1, Some((1000, end)), "{looks:?}");
                 assert_eq!(watch.waited_ms(), waited, "{looks:?}");
                 // A plan of an earlier version counts the same and moves nothing.
                 let back = limit.back.map_or(0, |_| waited as i64);
@@ -570,10 +591,10 @@ mod tests {
         assert_eq!(watch.waited_ms(), 0);
         watch.wait(began, 9000, false);
         assert_eq!(watch.waited_ms(), 3000);
-        assert_eq!(watch.go_on(), Some((1000, 8500)));
+        assert_eq!(watch.go_on().1, Some((1000, 8500)));
         // Then the worker goes on.
         watch.look();
-        assert_eq!(watch.go_on(), None);
+        assert_eq!(watch.go_on().1, None);
         assert_eq!((watch.waited_ms(), watch.deadline()), (3500, 13_500));
     }
 
@@ -592,7 +613,7 @@ mod tests {
             assert_eq!(watch.waited_ms(), waited, "{now} {known}");
             assert_eq!(watch.deadline(), deadline, "{now} {known}");
             assert_eq!(watch.over(), now >= deadline, "{now} {known}");
-            assert_eq!(watch.go_on().is_some(), waited > 0, "{now} {known}");
+            assert_eq!(watch.go_on().1.is_some(), waited > 0, "{now} {known}");
         }
     }
 
@@ -624,7 +645,127 @@ mod tests {
             watch.end(ended);
             watch.look();
             assert_eq!(watch.waited_ms(), waited);
-            assert_eq!(watch.go_on(), Some((1000, ended)));
+            assert_eq!(watch.go_on().1, Some((1000, ended)));
+        }
+    }
+
+    #[test]
+    fn a_wait_that_goes_on_only_gets_another_end() {
+        // It begins at 1000, after 700 ms of an earlier one. Only at 2500
+        // somebody says when it ends.
+        for (until, waited, end) in [
+            (i64::MAX, 2000, Some(3000)),
+            (2600, 1600, Some(2600)),
+            // That was earlier, or nobody has to wait at all.
+            (1400, 400, Some(1400)),
+            (1000, 0, None),
+            (0, 0, None),
+        ] {
+            let at = [200, 200, 900, 1000, 1000, 1500, 2000, 2500, 3000, 3500];
+            let watch = Watch::scripted(&at.map(|at| (at, at)), TIMED);
+            watch.wait(watch.mark(), i64::MAX, false);
+            assert_eq!(watch.go_on().1, Some((200, 900)));
+            watch.wait(watch.mark(), i64::MAX, false);
+            watch.look();
+            watch.wait(watch.mark(), until, false);
+            let end = end.map(|end| (1000, end));
+            assert_eq!(watch.go_on().1, end, "{until}");
+            assert_eq!(watch.waited_ms(), 700 + waited, "{until}");
+            watch.look();
+            assert_eq!(watch.waited_ms(), 700 + waited, "{until}");
+        }
+    }
+
+    /// The record of an attempt is refused if its times contradict its end. So
+    /// whatever happens in which order, time that was over stays over, an answer
+    /// in time stays in time, and nobody waits longer than it all takes.
+    #[test]
+    fn no_order_of_waits_contradicts_how_an_attempt_ends() {
+        let mut seed = 1_u64;
+        let mut random = |below: i64| {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (seed >> 33) as i64 % below
+        };
+        let mut seen = [0; 3];
+        for round in 0..20_000 {
+            let back = [None, Some(0), Some(1500)][random(3) as usize];
+            let limit = TimeLimit { first: 3000, back };
+            let watch = Watch::scripted(&[], limit);
+            let (mut boot, mut awake, mut ended) = (0, 0, None);
+            let mut next = |ms: i64, asleep: i64| {
+                awake += ms;
+                boot += ms + asleep;
+                let mut log = watch.0.lock().unwrap();
+                log.readings.push_back(sample((boot, awake)));
+                boot
+            };
+            next(random(50), 0);
+            let (mut began, _) = watch.go_on();
+            let mut over = false;
+            while !over && ended.is_none() {
+                // Mostly short, sometimes as long as an absence or asleep.
+                let most = [30, 400, 1200][random(3) as usize];
+                let ms = random(most);
+                let now = next(ms, if random(8) == 0 { random(900) } else { 0 });
+                match random(7) {
+                    0 => began = watch.go_on().0,
+                    1 => watch.wait(began, i64::MAX, false),
+                    2 => watch.wait(began, i64::MAX, true),
+                    // A pause begins now, or it is known by now when it ends.
+                    3 => {
+                        next(0, 0);
+                        watch.wait(watch.mark(), now + random(900) - 100, false);
+                    }
+                    4 => over = watch.over(),
+                    5 => {
+                        // The answer came at a moment after the last look.
+                        watch.look();
+                        if now < watch.deadline() {
+                            watch.end(now);
+                            ended = Some(now);
+                        }
+                    }
+                    _ => drop(watch.look()),
+                }
+                // Each call begins after the wait before it.
+                if watch.0.lock().unwrap().wait.is_none() && random(2) == 0 {
+                    next(0, 0);
+                    began = watch.go_on().0;
+                }
+            }
+            // The call goes on without the worker, and can still fail.
+            if ended.is_some() {
+                next(random(900), 0);
+                watch.wait(began, i64::MAX, true);
+            }
+            let now = next(random(900), 0);
+            watch.go_on();
+            let (waited, deadline) = (watch.waited_ms() as i64, watch.deadline());
+            assert_eq!(deadline, 3000 + waited.min(back.unwrap_or(0)), "{round}");
+            match ended {
+                Some(at) => assert!(at < deadline && waited <= at, "{round}"),
+                None => assert!(now >= deadline && waited <= now, "{round}"),
+            }
+            seen[usize::from(over)] += 1;
+            seen[2] += i32::from(deadline > 3000);
+        }
+        assert!(seen.iter().all(|n| *n > 1000), "{seen:?}");
+    }
+
+    #[test]
+    fn nobody_waits_any_more_after_the_worker_has_gone() {
+        for goes_on in [false, true] {
+            let at = [1000, 1000, 1500, 2000, 2500, 3000];
+            let watch = Watch::scripted(&at.map(|at| (at, at)), TIMED);
+            if goes_on {
+                watch.wait(watch.mark(), i64::MAX, false);
+            }
+            watch.end(1400);
+            watch.wait(watch.mark(), i64::MAX, true);
+            watch.look();
+            let waited = if goes_on { 400 } else { 0 };
+            assert_eq!(watch.waited_ms(), waited);
+            assert_eq!(watch.go_on().1, goes_on.then_some((1000, 1400)));
         }
     }
 
@@ -653,7 +794,7 @@ mod tests {
             heard: Default::default(),
             halt: &|_| true,
             after: 0,
-            offline: None,
+            offline: Default::default(),
             breaks: Default::default(),
             cancel: &AtomicBool::new(false),
             timing: Default::default(),
@@ -682,6 +823,7 @@ mod tests {
                 }
                 last = watch.0.lock().unwrap().last.boot;
             }
+            crate::broker::Outcome::Late
         });
         assert!(watch.absent());
         let duration = Reading::now().ms() - start.ms();

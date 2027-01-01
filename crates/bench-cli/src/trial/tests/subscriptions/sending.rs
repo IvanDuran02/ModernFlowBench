@@ -125,7 +125,12 @@ fn nothing_is_sent_if_an_attempt_ends_between_its_records() {
         })));
         let mut provider = Counting(vec![], |_: &Call<'_>| panic!("sent"));
         let trial = try_next(&mut runner, &broker, &mut provider, &cancel);
-        assert_eq!(outcomes(&trial), [CallOutcome::Unsent]);
+        assert_eq!(
+            outcomes(&trial),
+            [CallOutcome::Unsent],
+            "{end:?} {:?}",
+            trial.report()
+        );
         assert_eq!(broker.calls(), Ok(0));
         trial
     };
@@ -316,7 +321,10 @@ fn nobody_waits_for_a_late_reply_longer_than_the_approval_lasts() {
 
 /// Until nothing more can be sent, as at the deadline.
 fn sending_ends(call: &Call<'_>) {
+    let began = Instant::now();
     while call.left().is_some_and(|left| !left.send.is_zero()) {
+        // No plan of these tests has more time.
+        assert!(began.elapsed() < Duration::from_secs(60), "no deadline");
         sleep(Duration::from_millis(5));
     }
 }
@@ -701,6 +709,7 @@ fn an_attempt_gives_up_after_a_minute_without_a_connection() {
         let mut tries = 0;
         let mut provider = Counting(vec![], |call: &Call<'_>| {
             tries += 1;
+            assert!(tries <= 3, "it goes on");
             // Zero has to mean that the deadline has passed.
             let left = call.left().unwrap().send;
             assert!(left > Duration::from_secs(1700), "{left:?}");

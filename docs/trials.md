@@ -30,7 +30,7 @@ The coordinator uses the [declared subscription route](broker.md#declared-subscr
 
 Call `Runner::run_subscription` with the turn, broker, principal, [provider](broker.md#sending-a-request), cancellation flag and a function to announce waits. The callback receives the retry time in milliseconds on the Linux boot clock. A pause before launch consumes no place or attempt time. Once the worker has started, the attempt [gets this time back](#time-spent-waiting-for-the-provider), and the coordinator records an `allowance_wait` in [private activity](roadmap/activity.md). It checks cancellation, consent and the window during the wait. Only a proven refusal, a proven unsent request or a [reply that broke off](#a-reply-that-breaks-off) allows another send, under a new operation ID. The plan's calls count accepted replies.
 
-If a request could not leave because there is no connection to the provider, the coordinator tries again every second, each time as a new operation. Before each new try it checks whether 60 seconds have passed since the first failed one began. Then the attempt ends as `interrupted`. How long a single try may take is up to the [provider](broker.md#sending-a-request). The failed tries and the pauses between them count as waiting for the provider, so an outage never makes an attempt lose. Only a first try that is [cut off by the deadline](#time-spent-waiting-for-the-provider) doesn't count. The callback for waits is not called.
+If a request could not leave because there is no connection to the provider, the coordinator tries again every second, each time as a new operation. Before each new try it checks whether 60 seconds have passed since the first failed one began. Then the attempt ends as `interrupted`. How long a single try may take is up to the [provider](broker.md#sending-a-request). All of this counts as waiting for the provider, from the start of the first failed try until a request leaves, so an outage never makes an attempt lose. Only a first try that is [cut off by the deadline](#time-spent-waiting-for-the-provider) doesn't count. The callback for waits is not called.
 
 #### Time spent waiting for the provider
 
@@ -41,11 +41,13 @@ Without this rule the arm that asks more often would lose more attempts to the p
 | What happens | Does it count? |
 | --- | --- |
 | A pause after a limit | Yes, up to the time at which the provider may be asked again |
-| No connection | Yes, the failed tries and the pauses between them |
+| No connection | Yes, without a gap from the start of the first failed try until a request leaves |
 | A [reply that broke off](#a-reply-that-breaks-off) | Yes, all of the call and the pause after it |
 | A slow reply | No |
 | The computer sleeps, the coordinator stands still or wakes up late | No. A second or more of it in an unanswered trial still gives `interrupted` |
 | Anything that shows up at or after the deadline | No, and it doesn't bring the attempt back. Only an outage that is known already goes on counting |
+
+The moment at which the provider has answered or failed decides, and not the one at which the coordinator has written that down. So a slow disk can't turn a failure just before the deadline into one after it.
 
 How an attempt then ends:
 

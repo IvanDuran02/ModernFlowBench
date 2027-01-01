@@ -2,7 +2,8 @@
 //! provider. Its answer ends the attempt at once, and its edit counts from
 //! then on. The open call goes on until its bill is here.
 use super::{
-    CallMonitor, End, Ended, Inference, Installed, Left, Locked, Talk, Wait, Watch, again, boot_ms,
+    CallMonitor, End, Ended, Inference, Installed, Left, Locked, Outcome, Talk, Wait, Watch, again,
+    boot_ms,
     broker::{Broker, Lease},
     decode, harness, sandbox, wire,
 };
@@ -324,6 +325,12 @@ impl CallMonitor for Calling<'_, '_> {
         self.talk.valid().is_ok()
     }
 
+    fn deadline(&self) -> Option<i64> {
+        // A wait that goes on has moved it since the last look.
+        self.talk.watch.look();
+        Some(self.talk.watch.deadline())
+    }
+
     /// The provider asks this again and again, so it is also the time to say
     /// that only the bill is missing.
     fn left(&self) -> Option<Left> {
@@ -338,11 +345,16 @@ impl CallMonitor for Calling<'_, '_> {
         left
     }
 
-    fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
+    fn during_reply(&self, reply: impl FnOnce() -> Outcome) -> Outcome {
         let talk = self.talk;
-        let wait = || match &talk.recorder {
-            Some(recorder) => recorder.model(reply),
-            None => reply(),
+        let wait = || {
+            let began = talk.go_on();
+            let outcome = match &talk.recorder {
+                Some(recorder) => recorder.model(reply),
+                None => reply(),
+            };
+            talk.returned(&outcome, began);
+            outcome
         };
         talk.watch.during(|| talk.ear(self.approval).during(wait))
     }

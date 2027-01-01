@@ -1309,7 +1309,7 @@ fn a_pause_has_to_end_before_the_last_possible_deadline() {
         assert_eq!(retry_at(now, retry).0, expected, "{now} {retry}");
     }
     // The same for the next request and for a peer.
-    let (_, _dir, b, mut lease) = retry_at(100, 610_099);
+    let (_, _dir, b, lease) = retry_at(100, 610_099);
     assert_eq!(lease.terms().deadline_boot_ms, 670_100);
     let other = b.reserve_subscription(p, id(22));
     assert_eq!(other.err(), Some(Error::Throttled(610_099)));
@@ -1317,18 +1317,80 @@ fn a_pause_has_to_end_before_the_last_possible_deadline() {
     assert_eq!(b.subscription_ready(&lease), Err(Error::Throttled(610_099)));
     at(&b, 610_099);
     assert_eq!(b.subscription_ready(&lease), Ok(()));
-    // Nothing leaves until somebody has moved the deadline, and then only
-    // before the last possible one.
+    // Only a coordinator can say that a wait has moved the deadline. Nobody
+    // moves it beyond the last possible one.
     let late = call(&lease, 2);
+    let send = |deadline, reply: Simulated| {
+        let send = |call: &Call<'_>| reply.outcome(call, String::new());
+        b.infer_while(&lease, late, &Moved(deadline), send)
+    };
     assert_eq!(b.infer(&lease, late, LOST), Err(Error::Expired));
-    lease.move_deadline(700_000);
+    assert_eq!(send(None, LOST), Err(Error::Expired));
+    assert_eq!(send(Some(610_099), LOST), Err(Error::Expired));
     at(&b, 610_100);
-    assert_eq!(b.infer(&lease, late, LOST), Err(Error::Expired));
+    assert_eq!(send(Some(700_000), LOST), Err(Error::Expired));
     at(&b, 610_099);
-    assert_eq!(
-        b.infer(&lease, late, demand(31, 1)),
-        Ok(Charge::Included(1))
-    );
+    assert_eq!(b.entry(late.operation()).err(), Some(Error::Denied));
+    let sent = send(Some(700_000), demand(31, 1));
+    assert_eq!(sent, Ok(Charge::Included(1)));
+    // It can also get another pause in the time that came back.
+    at(&b, 609_000);
+    let refused = b.infer_while(&lease, call(&lease, 3), &Moved(Some(610_100)), |call| {
+        rate(Some(610_050)).outcome(call, String::new())
+    });
+    assert_eq!(refused, Err(Error::Throttled(610_050)));
+}
+
+/// A coordinator that has measured how long its attempt had to wait.
+struct Moved(Option<i64>);
+
+impl CallMonitor for Moved {
+    fn allowed(&self) -> bool {
+        true
+    }
+    fn deadline(&self) -> Option<i64> {
+        self.0
+    }
+    fn left(&self) -> Option<Left> {
+        ().left()
+    }
+    fn during_reply(&self, reply: impl FnOnce() -> Outcome) -> Outcome {
+        reply()
+    }
+}
+
+/// The time can run out while the request is written down. Then it stays here,
+/// whether or not a coordinator has a say in it.
+#[test]
+fn no_request_leaves_after_the_deadline_of_that_moment() {
+    let p = Subscription {
+        provider_wait_seconds: Some(600),
+        ..plan()
+    };
+    for (deadline, after, sent) in [
+        (None, 10_099, true),
+        (None, 10_100, false),
+        (Some(20_000), 19_999, true),
+        (Some(20_000), 20_000, false),
+        // The coordinator got less than that from the plan.
+        (Some(9_000), 9_000, false),
+    ] {
+        let (_dir, b, lease) = start_plan(p);
+        b.0.lock().unwrap().after_commit = Some(after);
+        let request = call(&lease, 1);
+        let result = b.infer_while(&lease, request, &Moved(deadline), |call| {
+            demand(1, 1).outcome(call, String::new())
+        });
+        let found = (result, b.calls().unwrap());
+        let expected = match sent {
+            true => (Ok(Charge::Included(1)), 1),
+            false => (Err(Error::Expired), 0),
+        };
+        assert_eq!(found, expected, "{deadline:?} {after}");
+        let entry = b.entry(request.operation()).unwrap();
+        let proven = entry.status == Status::Settled(Charge::ProvenUnsent);
+        assert_eq!(proven, !sent, "{deadline:?} {after}");
+    }
 }
 
 /// An approval binds all of these. One for a plan of an earlier version has to
@@ -1441,7 +1503,7 @@ fn an_unsent_request_preserves_both_call_budget_and_refusal_streak() {
         fn left(&self) -> Option<Left> {
             None
         }
-        fn during_reply<T>(&self, _: impl FnOnce() -> T) -> T {
+        fn during_reply(&self, _: impl FnOnce() -> Outcome) -> Outcome {
             panic!("a cancelled operation cannot be sent")
         }
     }
@@ -1591,7 +1653,7 @@ fn a_cancelled_controller_settles_the_refusal_without_stopping_the_plan() {
         fn left(&self) -> Option<Left> {
             None
         }
-        fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
+        fn during_reply(&self, reply: impl FnOnce() -> Outcome) -> Outcome {
             self.0.set(true);
             reply()
         }

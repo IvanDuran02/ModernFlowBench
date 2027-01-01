@@ -79,7 +79,7 @@ pub(super) struct Recorder {
     began: i64,
     model: RefCell<Vec<[u64; 2]>>,
     between: Vec<[u64; 2]>,
-    provider: Vec<[u64; 2]>,
+    provider: RefCell<Vec<[u64; 2]>>,
     delivered: Option<u64>,
     in_request: bool,
 }
@@ -91,7 +91,7 @@ impl Recorder {
             began,
             model: RefCell::default(),
             between: Vec::new(),
-            provider: Vec::new(),
+            provider: RefCell::default(),
             delivered: None,
             in_request: false,
         }
@@ -116,9 +116,10 @@ impl Recorder {
     }
 
     // The two boot-clock readings around an actual wait for allowance.
-    pub(super) fn allowance_wait(&mut self, from: i64, to: i64) {
-        if self.provider.len() <= LIMIT {
-            self.provider.push([self.offset(from), self.offset(to)]);
+    pub(super) fn allowance_wait(&self, from: i64, to: i64) {
+        let mut spans = self.provider.borrow_mut();
+        if spans.len() <= LIMIT {
+            spans.push([self.offset(from), self.offset(to)]);
         }
     }
 
@@ -164,9 +165,13 @@ impl Recorder {
         for [_, end] in &mut model {
             *end = self.offset(watch.within(self.began + *end as i64));
         }
-        if [self.provider.len(), self.between.len(), model.len()]
-            .into_iter()
-            .any(|n| n > LIMIT)
+        if [
+            self.provider.borrow().len(),
+            self.between.len(),
+            model.len(),
+        ]
+        .into_iter()
+        .any(|n| n > LIMIT)
         {
             return Err(Reason::Limit);
         }
@@ -175,7 +180,7 @@ impl Recorder {
             duration_ms,
             pauses: watch.intervals(duration_ms).ok_or(Reason::Limit)?,
             model,
-            provider_limit: self.provider.clone(),
+            provider_limit: self.provider.borrow().clone(),
             between_calls: self.between.clone(),
             cutoff_ms: forced.then_some(duration_ms),
             file_states: vec![],

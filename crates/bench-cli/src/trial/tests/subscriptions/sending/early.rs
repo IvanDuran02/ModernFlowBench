@@ -506,7 +506,9 @@ fn an_answer_ends_every_wait_before_another_request() {
         assert_eq!(evidence.provider_limit, None, "{name} {shuts}");
         let ms = trial.report().duration_ms.unwrap();
         let waits = recorded_waits(&runner, &trial);
-        let fits = matches!(waits[..], [[from, to]] if from < to && to <= ms);
+        // An outage from before the attempt already counts before the request.
+        let before = usize::from(*name == "offline for a minute");
+        let fits = matches!(waits[before..], [[from, to]] if from < to && to <= ms);
         assert!(fits, "{name} {shuts}: {waits:?} {ms}");
         check_grade(runner, &fake, &plan, grade);
     };

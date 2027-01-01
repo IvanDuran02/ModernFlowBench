@@ -37,7 +37,7 @@ pub(super) struct Grant {
     timeout_ms: i64,
     /// What waiting for the provider can add to it.
     back_ms: i64,
-    /// The end of the attempt as of now. The coordinator moves it.
+    /// The end of the attempt if it never has to wait.
     deadline: i64,
     /// No wait moves it beyond this.
     last: i64,
@@ -86,15 +86,10 @@ impl Lease {
         }
     }
 
-    /// The attempt had to wait for its provider and gets that time back.
-    pub(crate) fn move_deadline(&mut self, to: i64) {
-        if let Some(grant) = &mut self.subscription {
-            grant.deadline = to.min(grant.last);
-        }
-    }
-
-    pub(super) fn in_time(&self, now: i64) -> Result<()> {
-        if self.subscription.is_some_and(|grant| now >= grant.deadline) {
+    /// `moved` is the current deadline if a coordinator measures the waits.
+    pub(super) fn in_time(&self, now: i64, moved: Option<i64>) -> Result<()> {
+        let over = |grant: Grant| now >= moved.unwrap_or(grant.deadline).min(grant.last);
+        if self.subscription.is_some_and(over) {
             return Err(Error::Expired);
         }
         Ok(())

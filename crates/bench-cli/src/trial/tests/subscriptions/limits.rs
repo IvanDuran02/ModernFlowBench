@@ -40,13 +40,13 @@ fn a_late_coordinator_cannot_extend_a_short_provider_wait() {
         assert!(trial.report().paused_ms.unwrap() >= 2000);
         let provider = trial.provider().unwrap();
         assert_eq!(provider.provider_limit, None);
-        // Nobody was there, so nobody knows that anybody waited.
-        assert_eq!(provider.allowance_wait_ms, Measure::known(0));
+        // Nobody was there, so nobody knows that anybody waited for all of it.
+        assert!(*provider.allowance_wait_ms.value().unwrap() < 1000);
         let receipt = runner.receipts().unwrap().remove(0);
         let activity = runner.activity(&receipt).unwrap().unwrap();
         let spans = &activity.observed().get().unwrap().provider_limit;
         assert_eq!(spans.len(), 1);
-        assert!((1..=1000).contains(&(spans[0][1] - spans[0][0])));
+        assert!((1..1200).contains(&(spans[0][1] - spans[0][0])));
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
         assert_eq!(broker.calls(), Ok(1));
         check_grade(runner, &fake, &plan, "uncertain");
@@ -450,26 +450,20 @@ fn cancellation_or_revocation_at_stop_cannot_earn_a_repeat() {
     }
 }
 
-#[test]
-fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
-    // Check the decision before the final stop also rules out a repeat
-    // because of the long gap between coordinator observations.
+/// The part of an attempt that talks to the provider, without a worker.
+fn talking(test: impl FnOnce(&mut Talk<'_>, &mut Inference<'_>, Subscription)) {
     let plan = fixture::subscription_plan();
     let fake = Fake::new(|_, _| panic!());
     let (_runner, _dir, broker, terms) = start(&fake, &plan);
     let lease = broker
         .reserve_subscription(terms, Id::of(b"attempt"))
         .unwrap();
-    let now = boot_ms();
-    broker::tests::set_time(&broker, now + 2000);
-    peer_pause(&broker, terms);
     let mut to = Inference {
         broker: &broker,
         lease,
         request_cap: 1,
         provider: &mut |_: &str| panic!(),
     };
-    let deadline = now + 10000;
     let (stream, _worker) = UnixStream::pair().unwrap();
     let mut quiet = |_| {};
     let mut talk = Talk {
@@ -482,13 +476,10 @@ fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
         heard: Default::default(),
         halt: &|_| true,
         after: 0,
-        offline: None,
+        offline: Default::default(),
         breaks: Default::default(),
         cancel: &never(),
-        watch: Watch::scripted(
-            &[(now, now), (now, now), (deadline, deadline)],
-            TimeLimit::at(deadline),
-        ),
+        watch: Watch::new(Reading::now(), TimeLimit::at(i64::MAX)),
         timing: Default::default(),
         on_wait: RefCell::new(&mut quiet),
         remaining: 1,
@@ -497,12 +488,46 @@ fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
         operations: 0,
         recorder: None,
     };
-    assert_eq!(
-        talk.subscribed(&mut to, 1, "question").unwrap_err().0,
-        End::Timeout
-    );
-    assert_eq!(talk.timing.limit, None);
-    assert_eq!(talk.operations, 0);
+    test(&mut talk, &mut to, terms);
+}
+
+#[test]
+fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
+    // Check the decision before the final stop also rules out a repeat
+    // because of the long gap between coordinator observations.
+    talking(|talk, to, terms| {
+        let now = boot_ms();
+        broker::tests::set_time(to.broker, now + 2000);
+        peer_pause(to.broker, terms);
+        let deadline = now + 10000;
+        // It looks before the pause and twice at its start.
+        let mut looks = vec![(now, now); 3];
+        looks.resize(20, (deadline, deadline));
+        talk.watch = Watch::scripted(&looks, TimeLimit::at(deadline));
+        let ended = talk.subscribed(to, 1, "question").unwrap_err();
+        assert_eq!(ended, (End::Timeout, "no answer in time".into()));
+        assert_eq!(talk.timing.limit, None);
+        assert_eq!(talk.operations, 0);
+    });
+}
+
+#[test]
+fn waking_late_adds_nothing_to_the_pause_after_a_broken_reply() {
+    talking(|talk, to, _| {
+        let now = boot_ms();
+        // After the start of the pause this clock is much faster than the real
+        // one. So it is already late when the pause ends.
+        let looks = (0..100).map(|n| now + 900 * (n - 2).max(0));
+        let looks: Vec<_> = looks.map(|at| (at, at)).collect();
+        let limit = TimeLimit {
+            first: now + 1_000_000,
+            back: Some(600_000),
+        };
+        talk.watch = Watch::scripted(&looks, limit);
+        talk.resend(to, None).unwrap();
+        let waited = talk.watch.waited_ms();
+        assert!((1000..1800).contains(&waited), "{waited}");
+    });
 }
 
 #[test]

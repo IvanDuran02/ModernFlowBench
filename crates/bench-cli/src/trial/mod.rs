@@ -842,7 +842,7 @@ impl<'p> Runner<'p> {
             session: &turn.attempt,
             heard: Mutex::default(),
             after,
-            offline: None,
+            offline: Default::default(),
             breaks: Default::default(),
             cancel,
             watch: Watch::new(start_time, limit),
@@ -867,7 +867,7 @@ impl<'p> Runner<'p> {
         {
             talk.watch.waited_before(tests::WAITED.take());
             talk.operations = tests::UNSENT_ROWS.take().map_or(0, |rows| rows());
-            talk.offline = tests::OFFLINE.take();
+            talk.offline.set(tests::OFFLINE.take());
             talk.breaks.all = tests::BROKEN.take();
         }
         let mut ended = talk.run(&task, inference.as_deref_mut());
@@ -1224,7 +1224,7 @@ struct Talk<'a> {
     /// after the deadline.
     after: i64,
     /// Start of the first try to reach a provider that nobody has reached since.
-    offline: Option<i64>,
+    offline: std::cell::Cell<Option<i64>>,
     breaks: subscription::Breaks,
     cancel: &'a AtomicBool,
     watch: Watch,
@@ -1245,8 +1245,8 @@ struct Exchange {
     unknown: Option<Missing>,
     /// The model was provably still writing after the deadline.
     late: bool,
-    /// The time was over before there was a connection.
-    cut: bool,
+    /// A provider got the request.
+    sent: bool,
 }
 
 fn marked(what: &str) -> (End, String) {
@@ -1453,7 +1453,7 @@ impl Talk<'_> {
     /// nobody sends it again.
     fn dispatch(&self, to: &mut Inference<'_>, request: Request, input: &str) -> Ended<Exchange> {
         let (mut text, mut unknown) = (String::new(), None);
-        let (mut late, mut cut) = (false, false);
+        let (mut late, mut sent) = (false, false);
         let monitor = Calling {
             talk: self,
             approval: Some(Approval {
@@ -1464,6 +1464,7 @@ impl Talk<'_> {
         };
         let provider = &mut *to.provider;
         let send = |call: &broker::Call<'_>| {
+            sent = true;
             let mut outcome = provider.send(input, call);
             // The broker only needs the receipt. Even a reply that nobody may
             // use any more says what the call has used.
@@ -1478,7 +1479,6 @@ impl Talk<'_> {
                 }
                 // Earlier it would prove nothing about the deadline.
                 Outcome::Late => late = matches!(self.valid(), Err((End::Timeout, _))),
-                Outcome::NoTime => cut = true,
                 _ => (),
             }
             outcome
@@ -1494,7 +1494,7 @@ impl Talk<'_> {
             text,
             unknown,
             late,
-            cut,
+            sent,
         })
     }
 

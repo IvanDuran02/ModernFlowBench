@@ -332,6 +332,10 @@ fn a_lost_reply_or_cancellation_never_authorizes_a_repeat() {
 }
 
 fn peer_pause(broker: &Broker, terms: Subscription) {
+    peer_refused(broker, terms, pause().0);
+}
+
+fn peer_refused(broker: &Broker, terms: Subscription, reply: Simulated) {
     let peer = broker.reserve_subscription(terms, Id::of(b"peer")).unwrap();
     let request = Request {
         scope: peer.scope(),
@@ -339,7 +343,7 @@ fn peer_pause(broker: &Broker, terms: Subscription) {
         request_cap: 1,
     };
     assert!(matches!(
-        broker.infer(&peer, request, pause().0),
+        broker.infer(&peer, request, reply),
         Err(Limit::Throttled(_))
     ));
     broker.revoke(&peer).unwrap();
@@ -589,8 +593,8 @@ fn timeout_after_a_short_wait_carries_no_permission_to_retry() {
         let provider = trial.provider().unwrap();
         assert_eq!(provider.provider_limit, None);
         let waited = *provider.allowance_wait_ms.value().unwrap();
-        // The pause began a little earlier, with the refusal.
-        assert!((1..=1000).contains(&waited), "{waited}");
+        // The broker begins the pause a moment after the refusal.
+        assert!((1..1200).contains(&waited), "{waited}");
         // It got this time back. In a plan of an earlier version it did not, so
         // there the wait excuses it.
         let time = 3000 + if earlier { 0 } else { waited };

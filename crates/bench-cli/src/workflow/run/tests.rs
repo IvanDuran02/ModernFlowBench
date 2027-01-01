@@ -23,6 +23,7 @@ use std::{
 };
 
 mod go;
+mod packages;
 mod room;
 
 const MUCH: u64 = 1 << 40;
@@ -45,6 +46,8 @@ struct Bench {
     visible: RefCell<Visible>,
     /// Free memory, one value per look, and then always enough.
     free: RefCell<Vec<u64>>,
+    /// The same for the disk that only the unpacked packages use.
+    elsewhere: RefCell<Vec<u64>>,
     waits: Cell<usize>,
     /// What one look at the memory takes, and what happens at the first.
     pace: Cell<i64>,
@@ -279,18 +282,25 @@ impl Machine for Bench {
         self.unjudged.take().map_or(Ok(()), Err)?;
         Ok(work(&mut *self.verifier.borrow_mut()))
     }
-    fn free(&self, _: &Path) -> Result<Limits, suite::Stop> {
-        let mut free = self.free.borrow_mut();
-        let ram_bytes = if free.is_empty() {
-            MUCH
+    fn free(&self, folder: &Path) -> Result<Limits, suite::Stop> {
+        let next = |looks: &RefCell<Vec<u64>>| {
+            let mut looks = looks.borrow_mut();
+            if looks.is_empty() {
+                MUCH
+            } else {
+                looks.remove(0)
+            }
+        };
+        let (ram_bytes, scratch_bytes) = if folder == self.state() {
+            (next(&self.free), MUCH)
         } else {
-            free.remove(0)
+            (MUCH, next(&self.elsewhere))
         };
         Ok(Limits {
             cpu_millis: 100_000,
             ram_bytes,
             processes: 1 << 20,
-            scratch_bytes: 1 << 50,
+            scratch_bytes,
             files: 1 << 40,
         })
     }
@@ -352,6 +362,7 @@ impl Bench {
             agents: Agents::new(work),
             visible: names().into(),
             free: RefCell::default(),
+            elsewhere: RefCell::default(),
             waits: Cell::default(),
             pace: Cell::new(1000),
             waited: RefCell::default(),

@@ -1,6 +1,7 @@
 //! Try the example edits of saved cases, then freeze what that showed. Both
 //! steps derive the same subject from the files of today, so a suite never
 //! covers something that nobody tried.
+use super::super::packages::{Held, carried};
 use super::{Stop, examine, open, pin, stop};
 use crate::{
     admission,
@@ -111,25 +112,33 @@ fn review_with(
     ask: Option<Ask>,
     place: Place,
 ) -> Result<Allowed<Check>, Stop> {
-    let derive = || derive(state, selection, place);
+    let mut held = Held::default();
+    let derive = || derive(state, selection, place, &mut held);
     Ok(permission::obtain(state, Operation::Check, ask, derive)?)
 }
 
-fn derive(state: &Path, selection: &Selection, place: Place) -> Result<Subject<Check>, Stop> {
+fn derive(
+    state: &Path,
+    selection: &Selection,
+    place: Place,
+    held: &mut Held,
+) -> Result<Subject<Check>, Stop> {
     let saved = stages::cases(state, &selection.set)?;
     let source = open(state, &saved.environment_id)?;
     let toolchain = source.toolchain.clone().ok_or(Stop::Ungradable)?;
     let authored = saved.authored.select(&selection.positions);
     let authored = authored.ok_or(Stop::Stage(stages::Error::Unknown))?;
     let pin = pin(&authored, &source.record).map_err(|why| stop(vec![Fault::file(why)]))?;
-    let examined = examine(&source, &authored, &pin);
+    // Another tool also leads to another private copy of the packages. So it
+    // is named first.
+    let (_, installed) = rust::library(&toolchain, "any")?;
+    place(installed).verify(&source.record.tools)?;
+    let examined = examine(state, held, &source, &authored, &pin);
     let (project, parts) = examined.map_err(|stop| match stop {
         // The whole file was fine when it was saved.
         Stop::Faults(faults) if faults[0].why == Refusal::Config("probe marker") => Stop::Together,
         other => other,
     })?;
-    let (_, installed) = rust::library(&toolchain, "any")?;
-    place(installed).verify(&parts.record.tools)?;
     let subject = subject(&pin, &authored);
     let check = Check {
         tried: Tried {
@@ -263,6 +272,8 @@ fn screen(project: String, check: &Check) -> String {
     let tasks: Vec<_> = check.authored.tasks().map(|(_, task)| task).collect();
     list(&mut lines, "Cases      ", &tasks);
     lines.push(tools(Some(&check.toolchain), record));
+    let packages = carried(&parts.packages);
+    lines.extend(packages.map(|text| format!("Packages   {text}")));
     let argv: Vec<_> = record.recipe.argv.iter().map(|arg| shown(arg)).collect();
     lines.push(format!("Runs       {}", argv.join(" ")));
     lines.push(format!(
@@ -535,7 +546,10 @@ fn freeze_with(
         set: tried.set.clone(),
         positions: tried.positions.clone(),
     };
-    let now = derive(state, &selection, place)?.value;
+    // The suite has the packages, so nothing depends on the private copy now.
+    let parts = suite.preparation().ok_or(Stop::Ungradable)?;
+    let mut held = Held::only(&parts.packages);
+    let now = derive(state, &selection, place, &mut held)?.value;
     if now.tried != tried {
         return Err(Stop::Stale);
     }

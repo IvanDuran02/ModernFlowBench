@@ -382,7 +382,7 @@ with tempfile.TemporaryDirectory() as folder:
     for number, options, reason, text in [
         (3, dict(program="prices"), "config", "The cases file needs changes"),
         (4, dict(service={"format": "http-sqlite-1"}), "unsupported", "only grade Rust projects"),
-        (5, dict(packages=True), "unsupported", "without registry packages"),
+        (5, dict(packages=True), "config", "private copy of the project's registry packages is gone"),
         (6, dict(without=["rustdoc"]), "config", "prepared without rustdoc"),
         (7, dict(lockfiles={"Cargo.lock": "b" * 64}), "config", "Prepare it again."),
         # The probe does not fit this build either. Changing it would not help.
@@ -392,7 +392,9 @@ with tempfile.TemporaryDirectory() as folder:
         data = call(*other, reason=reason)
         assert text in data["message"], data
         if number > 3:
-            assert "faults" not in data and "The file" not in person(*other)[1], "the cases are not at fault"
+            seen = person(*other)[1]
+            assert "faults" not in data and "The file" not in seen, "the cases are not at fault"
+            assert ("bench prepare --inventory inventory_" in seen) == (number == 5), "name the command that brings packages back"
         else:
             assert data["faults"] == [dict(reason="probe")], data
             assert "This environment builds a program." in person(*other)[1], "say which probe fits"

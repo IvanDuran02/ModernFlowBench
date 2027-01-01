@@ -99,6 +99,7 @@ pub fn failed(stop: &Stop) -> Option<(u8, &'static str, &'static str)> {
         | Stop::Unreadable
         | Stop::Inside
         | Stop::Ungradable
+        | Stop::Packages(..)
         | Stop::Environment(_) => return None,
     })
 }

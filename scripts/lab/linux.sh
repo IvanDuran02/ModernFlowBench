@@ -33,9 +33,11 @@ lab trial::grading::
 lab suite::lab:: --skip suite::lab::a_mounted_folder_is_never_emptied
 lab trial::pilot::
 
-# A question needs a terminal, so this lab types into the finished command.
+# A question needs a terminal, so these labs type into the finished command.
+bench="${CARGO_TARGET_DIR:-target}/release/bench"
 if ! cargo build --locked --release -p modernflowbench --bin bench ||
-   ! python3 -I scripts/check-prepare-command.py --lab "${CARGO_TARGET_DIR:-target}/release/bench"; then
+   ! python3 -I scripts/check-prepare-command.py --lab "$bench" ||
+   ! python3 -I scripts/check-prepare-command.py --lab --packages "$bench"; then
     echo 'Lab failed: bench prepare' >&2
     failed=1
 fi

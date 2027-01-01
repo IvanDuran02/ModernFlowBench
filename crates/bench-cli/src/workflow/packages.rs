@@ -9,7 +9,12 @@ use modernflowbench_core::suite::{
     Tree,
     prepared::{LIMITS, Limits, Record, lock},
 };
-use std::{path::Path, thread::sleep, time::Duration};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    thread::sleep,
+    time::Duration,
+};
 
 /// Private copies of archives, in a folder of private state.
 const COPIES: &str = "packages";
@@ -317,6 +322,20 @@ pub(super) fn carried(archives: &Tree) -> Option<String> {
     }
 }
 
+/// The folder that a command names. The screen shows the real one. One that is
+/// not there is refused later.
+#[must_use]
+pub fn folder(path: &str) -> PathBuf {
+    let path = env::current_dir().unwrap_or_default().join(path);
+    path.canonicalize().unwrap_or(path)
+}
+
+/// What a person can still choose. Every other problem is with that choice.
+#[must_use]
+pub fn choice(problem: &Problem) -> Option<&'static str> {
+    matches!(problem, Problem::Unknown(_)).then_some("packages")
+}
+
 /// Exit code, reason and what to do. Without names, so it can go to a log.
 #[must_use]
 pub fn answer(problem: &Problem) -> (u8, &'static str, &'static str) {
@@ -360,11 +379,13 @@ pub fn answer(problem: &Problem) -> (u8, &'static str, &'static str) {
     }
 }
 
-/// The names of a list for the person at the terminal, and not too many.
+/// The names of a list for the person at the terminal, and not too many. A log
+/// gets none.
 #[must_use]
-pub fn listed(problem: &Problem) -> Vec<String> {
+pub fn listed(problem: &Problem, attended: bool) -> Vec<String> {
     const LISTED: usize = 20;
     let rows: Vec<_> = match problem {
+        _ if !attended => vec![],
         Problem::Unknown(files) => files.iter().map(|file| shown(file)).collect(),
         Problem::Unusable(files) => {
             let row = |file: &Unusable| format!("{}   {}", shown(&file.file), file.why);
@@ -383,6 +404,7 @@ pub fn listed(problem: &Problem) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::tests::Scratch;
 
     #[test]
     fn a_date_is_the_same_everywhere() {
@@ -449,20 +471,33 @@ mod tests {
     }
 
     #[test]
+    fn the_screen_gets_the_real_folder_of_the_archives() {
+        let dir = Scratch::new();
+        std::fs::create_dir(dir.0.join("crates")).unwrap();
+        std::os::unix::fs::symlink("crates", dir.0.join("link")).unwrap();
+        let named = |name| folder(dir.0.join(name).to_str().unwrap());
+        let real = dir.0.canonicalize().unwrap();
+        assert_eq!(named("link"), real.join("crates"));
+        assert_eq!(named("none"), dir.0.join("none"));
+    }
+
+    #[test]
     fn a_long_list_ends_and_a_log_gets_no_names() {
         let names: Vec<_> = (0..23).map(|n| format!("p{n}-1.0.0.crate")).collect();
         let unknown = Problem::Unknown(names);
-        let lines = listed(&unknown);
+        let lines = listed(&unknown, true);
         assert_eq!((lines.len(), &*lines[0]), (21, "p0-1.0.0.crate"));
         assert_eq!(lines[20], "and 3 more");
         let (file, why) = ("rate-1.0.0.crate".into(), "missing");
         let one = Problem::Unusable(vec![Unusable { file, why }]);
-        assert_eq!(listed(&one), ["rate-1.0.0.crate   missing"]);
-        assert!(listed(&Problem::Folder).is_empty());
+        assert_eq!(listed(&one, true), ["rate-1.0.0.crate   missing"]);
+        assert!(listed(&Problem::Folder, true).is_empty());
+        assert_eq!((choice(&unknown), choice(&one)), (Some("packages"), None));
         for problem in [unknown, one] {
             let (code, reason, text) = answer(&problem);
             assert_eq!((code, reason), (2, "config"));
             assert!(text.contains("--packages") && !text.contains("-1.0.0"));
+            assert!(listed(&problem, false).is_empty());
         }
         assert_eq!(answer(&Problem::Copies).0, 4);
         assert_eq!(answer(&Problem::Large).1, "unsupported");

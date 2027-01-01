@@ -60,11 +60,7 @@ pub fn parse(args: &[String], unattended: bool) -> Result<Request, &'static str>
         return Err("usage");
     }
     let toolchain = toolchain.map(|path| absolute(Path::new(&path)));
-    let packages = packages.map(|path| {
-        let path = env::current_dir().unwrap_or_default().join(path);
-        // The screen shows the real folder. One that is not there is refused.
-        path.canonicalize().unwrap_or(path)
-    });
+    let packages = packages.as_deref().map(packages::folder);
     Ok(Request {
         selection: Selection {
             inventory,
@@ -225,8 +221,8 @@ fn problem(stop: &Stop, attended: bool, result: &mut Value) -> Problem {
             }
         }
         Stop::Packages(problem) => {
-            if let packages::Problem::Unknown(_) = problem {
-                result["open"] = json!(["packages"]);
+            if let Some(choice) = packages::choice(problem) {
+                result["open"] = json!([choice]);
             }
             answer(problem)
         }
@@ -267,8 +263,8 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
         match &stop {
             Stop::Open(list) if *attended => eprintln!("{}\n", choices(list)),
             Stop::Build(error) if *attended => eprintln!("Details   {error:?}"),
-            Stop::Packages(problem) if *attended => {
-                let lines = listed(problem);
+            Stop::Packages(problem) => {
+                let lines = listed(problem, *attended);
                 for (n, line) in lines.iter().enumerate() {
                     let head = if n == 0 { "Packages" } else { "" };
                     eprintln!("{head:<10}{line}");

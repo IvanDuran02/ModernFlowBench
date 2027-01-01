@@ -7,6 +7,7 @@ use crate::{
         packages::archives as supplied,
     },
     stages::Error::{Damaged, Unknown},
+    supervisor,
     workflow::{
         prepare::tests::{Case, prepared, stored},
         suite,
@@ -703,6 +704,13 @@ fn the_screen_names_the_most_builds_and_everything_that_runs() {
     assert_eq!(allowed.value.most, (3 + 4 * 18, most.1 + 47 + 36 * 47));
     let times = [90, 91, 3600, 3601, 7260].map(time);
     assert_eq!(times, ["90 s", "2 min", "1 h", "1 h 1 min", "2 h 1 min"]);
+}
+
+#[test]
+fn a_verifier_that_misses_room_later_gives_the_same_reason() {
+    let missing = supervisor::Error::Insufficient(supervisor::Pool::RamBytes, 1);
+    let stop = Stop::from(Error::Capacity(missing));
+    assert!(matches!(stop, Stop::Room), "{stop:?}");
 }
 
 #[test]

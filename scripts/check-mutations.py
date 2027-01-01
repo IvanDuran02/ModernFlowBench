@@ -5566,6 +5566,14 @@ CASES = [
      "installed_gcc_reports_all_six_support_files"),
     ("cli", "prepare/linux.rs", "/tools/bin:/usr/bin", "/usr/bin:/tools/bin",
      "launch_only_uses_the_confined_helper"),
+    # A correct edit that opens one of these would lose in the grade.
+    ("cli", "prepare/linux.rs", '"random", "urandom"]', '"random"]',
+     "launch_only_uses_the_confined_helper"),
+    # What a program writes into a terminal counts towards no limit.
+    ("cli", "prepare/linux.rs", '"random", "urandom"]', '"random", "urandom", "ptmx"]',
+     "launch_only_uses_the_confined_helper"),
+    ("cli", "prepare/linux.rs", '        ("shm", "/tmp"),\n', "",
+     "launch_only_uses_the_confined_helper"),
     ("cli", "prepare/mod.rs", 'installation.host(&format!("/usr/bin/{path}"));', "",
      "rust_pins_include_a_linker_without_system_alternatives"),
     ("cli", "prepare/mod.rs", "installation.host(&path);", "",

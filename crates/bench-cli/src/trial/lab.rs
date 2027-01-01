@@ -7,7 +7,7 @@ use super::{
     tests::{Account, Fake, check_end_with_detail, demand, hasty, never, setup},
     *,
 };
-use crate::{broker::tests::Scratch, suite::tests::ran_one_test};
+use crate::{broker::tests::Scratch, prepare::tests::DEVICES, suite::tests::ran_one_test};
 use modernflowbench_core::suite::{
     self,
     fixture::{Fixture, locked},
@@ -179,7 +179,8 @@ fn a_worker_finds_nothing_that_belongs_to_the_host() {
     ];
     // The worker must not find its own list.
     let secrets = secrets.map(|text| text.chars().rev().collect::<String>());
-    let body = format!("SECRETS = {}", json!(secrets))
+    // The verifier's lab runs this program too.
+    let body = format!("SECRETS, DEVICES = {}, {}", json!(secrets), json!(DEVICES))
         + r#"
 SECRETS = [text[::-1].encode() for text in SECRETS]
 found, tree = [], {}
@@ -255,7 +256,7 @@ answer({
     "boot options": errno(lambda: open("/proc/cmdline")),
     "namespace": errno(lambda: syscall(272, 0x10000000)) is not None,
     "device": errno(lambda: open("/dev/new", "w")),
-    "null": errno(lambda: open("/dev/null", "w").write("text")),
+    "devices": subprocess.run([sys.executable, "-I", "-S", "-c", DEVICES]).returncode,
     "mount": errno(lambda: syscall(165, b"x", b"/tmp", b"tmpfs", 0, None)),
     "parent": errno(lambda: syscall(101, 16, 1, 0, 0)),
     "groups": errno(lambda: os.listdir("/sys/fs/cgroup")),
@@ -306,7 +307,7 @@ answer({
         "boot options": "Permission denied",
         "namespace": true,
         "device": "Read-only file system",
-        "null": null,
+        "devices": 0,
         "mount": denied,
         "parent": denied,
         "groups": "No such file or directory",

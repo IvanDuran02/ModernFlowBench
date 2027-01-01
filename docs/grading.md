@@ -191,6 +191,27 @@ Many programs start one thread per processor. So with a low limit the same edit 
 
 **A limit above the service leaves no trace.** If a container or the limit of the whole user session refuses a process, the service's own counter stays at zero, and the edit looks like one that fails by itself. In a test with nine such refusals it stayed at zero. That is why every build and grade starts only when [all 1,024 are free](commands.md#prepare-a-discovered-project) on the computer and in the groups that it runs in. Do not start other programs there that could use them up. The process limit of your user (`ulimit -u`, or `LimitNPROC` in systemd) is [not checked yet](https://github.com/IvanDuran02/ModernFlowBench/issues/298). By default the kernel sets it to half of all threads that the computer allows.
 
+### Where the sandbox of the agent is different
+
+The agent, the preparation and the grade have the same `/usr`, tools, packages, names for `localhost`, kinds of sockets and refused system calls. They also have the usual device files: `/dev/null`, `zero`, `full`, `random` and `urandom`, and `/dev/fd`, `stdin`, `stdout` and `stderr`. Nothing can be added to `/dev`.
+
+**Before, the preparation and the grade only had `/dev/null`.** A correct edit that opened `/dev/urandom` worked for the agent and lost with `fail/build_break` or `fail/regression`. A program that uses random numbers must still give the same answer twice.
+
+These differences remain:
+
+| | Agent | Preparation and grade | What it means for an edit |
+| --- | --- | --- | --- |
+| The project in `/work` | Takes files | Read-only | A build script that writes next to the source breaks the build. Cargo has [`OUT_DIR`](https://doc.rust-lang.org/cargo/reference/build-scripts.html#outputs-of-the-build-script) for that. A program or test can only leave files in `/tmp`. |
+| `/dev/shm` | A folder of its own | Leads to `/tmp` | Shared memory works. Its files count towards the same limit as those in `/tmp` and disappear with them before the next question. |
+| Terminals | Can open new ones with `/dev/ptmx` | None, and no `/dev/tty` | A program that needs a terminal fails. All programs of the computer share a fixed number of them, and what is written there does not count towards the memory limit. So the verifier has none. |
+| Memory, files and time | The limits of the run | The [limits of the verifier](commands.md#the-file-authored-cases-1) | An edit that needs more in its grade than the verifier allows gives no answer. |
+| `HOME` | `/home` with the files of the arm | `/tmp` | Both take files. |
+| Other variables | Those for a [supplied Cargo](trials.md#tools-of-a-prepared-project) and for OpenCode | Cargo gets its linker as an argument | Only a build script that asks for one of them notices. |
+| `/proc` | [A short list](trials.md#what-a-worker-learns-about-the-computer) of files and folders | Everything except kernel keys | None. Whatever works for the agent is there. |
+| Name of the computer, user and `/sbin` | `sandbox`, 1000 and a link to `/usr/bin` | The real name, your own number and no `/sbin` | Only an edit that asks for one of them notices. |
+
+If the original project needs something that is missing here, `prepare` or `suite validate` already fails. So only look for these differences in what a task asks for.
+
 ### When other programs get in the way
 
 Time limits are wall time, so other programs can make a correct solution miss one. They can also use up the memory that it needs. **Neither counts against a solution.** The observation is lost, the grade is `invalid/grader`, and the same trial can be graded again when the computer is quiet. `bench run` [does that by itself](#grading-again-after-other-programs).
@@ -253,7 +274,7 @@ The script of the sandbox is part of the verifier pin. Grades from before the Ub
 
 Only run it on an approved, disposable host. Use the [compiler lab prerequisites](suite.md#reproduce) and a Python build with SQLite. Select `Verifier::new(Recipe::Parcel)` or `Verifier::new(Recipe::Rewards)` yourself. Neither the worker nor the repository supplies commands. The trusted Rust controller passes project files, inputs and the seed to a transient user service. It keeps check IDs, expected answers, verdicts and the journal outside the target.
 
-[Bubblewrap](../crates/bench-cli/src/verifier/sandbox.py) gives the compiler a read-only project, read-only `/usr`, private scratch space and no outside network. It has no access to kernel keys of the user, the log of the kernel, `perf` or io_uring, and the system call `socket` can only open Unix, IPv4, IPv6 and Netlink [sockets](prepare.md#review-a-rust-build). Each question starts a new sandbox with just the program and its input. The controller requires a launch and exit report. It collects at most 4 MiB of executable and 64 KiB of answer per question. A malformed collector reply or absent service report is lost evidence. An invalid program response is a missing answer. The build has 20 seconds and each program has 2 seconds, 96 MiB of address space per process and 16 MiB of scratch. The whole service shares the limits below. A project can exhaust those limits and cause a lost observation. Report retry counts with exploratory results. The client uses a 65 second deadline and a reply limit of 8 MiB. A unit named `mfb-verify-<random>.service` expires even if its caller dies.
+[Bubblewrap](../crates/bench-cli/src/verifier/sandbox.py) gives the compiler a read-only project, read-only `/usr`, private scratch space and no outside network. Of the device files it only has `/dev/null`, and it has neither `/proc` nor `/tmp`. It has no access to kernel keys of the user, the log of the kernel, `perf` or io_uring, and the system call `socket` can only open Unix, IPv4, IPv6 and Netlink [sockets](prepare.md#review-a-rust-build). Each question starts a new sandbox with just the program and its input. The controller requires a launch and exit report. It collects at most 4 MiB of executable and 64 KiB of answer per question. A malformed collector reply or absent service report is lost evidence. An invalid program response is a missing answer. The build has 20 seconds and each program has 2 seconds, 96 MiB of address space per process and 16 MiB of scratch. The whole service shares the limits below. A project can exhaust those limits and cause a lost observation. Report retry counts with exploratory results. The client uses a 65 second deadline and a reply limit of 8 MiB. A unit named `mfb-verify-<random>.service` expires even if its caller dies.
 
 The Parcel and Rewards recipes accept regular files only. Pinning a linked project or rechecking a linked suite or plan with either verifier stops before the first build. The refusal names a link. Use a regular-file fixture for these labs. The request builder also refuses links so it can never send target text as file contents.
 

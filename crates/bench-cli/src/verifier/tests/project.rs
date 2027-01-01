@@ -4,7 +4,7 @@ use crate::{
     broker::tests::Scratch,
     prepare::{
         Budget, Cache, Proposal, preparation, rust,
-        tests::{discovery, packages},
+        tests::{DEVICES, discovery, packages},
     },
     suite::Store,
     supervisor::{Capacity, Limits},
@@ -567,6 +567,7 @@ fn executable() -> Fixture {
 fn main() {
     let question = std::io::read_to_string(std::io::stdin()).unwrap();
     std::fs::File::create_new("/tmp/question").unwrap();
+    std::fs::File::create_new("/dev/shm/other").unwrap();
     match question.as_str() {
         "hang" => loop { std::thread::park() },
         "crash" => { println!("PASS"); std::process::exit(2); }
@@ -1103,8 +1104,23 @@ fn rust_library_grades_twice_against_private_inputs_and_restored_tests() {
 #[ignore = "requires installed Rust, user systemd and Bubblewrap"]
 fn a_discovered_library_is_graded_from_its_prepared_suite() {
     if discovery::isolated(true) {
-        graded_from_its_prepared_suite(units(), None);
+        let mut f = units();
+        let (project, devices) = (&mut f.0["project"], devices());
+        project["build.rs"] = json!(format!(
+            "fn main() {{ {devices} std::fs::File::create_new(\"/dev/shm/clean-start\").unwrap(); }}"
+        ));
+        let tests = project[TEST].as_str().unwrap();
+        let small = format!("fn small() {{ {devices}");
+        project[TEST] = json!(tests.replace("fn small() {", &small));
+        graded_from_its_prepared_suite(f, None);
     }
+}
+
+/// Runs the same program as the lab of a trial.
+fn devices() -> String {
+    format!(
+        "assert!(std::process::Command::new(\"/usr/bin/python3\").args([\"-I\", \"-S\", \"-c\", {DEVICES:?}]).status().unwrap().success());"
+    )
 }
 
 /// The same with a dependency. Neither the registry folder nor the cache
@@ -1208,8 +1224,9 @@ fn graded_from_its_prepared_suite(mut f: Fixture, archives: Option<&Tree>) {
     let run = Run::new(&plan, setup()).unwrap();
     let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
     let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+    let reference = format!("{} {REFERENCE}", devices());
     for (index, (body, reason)) in [
-        (REFERENCE, "verified"),
+        (reference.as_str(), "verified"),
         (ORIGINAL, "requirement"),
         (REGRESSION, "regression"),
     ]

@@ -385,6 +385,7 @@ pub(super) mod tests {
             answer: None,
             exit_code: (end == End::Exited).then_some(1),
             oom_kills: ms.value().map(|_| 0),
+            refused_processes: ms.value().map(|_| 0),
             proof: Proof::Emptied,
         };
         let provider = ProviderReport {

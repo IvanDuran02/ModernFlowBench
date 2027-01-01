@@ -159,6 +159,29 @@ fn the_final_stop_can_reveal_an_exit_or_memory_kill_after_a_refusal() {
     }
 }
 
+/// Every other number of the report and the grade stay the same.
+#[test]
+fn a_refused_process_is_recorded_and_decides_nothing() {
+    let plan = fixture::subscription_plan();
+    for refused in [Some(0), Some(3), None] {
+        let fake = Fake::new(|worker, _| {
+            assert!(worker.ask(1).is_some());
+            worker.answer();
+        });
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        STOPPED.set(Some(Box::new(move |stopped, _| {
+            stopped.counts.refused_processes = refused;
+        })));
+        let trial = next(&mut runner, &broker, |_| accepted(1)).unwrap();
+        let reread = runner.trial(&runner.receipts().unwrap()[0]).unwrap();
+        for trial in [&trial, &reread] {
+            assert_eq!(trial.report().refused_processes, refused);
+        }
+        assert_eq!(trial.report().end, End::Collected);
+        check_grade(runner, &fake, &plan, "requirement");
+    }
+}
+
 #[test]
 fn a_marker_queued_during_a_refused_call_prevents_a_repeat() {
     let plan = fixture::subscription_plan();
@@ -914,7 +937,7 @@ fn queued_messages(stop: Stop) {
                     Marker => stopped.unread.extend(&canary().as_bytes()[4..]),
                     LateAnswer | LateBad | LateExtra => stopped.at = start + 1000 * seconds as i64,
                     ThenExit => stopped.exit_code = Some(0),
-                    Memory => stopped.oom_kills = Some(1),
+                    Memory => stopped.counts.oom_kills = Some(1),
                     LongAnswer => {
                         let long = long.lock().unwrap();
                         (stopped.unread, stopped.more) = sandbox::unread(&long[..]);

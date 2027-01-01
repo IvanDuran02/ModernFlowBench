@@ -382,7 +382,10 @@ impl Room for FakeRoom {
             proof: Proof::Emptied,
             at,
             exit_code,
-            oom_kills,
+            counts: sandbox::Counts {
+                oom_kills,
+                refused_processes: Some(0),
+            },
             project: File::open(&self.project)?,
             scratch: File::open(self.project.with_file_name("tmp")).ok(),
             unread,

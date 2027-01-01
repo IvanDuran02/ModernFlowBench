@@ -1,5 +1,6 @@
 //! Only the generated v3/v4 Cargo.lock layout. Refuse unknown syntax
 //! rather than guessing which entries belong to a registry.
+use super::super::tree::expected;
 use super::{File, Sha};
 use std::collections::BTreeSet;
 
@@ -18,6 +19,14 @@ impl Locked {
     pub fn filename(&self) -> String {
         format!("{}-{}.crate", self.name, self.version)
     }
+}
+
+/// The digest of the tree with exactly these archives. It is known before
+/// anybody has read one of them.
+#[must_use]
+pub fn digest(packages: &[Locked]) -> Sha {
+    let rows = packages.iter().map(|row| (row.filename(), &row.sha256));
+    expected(rows).try_into().expect("sha256")
 }
 
 fn field<'a>(line: Option<&'a str>, prefix: &str) -> Result<&'a str, &'static str> {

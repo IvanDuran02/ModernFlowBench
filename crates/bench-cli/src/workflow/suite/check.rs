@@ -5,7 +5,7 @@ use super::{Stop, examine, open, pin, stop};
 use crate::{
     admission,
     permission::{self, Allowed, Ask, Operation, Refused, Subject},
-    prepare::{Error, Installation, rust},
+    prepare::{Error, Installation, Offline, rust},
     stages::{self, Tried},
     suite::{self, Store},
     supervisor::Limits,
@@ -87,6 +87,7 @@ impl From<Error> for Stop {
             Error::Unsupported(text) => Self::Unsupported(text),
             // Registry packages need room before the first build.
             Error::Capacity(_) => Self::Room,
+            Error::Storage => Self::Work,
             _ => Self::Lost(vec![]),
         }
     }
@@ -353,6 +354,12 @@ fn start<'a>(
     Ok(project.strict())
 }
 
+/// What the verifier needs from its start to the end of a build, with the
+/// registry packages.
+pub(in crate::workflow) fn demand(tree: &Tree, parts: &Preparation, pin: &Verification) -> Limits {
+    Offline::beside(&parts.record, &parts.packages, claim(pin, tree))
+}
+
 fn verifier<'a>(
     toolchain: &Path,
     tree: &'a Tree,
@@ -363,7 +370,8 @@ fn verifier<'a>(
     place: Place,
 ) -> Result<Project<'a>, Stop> {
     // The verifier would only report a lost answer.
-    room(free).admit(claim(pin, tree)).map_err(|_| Stop::Room)?;
+    let claim = demand(tree, parts, pin);
+    room(free).admit(claim).map_err(|_| Stop::Room)?;
     let (_, installed) = rust::library(toolchain, "any")?;
     Ok(Project::open(
         store,

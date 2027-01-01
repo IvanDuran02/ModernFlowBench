@@ -60,6 +60,7 @@ fn handover(input: &Inventory, dir: &Path) -> (Preparation, Tree) {
         cargo(&tool),
     )
     .unwrap();
+    proposal.expect().unwrap();
     fs::write(dir.join("rate-1.0.0.crate"), b"data").unwrap();
     let budget = Budget {
         entries: 8,
@@ -67,9 +68,7 @@ fn handover(input: &Inventory, dir: &Path) -> (Preparation, Tree) {
         idle_seconds: 3600,
     };
     let mut cache = Cache::open(&dir.join("cache"), Id::of(b"suite"), budget).unwrap();
-    let fetch = cache.local(&mut proposal, dir).unwrap();
-    let confirmed = fetch.digest();
-    fetch.populate(&confirmed).unwrap();
+    packages::put(&mut cache, &mut proposal, dir);
     let store = Store::create(&dir.join("store")).unwrap();
     let confirmed = proposal.review().digest();
     let room = packages::roomy();

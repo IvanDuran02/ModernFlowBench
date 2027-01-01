@@ -322,8 +322,10 @@ fn select(
     let tools = place(installation);
     let mut proposal = Proposal::configured(&manifest, tree, &locks, recipe, tools, service)
         .and_then(|p| p.with_limits(limits))
-        .map_err(failed)?;
-    proposal.needs_packages = !packages.is_empty();
+        .map_err(&failed)?;
+    if !packages.is_empty() {
+        proposal.expect().map_err(failed)?;
+    }
     Ok(Review {
         proposal,
         selection,

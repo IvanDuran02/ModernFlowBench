@@ -23,6 +23,7 @@ use std::{
 };
 
 mod go;
+mod room;
 
 const MUCH: u64 = 1 << 40;
 const LITTLE: u64 = 1 << 30;
@@ -53,6 +54,9 @@ struct Bench {
     /// Runs when an open run is looked at for the next launch.
     opened: RefCell<Option<Opened>>,
     opens: Cell<usize>,
+    /// Why the next runner or the next verifier does not open.
+    missing: RefCell<Option<trial::Error>>,
+    unjudged: RefCell<Option<suite::Stop>>,
 }
 
 fn body() -> Value {
@@ -251,6 +255,7 @@ impl Machine for Bench {
         Ok(without_sandbox(&self.desk.lab.case.dir.0)(tools))
     }
     fn create(&self, dir: &Path, job: &Job, stamp: Stamp) -> trial::Result<()> {
+        self.missing.take().map_or(Ok(()), Err)?;
         let (agent, tools) = self.worker(job)?;
         let limits = job.agent.limits();
         self.agents
@@ -261,6 +266,7 @@ impl Machine for Bench {
         if let Some(action) = &mut *self.opened.borrow_mut() {
             action(self.opens.get());
         }
+        self.missing.take().map_or(Ok(()), Err)?;
         let (agent, tools) = self.worker(job)?;
         self.agents.open(dir, &job.plan, agent, tools)
     }
@@ -270,6 +276,7 @@ impl Machine for Bench {
         _: &Grading,
         work: &mut dyn FnMut(&mut dyn Judge) -> Option<Halt>,
     ) -> Result<Option<Halt>, suite::Stop> {
+        self.unjudged.take().map_or(Ok(()), Err)?;
         Ok(work(&mut *self.verifier.borrow_mut()))
     }
     fn free(&self, _: &Path) -> Result<Limits, suite::Stop> {
@@ -351,6 +358,8 @@ impl Bench {
             late: Cell::default(),
             opened: RefCell::default(),
             opens: Cell::default(),
+            missing: RefCell::default(),
+            unjudged: RefCell::default(),
             desk,
             id,
         })
@@ -370,9 +379,9 @@ impl Bench {
     /// After the attempt at this place there is too little memory for its
     /// grade, and somebody stops.
     fn stop_before_grade(&self, place: usize, visit: &Visit) {
-        // Two looks at the start, then one each for the controls and the
-        // launch. Each other place needs three.
-        let mut looks = vec![MUCH; 4 + 3 * (place - 1)];
+        // Two looks at the start, then one each for the verifier, the controls
+        // and the launch. Each other place needs three.
+        let mut looks = vec![MUCH; 5 + 3 * (place - 1)];
         looks.push(LITTLE);
         self.room(&looks);
         let cancel = visit.cancel.clone();
@@ -972,7 +981,7 @@ fn a_changed_tool_grades_and_launches_nothing() {
     let tool = fs::read(&cargo).unwrap();
     // The controls and the first grade pass. Then a tool is another one, after
     // the second trial and before its grade.
-    bench.room(&[MUCH, MUCH, MUCH, MUCH, MUCH, MUCH, MUCH, LITTLE]);
+    bench.room(&[MUCH, MUCH, MUCH, MUCH, MUCH, MUCH, MUCH, MUCH, LITTLE]);
     let file = cargo.clone();
     let update = move || {
         CHANGED.set(true);
@@ -1030,7 +1039,7 @@ fn a_launch_waits_for_room_and_a_long_wait_repeats_the_controls() {
     for (pace, long) in [(1000, false), (30 * 60 * 1000, true)] {
         let Some(bench) = Bench::new() else { return };
         // The second launch waits twice.
-        bench.room(&[MUCH, MUCH, MUCH, MUCH, MUCH, MUCH, LITTLE, LITTLE, MUCH]);
+        bench.room(&[&[MUCH; 7][..], &[LITTLE, LITTLE, MUCH]].concat());
         bench.pace.set(pace);
         let mut visit = Visit::saying(true);
         let shown = bench.go(How::First, &mut visit).unwrap();

@@ -78,10 +78,15 @@ pub fn refused(stop: &Stop) -> Answer {
             MISSING,
             "A tool of the project is missing or no longer the one that bench prepare used. Restore it, or start again with bench prepare. Nothing was sent.",
         ),
-        Stop::Suite(suite::Stop::Room) => (
+        Stop::Suite(suite::Stop::Room) | Stop::Early(Halt::Room(_) | Halt::Space(_)) => (
             3,
             INCOMPLETE,
             "Not enough free memory, processes or disk space for a run right now. Nothing was started. Close something or try again later.",
+        ),
+        Stop::Early(_) => (
+            2,
+            MISSING,
+            "The tools and packages of the project cannot be put where an agent can read them. Nothing was sent and no agent has started.",
         ),
         Stop::Suite(suite::Stop::Stage(Error::Damaged | Error::SuiteStorage)) => (
             4,
@@ -196,10 +201,25 @@ pub fn halted(halt: &Halt) -> Answer {
             MISSING,
             "The sandbox cannot start here. Go on with bench resume once the reason is gone.",
         ),
-        Halt::Space => (
+        Halt::Room(_) => (
+            3,
+            INCOMPLETE,
+            "Not enough free memory, processes or disk space to go on. Nothing was started or graded without it. Close something or free some, then go on with bench resume.",
+        ),
+        Halt::Space(_) => (
             3,
             INCOMPLETE,
             "Too little free disk space for another run of the agent. Free some, then go on with bench resume.",
+        ),
+        Halt::Supply(_) => (
+            3,
+            MISSING,
+            "The tools and packages of the project cannot be put where an agent can read them. Nothing was started without them. Go on with bench resume once the reason is gone.",
+        ),
+        Halt::Verifier => (
+            3,
+            INCOMPLETE,
+            "The verifier did not start, so nothing was graded with it. Try bench resume when the computer is less busy.",
         ),
         Halt::Unmeasured => (
             3,
@@ -256,6 +276,12 @@ pub fn detail(halt: &Halt) -> Option<String> {
         Halt::Tool(Some(name)) => format!("Changed tool: {name}"),
         Halt::Sandbox(needs) => format!("The sandbox {needs}."),
         Halt::NotStarted(Some(text)) => format!("The last reason: {text}"),
+        Halt::Room(Some(pool)) => format!("Too little {} is free.", named(*pool)),
+        Halt::Space(Some(bytes)) => format!(
+            "At least {} MiB more have to be free on the disk with /var/tmp.",
+            bytes.div_ceil(1 << 20)
+        ),
+        Halt::Supply(why) => format!("The reason: {why}."),
         _ => return None,
     };
     Some(permission::line(&text, 600))
@@ -267,7 +293,17 @@ pub fn reason(stop: &Stop) -> Option<String> {
     match stop {
         Stop::Suite(suite::Stop::Tool(name)) => detail(&Halt::Tool(name.clone())),
         Stop::Program(needs) => Some(format!("The agent {needs}.")),
+        Stop::Early(halt) => detail(halt),
         _ => None,
+    }
+}
+
+fn named(pool: Pool) -> &'static str {
+    match pool {
+        Pool::CpuMillis => "processor time",
+        Pool::RamBytes => "memory",
+        Pool::Processes => "processes",
+        _ => "disk space",
     }
 }
 
@@ -285,15 +321,7 @@ pub fn event(event: &Event, now_ms: i64) -> String {
             format!("Run {place} of {of}{again} …")
         }
         Event::Graded(places) => format!("{places} graded."),
-        Event::Room(pool) => {
-            let what = match pool {
-                Pool::CpuMillis => "processor time",
-                Pool::RamBytes => "memory",
-                Pool::Processes => "processes",
-                _ => "disk space",
-            };
-            format!("Waiting for free {what} …")
-        }
+        Event::Room(pool) => format!("Waiting for free {} …", named(*pool)),
         Event::Pause(until) => {
             let seconds = ((until - now_ms).max(0) as u64).div_ceil(1000);
             format!("The provider asks to wait {} …", time(seconds))
@@ -330,7 +358,10 @@ mod tests {
             Halt::Controls,
             Halt::NotStarted(None),
             Halt::Sandbox("needs systemd"),
-            Halt::Space,
+            Halt::Room(None),
+            Halt::Space(None),
+            Halt::Supply("nobody may write there"),
+            Halt::Verifier,
             Halt::Unmeasured,
             Halt::Storage,
         ];

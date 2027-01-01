@@ -1,6 +1,6 @@
 //! Immutable source trees and the edits between them. Trees stay in memory,
 //! so the limits below are lower than those of discovery.
-use super::{Refusal, Result, hash, inventory::digest, links};
+use super::{Refusal, Result, Sha, hash, inventory::digest, links};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -66,6 +66,12 @@ impl File {
     pub(super) fn shared(&self) -> Arc<[u8]> {
         self.bytes.clone()
     }
+}
+
+/// The digest of a tree of plain files that nobody has read yet.
+pub(super) fn expected<'a>(files: impl Iterator<Item = (String, &'a Sha)>) -> String {
+    let row = |(path, sha): (String, &Sha)| (hash(path.as_bytes()), format!("0 {}", &**sha));
+    digest(&links::snapshot(files.map(row).collect()))
 }
 
 /// The entry format of the discovery snapshot.

@@ -1253,6 +1253,38 @@ fn installed_body_has_closed_controls_and_tools() {
         .unwrap()
         .push(body["tools"][0].clone());
     assert!(!approved(&duplicate.to_string()));
+    // With little room left the program asks for less, and nobody asks for
+    // more in its place.
+    let sent = |body: &Value| {
+        let sent = agent.request(&gpt, &body.to_string()).ok()?;
+        Some(serde_json::from_str::<Value>(&sent).unwrap())
+    };
+    let mut small = body.clone();
+    for (limit, fine) in [
+        (json!(1), true),
+        (json!(8191), true),
+        (json!(0), false),
+        (json!(8193), false),
+        (json!(-1), false),
+        (json!(1.5), false),
+        (json!("1"), false),
+        (json!(null), false),
+    ] {
+        small["max_completion_tokens"] = limit.clone();
+        let found = sent(&small).map(|body| body["max_completion_tokens"].clone());
+        assert_eq!(found, fine.then_some(limit));
+    }
+    // A request for a summary can come without tools.
+    let mut bare = body.clone();
+    bare["tools"] = json!(null);
+    assert_eq!(sent(&bare), None);
+    for name in ["tools", "max_completion_tokens"] {
+        bare.as_object_mut().unwrap().remove(name);
+        match name {
+            "tools" => assert_eq!(sent(&bare).unwrap().get("tools"), None),
+            _ => assert_eq!(sent(&bare), None),
+        }
+    }
     let marker = Fixture::load().case("zero", "oracle")["canary"].clone();
     let escaped = marker.as_str().unwrap().replace("mfb", r"\u006dfb");
     assert_eq!(
@@ -1302,7 +1334,7 @@ fn installed_model_keeps_its_exact_name_behind_a_label() {
     let program = Path::new("/usr/bin/true");
     let mut r = fixture::subscription_request();
     r.expected.model_id = harness::model_id("deepseek-v4.1-flash").ok();
-    let agent = |name| Installed::inspect(program, &r.expected, name, None);
+    let agent = |name| Installed::inspect(program, &r.expected, name, harness::WINDOW);
     assert_eq!(agent("deepseek-v4.1").err(), unnamed);
     let names = ["deepseek-v4.1-flash", "deepseek-v4-1-flash"];
     let agents = names.map(|name| agent(name).unwrap());
@@ -1336,8 +1368,9 @@ fn installed_model_keeps_its_exact_name_behind_a_label() {
 #[test]
 fn installed_relay_knows_the_plan_by_its_label() {
     let program = queued(&[], "os.write(1, b\"done\")");
-    let agent =
-        |path: &Path| Installed::inspect(path, plan("gpt-5").expected(), "GPT.5", None).unwrap();
+    let agent = |path: &Path| {
+        Installed::inspect(path, plan("gpt-5").expected(), "GPT.5", harness::WINDOW).unwrap()
+    };
     let mut relay = Relay::of(Scratch::new(), &program, &[], agent);
     relay.unseen();
     let answer = wire::Message::Answer("done".into(), String::new());
@@ -1355,7 +1388,7 @@ fn installed_rules_for_a_family_ignore_capitals() {
     ] {
         let plan = plan(&harness::model_id(name).unwrap());
         let program = Path::new("/usr/bin/true");
-        let agent = Installed::inspect(program, plan.expected(), name, None).unwrap();
+        let agent = Installed::inspect(program, plan.expected(), name, harness::WINDOW).unwrap();
         for tool in ["patch", "edit"] {
             let tool = json!({"type":"function",
                 "function":{"name":tool,"description":"d","parameters":{}}});

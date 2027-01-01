@@ -1,6 +1,6 @@
 //! The body approved for a synthetic Chat Completions call. No URLs, request
 //! headers, credentials or provider options come from the worker.
-use super::{Installed, Refusal, Result, wire};
+use super::{Installed, Refusal, Result, Window, wire};
 use crate::trial::{End, Ended, Locked, marked};
 use modernflowbench_core::suite::{Id, Identity, import_json};
 use serde::Serialize;
@@ -13,6 +13,7 @@ pub(super) struct Policy {
     pub model: String,
     pub label: Id,
     pub effort: Option<Id>,
+    pub context: u32,
     pub output: u32,
     pub max_tokens_field: &'static str,
     tools: Vec<&'static str>,
@@ -21,14 +22,14 @@ pub(super) struct Policy {
 }
 
 impl Policy {
-    pub(super) fn new(identity: &Identity, model: &str, output: Option<u32>) -> Result<Self> {
+    pub(super) fn new(identity: &Identity, model: &str, window: Window) -> Result<Self> {
         let label = super::model_id(model)?;
         if identity.model_id.as_ref() != Some(&label) {
             return Err(Refusal::Config("model name").into());
         }
-        let output = output.unwrap_or(32_000);
-        if output == 0 {
-            return Err(Refusal::Config("output tokens").into());
+        let Window { context, output } = window;
+        if output == 0 || context <= output {
+            return Err(Refusal::Config("context or output tokens").into());
         }
         // OpenCode ignores capitals as well when it chooses the tools.
         let family = model.to_ascii_lowercase();
@@ -42,6 +43,7 @@ impl Policy {
             model: model.into(),
             label,
             effort: identity.effort.clone(),
+            context,
             output,
             max_tokens_field: if family.contains("deepseek") {
                 "max_tokens"
@@ -115,32 +117,39 @@ impl Policy {
         }
     }
 
+    /// With little room left, the program asks for a shorter answer, and for a
+    /// summary of the conversation without tools. Both are sent like that.
     fn body(&self, input: &str) -> Option<String> {
         let mut body = import_json(input.as_bytes()).ok()?;
         let fields = body.as_object_mut()?;
         let messages = fields.remove("messages")?;
-        let tools = fields.remove("tools")?;
-        let mut controls = json!({"model":self.model, self.max_tokens_field:self.output,
+        let tools = fields.remove("tools");
+        let output = fields.remove(self.max_tokens_field)?.as_u64()?;
+        let mut controls = json!({"model":self.model,
             "stream":true,"stream_options":{"include_usage":true}});
         if let Some(effort) = &self.effort {
             controls["reasoning_effort"] = json!(effort);
         }
         if body != controls
+            || !(1..=self.output.into()).contains(&output)
             || messages.as_array()?.is_empty()
             || !messages.as_array()?.iter().all(|v| self.message(v))
         {
             return None;
         }
-        let mut seen = BTreeSet::new();
-        for tool in tools.as_array()? {
-            if !seen.insert(self.function(tool, true)?) {
-                return None;
-            }
-        }
         controls.as_object_mut()?.remove("stream_options");
         controls["stream"] = json!(false);
+        controls[self.max_tokens_field] = json!(output);
         controls["messages"] = messages;
-        controls["tools"] = tools;
+        if let Some(tools) = tools {
+            let mut seen = BTreeSet::new();
+            for tool in tools.as_array()? {
+                if !seen.insert(self.function(tool, true)?) {
+                    return None;
+                }
+            }
+            controls["tools"] = tools;
+        }
         Some(controls.to_string())
     }
 }

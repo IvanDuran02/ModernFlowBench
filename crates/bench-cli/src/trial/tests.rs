@@ -1428,6 +1428,7 @@ fn a_pause_during_the_final_read_is_seen() {
         on_wait: &mut |_| {},
         remaining: 0,
         pending: None,
+        summary: None,
         operations: 0,
         recorder: None,
         watch: Watch::new(Reading::now()),

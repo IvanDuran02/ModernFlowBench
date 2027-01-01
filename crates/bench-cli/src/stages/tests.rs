@@ -913,12 +913,19 @@ fn a_plan_id_never_exists_without_the_names_behind_its_digests() {
         super::launch(dir, &id).err()
     };
     assert_eq!(reopen(&|_| ()), None);
+    // An earlier version did not ask for it, and its plans stay readable.
+    let without = |record: &mut Value| {
+        let agent = record["agent"].as_object_mut().unwrap();
+        assert!(agent.remove("context_tokens").is_some());
+    };
+    assert_eq!(reopen(&without), None);
     for (field, value) in [
         ("/id", json!(format!("launch_{}", &*set()))),
         ("/plan_digest", json!("a".repeat(64))),
         ("/agent/model", json!("other")),
         ("/agent/subscription/account", json!("other")),
         ("/agent/limits/home_mib", json!(0)),
+        ("/agent/context_tokens", json!(1)),
         ("/agent/program", json!("opencode")),
     ] {
         let set = |record: &mut Value| *record.pointer_mut(field).unwrap() = value.clone();

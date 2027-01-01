@@ -100,6 +100,12 @@ def allowance(calls):
     return total([c["quota_units"] for c in calls if c["outcome"] in WORKED])
 
 
+def summaries(calls):
+    # Only accepted calls. A program that nobody can tell it from has no mark.
+    marks = [c.get("summary") for c in calls if c["outcome"] == "accepted"]
+    return total([dict(value=None, reason="unsupported") if m is None else dict(value=int(m), reason=None) for m in marks])
+
+
 def answers(calls):
     outcomes = Counter(c["outcome"] for c in calls)
     names = Counter(c["model"]["value"] for c in calls if c["outcome"] in WORKED)
@@ -114,7 +120,7 @@ def used(rows):
     calls = [call for record in raw for call in record["calls"]]
     return dict(second_attempts=sum(record["retry_of"] is not None for record in raw),
                 waiting_ms=total([record["allowance_wait_ms"] for record in raw]), quota_units=allowance(calls),
-                **tokens(calls), **answers(calls))
+                summary_calls=summaries(calls), **tokens(calls), **answers(calls))
 
 
 def elapsed_time(evidence):
@@ -168,7 +174,8 @@ def schedule(plan, run, grades, sealed, key, agent=None):
                 assert grade["outcome"]["drift"] == min(found, default="unknown"), found
                 shown["provider"] = dict(elapsed=elapsed_time([evidence]), gap_ms=evidence["gap_ms"],
                                          waiting_ms=evidence["allowance_wait_ms"], limit=evidence["provider_limit"],
-                                         quota_units=allowance(evidence["calls"]), **answers(evidence["calls"]))
+                                         quota_units=allowance(evidence["calls"]),
+                                         summary_calls=summaries(evidence["calls"]), **answers(evidence["calls"]))
             row["attempts"].append(shown)
             row["raw"].append(evidence)
         row["elapsed"] = elapsed_time(row["raw"])
@@ -275,7 +282,8 @@ def expected(plan, run, grades, mode, agent):
     # The program of these examples is no approved build, and nobody knows how its provider counts.
     more = dict(tasks=len({r["task"] for r in places}),
                 agent=dict(harness_id=agent["harness"], harness_version=None, harness_version_source=None,
-                           model=agent["model"], effort=agent["effort"], provider=agent["subscription"]["provider"],
+                           model=agent["model"], effort=agent["effort"],
+                           context_tokens=agent["context_tokens"], provider=agent["subscription"]["provider"],
                            account=agent["subscription"]["account"], quota_unit=None)) if agent else {}
     return dict(more, format="private-report-2" if agent else "private-report-1", reducer=plan["reducer"], run_id="run_"+setup["setup"]["stamp"]["namespace"],
                 plan_digest=setup["plan_digest"], sealed=sealed, secondary=mode == "secondary", regrade=key,
@@ -340,7 +348,8 @@ def check(folder, run, grades, plan, agent=None):
         for change in [lambda p: p.pop("tokens"), lambda p: p["attempts"][0].pop("provider"),
                        lambda p: p["attempts"].extend(attempts * 2), lambda p: p["tokens"].update(cost=1),
                        lambda p: p["tokens"]["input_tokens"].update(value=1, reason="partial"),
-                       lambda p: p["attempts"][0]["provider"].pop("quota_units")]:
+                       lambda p: p["attempts"][0]["provider"].pop("quota_units"),
+                       lambda p: p["attempts"][0]["provider"].pop("summary_calls")]:
             wrong = deepcopy(report)
             change(wrong["places"][0])
             assert not reader.is_valid(wrong)

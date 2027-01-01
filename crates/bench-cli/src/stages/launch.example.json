@@ -10,6 +10,7 @@
       "program": "/usr/bin/opencode",
       "model": "example/Model-1.5",
       "effort": "high",
+      "context_tokens": 200000,
       "output_tokens": 32000,
       "subscription": {
         "provider": "Example Provider",
@@ -28,5 +29,5 @@
       }
     }
   },
-  "digest": "27726f87f195a55f2ccaf15d01492c291f9b5ecff72900cb77e362abaa7906ac"
+  "digest": "a943277a7f9905ae38e1d7a2afbadf4d325c96578d5c16ab05e0f80723764509"
 }

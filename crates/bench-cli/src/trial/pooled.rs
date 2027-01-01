@@ -531,6 +531,7 @@ mod tests {
             on_wait: &mut |_| {},
             remaining: 0,
             pending: None,
+            summary: None,
             operations: 0,
             recorder: None,
         };
@@ -569,6 +570,7 @@ mod tests {
                 on_wait: &mut |_| {},
                 remaining: 0,
                 pending: None,
+                summary: None,
                 operations: 0,
                 recorder: None,
             };

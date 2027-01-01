@@ -9,7 +9,12 @@ pub(super) fn twice(worker: &mut Worker<'_>, _: &str) {
         return;
     }
     worker.write("src/lib.rs", SOLVED);
-    if worker.ask(2, &body()).is_some() {
+    // As if the window of the model was full.
+    let mut summary = body();
+    let ask = "You MUST summarize the conversation above into a structured summary.";
+    let ask = json!({"role":"user","content":ask});
+    summary["messages"].as_array_mut().unwrap().push(ask);
+    if worker.ask(2, &summary).is_some() {
         worker.answer();
     }
 }
@@ -51,6 +56,33 @@ pub(super) fn copy(from: &Path, to: &Path) {
     fs::set_permissions(to, fs::metadata(from).unwrap().permissions()).unwrap();
 }
 
+/// The window of the model is missing there. Such a run keeps its report, and
+/// only the version that started it can go on.
+#[test]
+fn a_run_of_an_earlier_version_can_be_read_but_not_resumed() {
+    let Some(bench) = Bench::new() else { return };
+    let mut visit = Visit::saying(true);
+    visit.model.reply = Box::new(|n| if n == 2 { used_up() } else { accepted(n) });
+    bench.go(How::First, &mut visit).unwrap();
+    let mut report = json!(read(&bench, None));
+    assert_eq!(report["agent"]["context_tokens"], 200_000);
+
+    let name = format!("stage_launch_{}.json", &*bench.id);
+    let path = bench.state().join(name);
+    let mut entry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let agent = entry["record"]["agent"].as_object_mut().unwrap();
+    assert!(agent.remove("context_tokens").is_some());
+    entry["digest"] = json!(digest(&entry["record"]));
+    fs::write(&path, entry.to_string()).unwrap();
+    report["agent"]["context_tokens"] = Value::Null;
+    assert_eq!(json!(read(&bench, None)), report);
+    let mut visit = Visit::alone();
+    visit.model.window = 2;
+    let stopped = bench.go(How::Again, &mut visit).err();
+    assert!(matches!(stopped, Some(Stop::Agent)), "{stopped:?}");
+    assert_eq!((visit.model.calls, visit.model.connected), (0, 0));
+}
+
 #[test]
 fn a_report_counts_both_attempts_and_names_both_models() {
     let Some(bench) = Bench::with(twice) else {
@@ -90,6 +122,7 @@ fn a_report_counts_both_attempts_and_names_both_models() {
         "Open run. The original evaluation is incomplete (exit 3).",
         "Every request asks for the model example/Model-1.5, effort high. The agent is opencode, version unknown.",
         "Provider Example Provider, account personal, as you named them. Nobody has checked the account.",
+        "The model can hold 200000 tokens. Close to that OpenCode asked for a summary of the conversation and went on with it.",
         "  Trial ended interrupted. The allowance was used up.",
         "The allowance is in the provider's own units.",
         "  Calls to the model   1 accepted, 1 refused   model in the answers Model-1.5-20261102 (1 call)",
@@ -129,6 +162,9 @@ fn a_report_counts_both_attempts_and_names_both_models() {
     assert_eq!((&open["tasks"], &closed["tasks"]), (&json!(2), &json!(2)));
     assert_eq!(first["quota_units"]["value"], 300);
     assert_eq!(second["quota_units"]["value"], 600);
+    // Without the one that the provider refused.
+    assert_eq!(first["summary_calls"]["value"], 0);
+    assert_eq!(second["summary_calls"]["value"], 1);
     // The reply that broke off did not say what it used.
     let places = closed["places"].as_array().unwrap().iter();
     let mut broken = places
@@ -143,6 +179,7 @@ fn a_report_counts_both_attempts_and_names_both_models() {
         json!([{"name":"Model-1.5-20261102","calls":1},{"name":"Model-1.5-20261103","calls":3}]);
     assert_eq!(used["provider"]["models"], models);
     assert_eq!(used["provider"]["unnamed_calls"], 2);
+    assert_eq!(used["provider"]["summary_calls"]["value"], 2);
     let calls = json!({"accepted":5,"refused":1,"unsent":0,"broken":1,"uncertain":0});
     assert_eq!(used["provider"]["calls"], calls);
     // The pause before the second request.
@@ -151,8 +188,9 @@ fn a_report_counts_both_attempts_and_names_both_models() {
     let models = "Model-1.5-20261102 (1 call), Model-1.5-20261103 (3 calls), no name (2 calls)";
     let models = format!("{arm}   model in the answers {models}");
     let lost = "time lost to limits, missing connections and broken replies";
-    let partial =
-        format!("{arm}   tokens unknown (partial)   allowance used unknown (partial)   {lost} ");
+    let partial = format!(
+        "{arm}   tokens unknown (partial)   allowance used unknown (partial)   calls for a summary 2   {lost} "
+    );
     let found = |line: &&str| line.starts_with(&partial) && line.ends_with("   1 second attempt");
     assert_eq!(text.lines().filter(found).count(), 1, "{text}");
     for line in [
@@ -160,6 +198,7 @@ fn a_report_counts_both_attempts_and_names_both_models() {
         "  Calls to the model   2 accepted, 1 with a reply that broke off   model in the answers Model-1.5-20261103 (1 call), no name (2 calls)",
         "  Attempt 1 of 2 ended interrupted. The allowance was used up. The next attempt decides the result.",
         "  Attempt 2 of 2 ended collected.",
+        "  Calls for a summary of the conversation   1",
         "  Both attempts   tokens in 800, cached 8, out 30, reasoning 9",
     ] {
         assert!(text.lines().any(|found| found == line), "{line}\n{text}");
@@ -184,7 +223,9 @@ fn a_report_counts_both_attempts_and_names_both_models() {
         1
     );
     let tokens = "tokens in 2000, cached 20, out 40, reasoning 12";
-    let rest = format!("allowance used 1200 units   {lost} 0 ms   0 second attempts");
+    let rest = format!(
+        "allowance used 1200 units   calls for a summary 2   {lost} 0 ms   0 second attempts"
+    );
     assert_eq!(count(&format!("{tokens}   {rest}")), 2, "{text}");
     assert!(!text.contains("Synthetic run"));
 

@@ -3,13 +3,13 @@
 //! and nothing in it allows a request.
 use crate::trial::{
     self,
-    harness::{Installed, model_id},
+    harness::{Installed, Window, model_id},
 };
 use modernflowbench_core::{
     inventory::digest,
     suite::{
-        Billing, Id, Identity, Limits as Worker, Locked, MAX_OPERATIONS, Quota, Repository, Sha,
-        Subscription, import_json,
+        Billing, Id, Identity, Limits as Worker, Locked, MAX_OPERATIONS, Quota, Refusal,
+        Repository, Sha, Subscription, import_json,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,7 @@ const FORMAT: &str = "agent-preset-1";
 /// 64 GiB, so that no size overflows.
 const MOST_MIB: u64 = 64 << 10;
 
-type Program = fn(&Path, &Identity, &str, Option<u32>) -> trial::Result<Installed>;
+type Program = fn(&Path, &Identity, &str, Window) -> trial::Result<Installed>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +62,10 @@ pub struct Preset {
     /// `null` if the model has no such setting. A missing field is an error.
     #[serde(deserialize_with = "Option::deserialize")]
     pub effort: Option<Id>,
+    /// The most tokens that the model can hold. Only records of an earlier
+    /// version do not have it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u32>,
     /// The most tokens of one answer that the model can give.
     pub output_tokens: u32,
     pub subscription: Account,
@@ -116,7 +120,10 @@ impl Preset {
         if json!(preset) != value {
             return Err(unreadable(String::new()));
         }
-        let faults = preset.faults();
+        let mut faults = preset.faults();
+        if preset.context_tokens.is_none() {
+            faults.push("context_tokens");
+        }
         if faults.is_empty() {
             return Ok(preset);
         }
@@ -147,6 +154,11 @@ impl Preset {
             ("program", program),
             ("model", model_id(&self.model).is_ok()),
             ("output_tokens", self.output_tokens > 0),
+            (
+                "context_tokens",
+                self.context_tokens
+                    .is_none_or(|context| context > self.output_tokens),
+            ),
             ("provider", named(&account.provider)),
             ("account", named(&account.account)),
             ("destination", address(&account.destination)),
@@ -167,15 +179,17 @@ impl Preset {
         self.open(Installed::opencode)
     }
 
-    /// The program gets the provider's own name of the model.
+    /// The program gets the provider's own name of the model. Nothing starts
+    /// with the settings of an earlier version.
     pub(crate) fn open(&self, program: Program) -> trial::Result<Installed> {
+        let window = Window {
+            context: self
+                .context_tokens
+                .ok_or(Refusal::Config("installed settings"))?,
+            output: self.output_tokens,
+        };
         let path = Path::new(&self.program);
-        program(
-            path,
-            &self.identity(),
-            &self.model,
-            Some(self.output_tokens),
-        )
+        program(path, &self.identity(), &self.model, window)
     }
 
     /// What nobody knows stays unknown. The program is pinned by its content.

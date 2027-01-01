@@ -810,6 +810,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         on_wait: &mut |_| {},
         remaining: 0,
         pending: None,
+        summary: None,
         operations: 0,
         recorder: None,
         watch: Watch::new(Reading::now()),

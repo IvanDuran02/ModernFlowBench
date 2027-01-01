@@ -784,6 +784,7 @@ impl<'p> Runner<'p> {
             timing: Default::default(),
             on_wait,
             pending: None,
+            summary: None,
             operations: 0,
             remaining: self.plan.schedule().len()
                 - turn.cell
@@ -809,6 +810,8 @@ impl<'p> Runner<'p> {
         let watch = talk.watch;
         let absent = watch.absent();
         let pending = talk.pending;
+        // After a good summary OpenCode always asks for the next step.
+        let summarized = pending.is_none() && talk.summary == Some(true);
         let mut received = talk.received;
         self.point("answered")?;
         // A provider limit only ends an attempt that could still have gone on.
@@ -942,6 +945,9 @@ impl<'p> Runner<'p> {
                     _ if report.oom_kills.is_none() => other("may have lacked memory"),
                     (_, Some(126 | 127)) => other("may not have started"),
                     (_, Some(code)) if !own_exit(code) => other("ended by a signal"),
+                    (End::Exited, _) if summarized => {
+                        (end, "no answer after a summary of the conversation".into())
+                    }
                     _ => (end, detail),
                 };
                 (report.end, report.detail) = (end, Some(detail));
@@ -1138,6 +1144,9 @@ struct Talk<'a> {
     received: Vec<u8>,
     /// Worker request number and cap until its reply has been delivered.
     pending: Option<(u64, u64)>,
+    /// Whether the last request asked for a summary of the conversation, if
+    /// this program's way of asking is known.
+    summary: Option<bool>,
     deadline: i64,
     /// A reply to a request that was sent in time may arrive until then.
     last_reply: i64,
@@ -1318,6 +1327,7 @@ impl Talk<'_> {
                 return Err((End::Refused, "too many requests".into()));
             }
             let input = harness::approved(self.program, self.plan, input)?;
+            self.summary = self.program.and_then(|agent| agent.summarizes(&input));
             self.pending = Some((number, cap));
             let text = self.infer(inference, number, &input)?;
             // After the deadline no reply can help the worker, whatever it says.

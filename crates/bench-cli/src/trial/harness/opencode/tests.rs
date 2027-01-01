@@ -2,7 +2,11 @@
 use super::*;
 use crate::{
     broker::tests::Scratch,
-    trial::{harness::model_id, tests::installed::Relay, wire::Message},
+    trial::{
+        harness::{WINDOW, model_id},
+        tests::installed::Relay,
+        wire::Message,
+    },
 };
 use modernflowbench_core::suite::{
     Request,
@@ -31,9 +35,7 @@ fn accepted() -> Locked {
 
 /// Everything except the digest of the build.
 pub(super) fn agent(path: &Path) -> Installed {
-    let policy = Policy::new(accepted().expected(), "gpt-5", None).unwrap();
-    let start = start(&policy);
-    Installed::pinned(tools(path).unwrap(), policy, Some(start))
+    Installed::like_opencode(path, accepted().expected(), "gpt-5", WINDOW).unwrap()
 }
 
 /// Run this Python text in a folder with these files.
@@ -67,14 +69,14 @@ for name, part in [("step_start", {}), ("text", dict(text=text)), ("step_finish"
             "models": {"gpt-5": {
                 "capabilities": {"tools":true,"input":["text"],"output":["text"]},
                 "compatibility": {"maxTokensField":"max_completion_tokens"},
-                "limit": {"context":1_000_000,"output":32_000},
+                "limit": {"context":200_000,"output":32_000},
                 "settings": {"reasoningEffort":"high"},
             }},
         }},
         "permissions": [{"action":"*","resource":"*","effect":"deny"},
             allow("read"), allow("glob"), allow("grep"), allow("shell"), allow("edit"),
             allow("external_directory")],
-        "compaction": {"auto":false},
+        "compaction": {"auto":true,"background":false,"keep":{"tokens":15_000},"buffer":30_000},
         "update": "disable", "share": "disabled", "snapshots": false, "automations": false,
         "warming": false, "formatter": false, "lsp": false,
         "plugins": [], "skills": [], "mcp": {},
@@ -106,12 +108,90 @@ for name, part in [("step_start", {}), ("text", dict(text=text)), ("step_finish"
 fn opencode_gets_the_exact_name_and_no_unset_effort() {
     let name = "deepseek-v4.1-flash";
     let plan = plan(name, |_, request| request.expected.effort = None);
-    let start = start(&Policy::new(plan.expected(), name, None).unwrap());
+    let start = start(&Policy::new(plan.expected(), name, WINDOW).unwrap());
     let config = &start["config"];
     assert_eq!(config["model"], "bench/deepseek-v4.1-flash");
     let model = &config["providers"]["bench"]["models"][name];
     assert_eq!(model["compatibility"]["maxTokensField"], "max_tokens");
     assert_eq!(model.get("settings"), None);
+}
+
+/// As it does by itself: at 15 % of the window before its end, but never with
+/// less than 16,000 tokens left.
+#[test]
+fn opencode_summarizes_before_the_window_is_full() {
+    for (context, buffer) in [
+        (32_001, 16_000),
+        (106_666, 16_000),
+        (128_000, 19_200),
+        (1_000_000, 150_000),
+        (u32::MAX, 644_245_094),
+    ] {
+        let window = Window { context, ..WINDOW };
+        let start = start(&Policy::new(accepted().expected(), "gpt-5", window).unwrap());
+        let config = &start["config"];
+        assert_eq!(config["compaction"]["buffer"], buffer, "{context}");
+        let model = &config["providers"]["bench"]["models"]["gpt-5"];
+        assert_eq!(model["limit"]["context"], context);
+    }
+    for (context, output) in [(32_000, 32_000), (31_999, 32_000), (200_000, 0), (0, 0)] {
+        let window = Window { context, output };
+        let refused = Policy::new(accepted().expected(), "gpt-5", window).err();
+        let reason = Refusal::Config("context or output tokens");
+        assert_eq!(refused, Some(reason.into()), "{context} {output}");
+    }
+}
+
+/// The start of what the tested build sends, copied from its requests.
+const ASKS: [&str; 3] = [
+    "You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\n\nDo not",
+    "Update the existing checkpoint in the conversation above into one consolidated summary.\n\nPreserve",
+    "The previous response did not fill in the required summary template. Do not call tools.",
+];
+
+#[test]
+fn a_summary_is_known_by_the_words_of_opencode_after_the_task() {
+    let agent = agent(Path::new("/usr/bin/true"));
+    let other = Installed::labelled(Path::new("/usr/bin/true"), accepted().expected(), None);
+    let other = other.unwrap();
+    let said = |role: &str, text: &str| json!({"role":role,"content":text});
+    let system = said("system", "You are OpenCode.");
+    for ask in ASKS {
+        let quoted = format!("Explain this: {ask}");
+        let result = json!({"role":"tool","content":ask,"tool_call_id":"a"});
+        for (messages, expected) in [
+            (
+                vec![
+                    said("user", "task"),
+                    said("assistant", "ok"),
+                    said("user", ask),
+                ],
+                true,
+            ),
+            (vec![said("user", ask), said("user", ask)], true),
+            // The same words in a task, a result, an answer or a quotation.
+            (vec![said("user", ask)], false),
+            (vec![said("user", ask), said("assistant", "ok")], false),
+            (vec![said("user", "task"), said("assistant", ask)], false),
+            (vec![said("user", "task"), result], false),
+            (vec![said("user", "task"), said("user", &quoted)], false),
+            // Everything after a summary starts again.
+            (
+                vec![
+                    said("user", "task"),
+                    said("user", ask),
+                    said("user", "next"),
+                ],
+                false,
+            ),
+            (vec![], false),
+        ] {
+            let messages: Vec<_> = [vec![system.clone()], messages].concat();
+            let body = json!({"messages":messages}).to_string();
+            assert_eq!(agent.summarizes(&body), Some(expected), "{body}");
+            assert_eq!(other.summarizes(&body), None);
+        }
+    }
 }
 
 #[test]
@@ -186,7 +266,7 @@ fn opencode_needs_the_tested_build() {
         Path::new("/usr/bin/true"),
         accepted().expected(),
         "gpt-5",
-        None,
+        WINDOW,
     )
     .err();
     let needs = Error::Sandbox("needs OpenCode 2.6.7 for Linux x86-64");

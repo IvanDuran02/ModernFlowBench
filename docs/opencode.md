@@ -14,7 +14,7 @@ OpenCode runs once per trial as `opencode run --standalone --format json --title
 | --- | --- | --- | --- |
 | Instructions | `AGENTS.md` of the project, otherwise its `CLAUDE.md`. Also those in subfolders and in the home folder | The same files | No. The first requests were identical, except that a linked `AGENTS.md` is named by its target |
 | Project settings, agents, commands, plugins, skills | Off, and refused in an arm | [Loaded](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/config.mdx) | Yes, so nothing is left out silently |
-| Compaction | Off | [On](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/compaction.mdx) | **Yes, in long tasks.** Where a session would be summarized and go on, a trial fails at the limit of the model or of a request ([#102](https://github.com/IvanDuran02/ModernFlowBench/issues/102)) |
+| Compaction | [On](#long-tasks), but never ahead of time in the background. `keep` and `buffer` are what this version does by itself | [On](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/compaction.mdx), also in the background | Hardly. In the background it asks for a summary before it needs one, and may never use it. That would cost a call |
 | Tools | `read`, `glob`, `grep`, `shell` and `edit` with `write`, or `patch` for [GPT-5 and later](#model-and-effort) | [Also](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/tools.mdx) web, questions, subagents, skills and MCP | Yes. The sandbox has no network and nobody can answer |
 | Permissions | These tools may do everything, also outside the project | [Some actions ask first](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/permissions.mdx) | Only where somebody would say no. The sandbox is the limit |
 | Title of the session | Fixed | A second request to the model writes it | No, and it saves a call |
@@ -35,6 +35,17 @@ A plan cannot hold every name, so its `model_id` is a label. `harness::model_id`
 The name also decides the tools and the field for the token limit, without regard to capitals, as in OpenCode. A name with `gpt-` gets `patch`, unless it has `oss` or `gpt-4`. A name with `deepseek` gets `max_tokens` instead of `max_completion_tokens`.
 
 The effort of the plan is in every request as `reasoning_effort`. If it is `null`, none is set and the provider decides. OpenCode adds no effort of its own then, and a request that has one is refused.
+
+## Long tasks
+
+Once the conversation fills most of the model's window, OpenCode asks the model for a summary and goes on with that and the latest text. It starts when 15% of the window is left, but never with less than 16,000 tokens. The size of the window is `context_tokens` in the [agent file](commands.md#the-agent-file-agent-preset-1). A wrong number there starts this too late or too often, and in a window below about 32,000 tokens it can happen every few steps.
+
+- **A summary is a call like any other.** It counts toward the cap on calls and runs against the deadline. The coordinator records it before it leaves. It uses the same model and effort.
+- **With little room left, OpenCode asks for a shorter answer,** and for a summary without offering tools. The coordinator allows any output limit from 1 up to the approved one and passes on what was asked for.
+- **A summary without the required headings** gets a second try. If that fails too, OpenCode exits with 1. The trial ends as `exited` with the detail “no answer after a summary of the conversation”, which counts as a failure of the arm.
+- **The number of summaries** is in the [report](report.md#fields-of-private-report-2) as `summary_calls`. OpenCode does not report them, so the coordinator recognizes the fixed words with which version 2.6.7 asks. The first message of a request is the task and never counts, whatever it says.
+
+One step can still add so much that the next request no longer fits. OpenCode only learns that from an error of the provider, and nobody knows whether such a call was paid. So the run stops, in the same way in every arm, and `bench run` says that the provider does not accept the request. Compare `context_tokens` with the provider's page about the model. A smaller number leaves more room, but needs a new plan. Going on after such an error is [#235](https://github.com/IvanDuran02/ModernFlowBench/issues/235).
 
 ## Answer and calls
 

@@ -693,6 +693,11 @@ impl Draft {
     pub fn excluded(&self) -> &[Exclusion] {
         &self.excluded
     }
+    /// Every task × arm × repetition exactly once, in dispatch order.
+    #[must_use]
+    pub fn schedule(&self) -> &[Cell] {
+        &self.schedule
+    }
     /// What each arm starts with. A worker that cannot use one of them must
     /// not get this plan.
     pub fn starts(&self) -> impl Iterator<Item = &Start> {
@@ -735,7 +740,7 @@ impl Locked {
     /// Every task × arm × repetition exactly once, in dispatch order.
     #[must_use]
     pub fn schedule(&self) -> &[Cell] {
-        &self.draft.schedule
+        self.draft.schedule()
     }
     #[must_use]
     pub fn start(&self, arm: &str) -> Option<&Start> {

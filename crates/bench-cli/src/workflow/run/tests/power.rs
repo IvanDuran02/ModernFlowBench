@@ -117,6 +117,7 @@ fn a_power_loss_neither_forgets_nor_repeats_a_call() {
         provider: &mut provider,
         cancel: &AtomicBool::new(false),
         tell: &mut tell,
+        stop_after: None,
     };
     let ran = run_with(&place, Path::new(text("state")), &id, how, hands);
     let ran = match ran {

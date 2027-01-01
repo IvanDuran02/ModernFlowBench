@@ -593,7 +593,8 @@ both commands end with `unsupported` and send nothing.
 
 `run` starts a locked plan. There is one run per plan, with the same 32 digits.
 A second `run` launches nothing and says how far the first one is. `resume`
-goes on with an open run. `--config`, `--out`, `--max-workers`,
+goes on with an open run. Both can [stop after a chosen
+place](#stop-after-a-chosen-place). `--config`, `--out`, `--max-workers`,
 `--max-spend-usd-micros` and `--close` are refused for now.
 
 1. The command compares the agent, its settings and every tool of the project
@@ -622,8 +623,9 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
 5. The verifier has to agree with the examples of the suite again. This happens
    once in each command and again after an hour or more of waiting. The screen
    says how long it took.
-6. The agents get their tasks one after another, in the order of the plan. Each
-   finished run is graded before the next one starts, so that a changed tool or
+6. The agents get their tasks one after another, in the order of the plan. When
+   one has ended, the screen says how long it took and how many calls it made,
+   but not whether its work is good. Each finished run is graded before the next one starts, so that a changed tool or
    a full disk shows early. Before each grade the tools are compared with those
    of `bench prepare`, and afterwards once more before it is saved. If one is
    different, nothing is graded or launched, and the command names it. Put the
@@ -635,6 +637,35 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
    processors. No result is graded more than three times, and this limit is the
    same for every arm.
 8. After the last grade the run is closed. A closed run never changes.
+
+### Stop after a chosen place
+
+```sh
+bench run --plan plan_0123456789abcdef0123456789abcdef --stop-after 1
+bench resume --run run_0123456789abcdef0123456789abcdef --stop-after 1
+```
+
+With `--stop-after N` a command uses only the places 1 to N of the plan. As soon
+as all of them are graded, it stops with code 3 and `incomplete`. Nothing is sent
+for the next place. The run stays open, and `bench report` can show it.
+
+- **The question names only the runs, calls and time up to place N,** so a yes to
+  it covers no later place. Going on with a higher N or without the option asks
+  again, unless you have already allowed that for this run.
+- **N counts from the start of the plan,** not from this command. So you can repeat
+  the same command after Ctrl+C, a crash or a lost answer, and it still uses no
+  place after N. A second attempt after a limit of the provider belongs to its
+  place, so place N can have one too, and the question counts it.
+- If place N already has its grade, the command asks nothing, needs no key and
+  says so. If only the grade is missing, it makes that one.
+- Results that other programs got in the way of are graded again only after the
+  last place of the plan.
+- With N as high as the number of places, or higher, the option changes nothing.
+
+`bench plan` shows which task and which arm come first. The order is random, and
+each new plan has its own.
+
+### While it runs
 
 **Do not update the system or its tools before the run is closed.** A run
 compares every arm with the same tools, and the repeated grades come last. Also
@@ -745,7 +776,7 @@ The program never reads it.
 | 2 | `approval_required`, `config`, `busy`, `missing_dependency`, `invalid_artifact`, `unsupported`, `usage` | This command started nothing. The message names the next step. |
 | 3 | `provider` | The provider does not go on for now, two agents in a row did not get their last answer, one came from another model or was paid outside the subscription, or the sign-in does not fit. The run is open. |
 | 3 | `cancelled` | Ctrl+C. The run is open. |
-| 3 | `incomplete`, `busy`, `approval_required`, `missing_dependency` | The run is open, or it is closed and not every place has a usable grade. |
+| 3 | `incomplete`, `busy`, `approval_required`, `missing_dependency` | The run is open, also after `--stop-after`, or it is closed and not every place has a usable grade. |
 | 4 | `internal` | The run, the plan or the record of calls is damaged or cannot be written. |
 
 A command that may have sent something never ends with 2. JSON output follows

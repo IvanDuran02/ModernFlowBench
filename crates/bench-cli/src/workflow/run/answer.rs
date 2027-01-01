@@ -131,6 +131,11 @@ pub fn halted(halt: &Halt) -> Answer {
             INCOMPLETE,
             "This plan already has a run, and it is still open. This command has started nothing.",
         ),
+        Halt::Enough => (
+            3,
+            INCOMPLETE,
+            "Stopped where --stop-after says. Every agent so far has its grade, and nothing was sent for the next one.",
+        ),
         Halt::Busy => (
             3,
             "busy",
@@ -334,6 +339,18 @@ pub fn event(event: &Event, now_ms: i64) -> String {
             };
             format!("Run {place} of {of}{again} …")
         }
+        Event::Ended { seconds, calls } => {
+            let calls = calls.map(|calls| match calls {
+                1 => "1 call".into(),
+                _ => format!("{calls} calls"),
+            });
+            let known: Vec<_> = seconds.map(time).into_iter().chain(calls).collect();
+            let after = match known.is_empty() {
+                true => String::new(),
+                false => format!(" after {}", known.join(" and ")),
+            };
+            format!("The agent has ended{after}. Grading …")
+        }
         Event::Graded(places) => format!("{places} graded."),
         Event::Room(pool) => format!("Waiting for free {} …", named(*pool)),
         Event::Repeats => "Some results are graded again, because other programs got in the way.".into(),
@@ -366,6 +383,7 @@ mod tests {
     fn a_command_that_may_have_sent_something_never_says_2() {
         let halts = [
             Halt::Open,
+            Halt::Enough,
             Halt::Busy,
             Halt::Cancelled,
             Halt::Provider("text".into()),
@@ -417,6 +435,16 @@ mod tests {
     fn progress_shows_counts_and_harmless_lines() {
         let text = |step| event(&step, 1000);
         assert_eq!(text(Event::Graded(4)), "4 graded.");
+        let ended = |seconds, calls| text(Event::Ended { seconds, calls });
+        assert_eq!(
+            ended(Some(84), Some(9)),
+            "The agent has ended after 84 s and 9 calls. Grading …"
+        );
+        assert_eq!(
+            ended(None, Some(1)),
+            "The agent has ended after 1 call. Grading …"
+        );
+        assert_eq!(ended(None, None), "The agent has ended. Grading …");
         // Also true if nobody asks for a key in the end.
         assert!(text(Event::Key).starts_with("Type your key only when you are asked for it."));
         let again = |again| Event::Launch {

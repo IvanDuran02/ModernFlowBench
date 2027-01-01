@@ -142,7 +142,8 @@ fn a_yes_locks_the_plan_on_the_screen_and_allows_nothing() {
         seen = screen.to_owned();
         true
     });
-    let program = desk.program();
+    let (plan, launch) = stages::launch(desk.lab.state(), &id.unwrap()).unwrap();
+    let (first, program) = (&plan.schedule()[0], desk.program());
     let expected = format!(
         "Suite      suite_{}
 Tasks      free_tenth
@@ -163,6 +164,7 @@ Provider   \"Example Provider\", account personal
            You declare this as a subscription. It can still cost extra, for example
            when the included usage is used up.
 Runs       6, which is 2 tasks in 3 arms, once each
+           The first one is {} in the arm {}.
            and up to 6 more if a limit of the provider ends one
 Each run   15 min, 40 calls, 2048 MiB memory, 1024 processes, 200% of a core
            plus up to 10 min if it waits for the provider, so 25 min at most
@@ -174,11 +176,12 @@ At most    480 calls to the model in 5 h, plus the checks of each result
 Keeps      This plan in private state.
 Now        Nothing was sent, and no agent has started. bench run asks again before that.",
         &*desk.selection.suite,
-        program.display()
+        program.display(),
+        first.task_id,
+        first.arm_id
     );
     assert_eq!(seen, expected);
 
-    let (plan, launch) = stages::launch(desk.lab.state(), &id.unwrap()).unwrap();
     assert_eq!(launch.agent.model, "example/Model-1.5");
     assert_eq!(plan.schedule().len(), 6);
     let route = plan.subscription().unwrap();

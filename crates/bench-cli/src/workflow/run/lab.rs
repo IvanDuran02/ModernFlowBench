@@ -99,7 +99,7 @@ fn a_locked_plan_runs_stops_and_resumes_in_the_real_sandbox() {
     let plan = var("BENCH_TEST_PLAN").unwrap();
     let id = plan.strip_prefix("plan_").unwrap().to_owned();
     let id: Namespace = id.try_into().unwrap();
-    let go = |how, cancel: &AtomicBool, provider: &mut dyn Provider, person: bool| {
+    let go = |how, cancel: &AtomicBool, provider: &mut dyn Provider, person, stop_after| {
         let mut ask = |screen: &str| {
             println!("{screen}");
             true
@@ -111,10 +111,11 @@ fn a_locked_plan_runs_stops_and_resumes_in_the_real_sandbox() {
             told.push(line);
         };
         let hands = Hands {
-            ask: person.then_some(&mut ask as Ask),
+            ask: bool::then_some(person, &mut ask as Ask),
             provider,
             cancel,
             tell: &mut tell,
+            stop_after,
         };
         let shown = run(&state, &id, how, hands).unwrap();
         println!("{:?} {:?} {:?}", shown.code, shown.halt, shown.progress);
@@ -129,28 +130,40 @@ fn a_locked_plan_runs_stops_and_resumes_in_the_real_sandbox() {
         answered: 0,
         stop: (5, &cancel),
     };
-    let (shown, _, places) = go(How::First, &cancel, &mut script, true);
+    let (shown, _, places) = go(How::First, &cancel, &mut script, true, None);
     assert_eq!((shown.code, shown.halt), (None, Some(Halt::Cancelled)));
     assert_eq!((shown.places, script.answered), (6, 5));
     assert_eq!(places, (3, 2));
 
-    // Nobody has to agree again, and nothing runs twice.
+    // A command that ends after the fourth place sends nothing for the fifth,
+    // also when somebody repeats it.
     let provider = Go::new();
     provider.chat(&[json!({ "command": command() })]);
     let mut connection = provider.connection(Some(&planted()));
-    let (shown, told, places) = go(How::Again, &provider.stop, &mut connection, false);
+    for (person, chats) in [(true, 2), (false, 0)] {
+        let (shown, _, places) = go(How::Again, &provider.stop, &mut connection, person, Some(4));
+        assert_eq!((shown.code, shown.halt), (None, Some(Halt::Enough)));
+        assert_eq!(places, (4, 4));
+        let sent = provider.sent();
+        assert_eq!(sent.iter().filter(|kind| *kind == "chat").count(), chats);
+        assert_eq!(sent.is_empty(), chats == 0);
+    }
+
+    // Nobody has to agree to the whole plan again, and nothing runs twice.
+    provider.chat(&[json!({ "command": command() })]);
+    let (shown, told, places) = go(How::Again, &provider.stop, &mut connection, false, None);
     // One place has no verdict, so the evaluation stays incomplete.
     assert_eq!((shown.code, shown.halt), (Some(3), None));
     assert_eq!(places, (6, 6));
     let sent = provider.sent();
-    assert_eq!(sent.iter().filter(|kind| *kind == "chat").count(), 6);
+    assert_eq!(sent.iter().filter(|kind| *kind == "chat").count(), 4);
     let launched: Vec<_> = told
         .iter()
         .filter(|line| line.starts_with("Run "))
         .collect();
-    assert_eq!(launched, ["Run 4 of 6 …", "Run 5 of 6 …", "Run 6 of 6 …"]);
+    assert_eq!(launched, ["Run 5 of 6 …", "Run 6 of 6 …"]);
 
-    let (shown, told, _) = go(How::Again, &provider.stop, &mut connection, false);
+    let (shown, told, _) = go(How::Again, &provider.stop, &mut connection, false, None);
     assert_eq!((shown.code, told.len()), (Some(3), 0));
     assert!(provider.sent().is_empty());
 }

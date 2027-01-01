@@ -30,8 +30,8 @@ Usage: bench [--ci] [--format text|json] demo --fixture inventory-v1 [--out DIR]
        bench [--ci] [--format text|json] suite freeze --validation ID [--validation ID ...]
        bench [--ci] [--format text|json] plan --suite ID --agent FILE --setup FILE
              [--profiles LIST] [--repetitions N] [--timeout-seconds N]
-       bench [--ci] [--format text|json] run --plan ID
-       bench [--ci] [--format text|json] resume --run RUN_ID
+       bench [--ci] [--format text|json] run --plan ID [--stop-after N]
+       bench [--ci] [--format text|json] resume --run RUN_ID [--stop-after N]
        bench [--ci] [--format text|json] report --run RUN_ID [--treatment ARM]
 
   Git defaults to HEAD. Plain folders require --working-tree (includes ignored files).
@@ -56,6 +56,7 @@ Usage: bench [--ci] [--format text|json] demo --fixture inventory-v1 [--out DIR]
   --plan         Start the runs of a locked plan, after asking once. Not available yet
   --run RUN_ID   For resume, go on with an open run. Not available yet
                  For report, read the grades of a saved run and export a new private report
+  --stop-after N For run and resume, end when the runs 1 to N of the plan are graded
   --treatment    Compare a planned arm with ordinary (defaults to the primary arm)
   --help         Show usage
   --version      Show the CLI version

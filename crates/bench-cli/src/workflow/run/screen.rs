@@ -28,10 +28,12 @@ fn waits(seconds: u64, longest: u64) -> Option<String> {
     (longest > seconds).then_some(text)
 }
 
-pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
+/// With `last`, a yes covers only the places up to this one.
+pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String], last: Option<usize>) -> String {
     let (agent, route) = (&job.agent, &job.agent.subscription);
     let places = job.plan.schedule().len() as u64;
-    let attempts = places * (1 + agent.max_retries);
+    let count = last.map_or(places, |last| last as u64);
+    let attempts = count * (1 + agent.max_retries);
     let (seconds, calls) = (job.plan.timeout_seconds(), agent.calls_per_attempt);
     let longest = job.plan.longest_seconds();
     let mut lines = Vec::new();
@@ -81,16 +83,22 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
     text.push("It can also read the UUIDs of these file systems. They have no name in them,");
     text.push("but they identify this computer across runs.");
     entry("Also seen", &text);
+    let which = match (last, count) {
+        (None, _) => format!("{places}, each"),
+        (_, 1) => format!("only the first of {places},"),
+        _ => format!("only the first {count} of {places}, each"),
+    };
     let runs = exact(seconds);
-    let runs = format!("{places}, each for up to {runs} and {calls} calls to the model");
-    let more = attempts - places;
+    let runs = format!("{which} for up to {runs} and {calls} calls to the model");
+    let more = attempts - count;
     let more = format!("and up to {more} more if a limit of the provider ends one");
     let mut runs = vec![runs.as_str()];
-    if attempts > places {
+    if attempts > count {
         runs.push(&more);
     }
     let waits = waits(seconds, longest);
     runs.extend(waits.as_deref());
+    runs.extend(last.map(|_| "Then this command stops. Your yes covers no other run."));
     entry("Runs", &runs);
     let row = format!(
         "If a reply breaks off, the same request is sent again, at most {} in",
@@ -102,15 +110,21 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
         often(MAX_BROKEN_REPLIES - 1)
     );
     entry("Repeats", &[&row, &all, "use up allowance or cost extra."]);
+    let then = match count {
+        1 => "no other try.",
+        _ => "no other try and the next agent starts, but two in a row stop the command.",
+    };
     entry(
         "Lost",
         &[
             "If the last answer of the provider to an agent never arrives, its place gets",
-            "no other try and the next agent starts, but two in a row stop the command.",
+            then,
         ],
     );
-    let most =
-        format!("after the last run. No result is graded more than {MOST} times, for any arm.");
+    let end = last.map_or("", |_| " of the plan");
+    let most = format!(
+        "after the last run{end}. No result is graded more than {MOST} times, for any arm."
+    );
     entry(
         "Grades",
         &[

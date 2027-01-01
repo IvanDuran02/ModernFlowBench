@@ -59,7 +59,7 @@ How an attempt then ends:
 | Time over after a wait of at most 10 minutes | `timeout` | `fail/task_timeout`, because it had its full time |
 | Time over after a longer wait | `timeout` | `invalid/infra`, without a repeat |
 | A pause that would reach the last possible deadline, which is the start + `timeout_seconds` + 10 minutes | `interrupted` with `provider_limit` | `invalid/infra`, with the one repeat of the plan |
-| The first try to connect still goes on when the time is over. Nobody can tell a missing connection from one that was about to be there | `timeout`. The `detail` is “The time ran out before there was a connection to the provider.” | `fail/task_timeout`. [`bench run` stops](commands.md#run-the-comparison) after it |
+| The first try to connect still goes on when the time is over. Nobody can tell a missing connection from one that was about to be there | `timeout`. The `detail` is “The time ran out before there was a connection to the provider.” | `fail/task_timeout`. For [`bench run`](commands.md#run-the-comparison) it counts as a lost answer, and two in a row stop it |
 | The same, but an earlier try of this outage has failed on its own | It goes on, because everything since the start of that try counts | Never a loss. After 10 minutes of waiting `invalid/infra` |
 
 - **One deadline for everything.** An answer, the files, the [proof of a slow model](#a-reply-that-comes-too-late), the time in which a request may leave and the checks that were still running all use the moved one. Sandbox, lease and approval don't move. From the start they last for the longest possible attempt and the usual minute.

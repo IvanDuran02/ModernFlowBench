@@ -620,6 +620,19 @@ compares every arm with the same tools, and the repeated grades come last. Also
 keep other programs quiet, above all containers and builds. If a tool stays
 changed, `bench report` still shows every saved result.
 
+**Keep the computer awake.** A sleep can cost an agent its run, and a whole
+comparison takes hours. `bench` does nothing about that by itself. With systemd
+you can start it like this, and Ctrl+C and the exit code work as before:
+
+```sh
+systemd-inhibit --what=idle:sleep:handle-lid-switch bench run --plan plan_0123456789abcdef0123456789abcdef
+```
+
+With OpenCode Go, one line for each limit of the subscription says how much of it
+is used: after the sign-in, before each launch and at the end. These numbers come
+from the [usage page](remote.md#what-an-answer-means) and only inform you. If one
+is missing or strange, the line says that it is not known, and the run goes on.
+
 While a run is open, both commands show counts and never a grade. Otherwise
 somebody could stop because of a result. A place counts as graded after its
 first grade, also if it gets another one later. Before they ask for a key, and
@@ -650,22 +663,28 @@ If the allowance is used up, the command stops with what the provider said.
 `resume` goes on once the connection reports that calls are possible again. An
 attempt that a limit ended is repeated once if the plan allows it.
 
-If a run of the agent ends because an answer of the provider did not arrive, the
-command stops after its grade. That is every `unsettled` end, every end after a
-minute without a connection, and every end with a connection that is still
-missing when the time runs out. Otherwise a bad connection would use up one
-place after the other. In rare cases this also stops a run whose connection is
-fine: if an earlier call of the same attempt had to wait and the time runs out
-right before the next one leaves. This place counts as used and gets no verdict.
-If the agent was already done, its work still gets one, but the command stops all
-the same. `resume` goes on with the next one. Results that are due to be
+**If the last answer of the provider to an agent does not arrive**, the command
+says so and goes on with the next agent. The place counts as used and gets
+neither a verdict nor another try, and `bench report` counts these places for
+each arm. **After two such ends in a row the command stops**, because a bad
+connection would use up one place after the other. `resume` goes on with the next
+place and counts from zero. If it stops soon as well, try again later. Results
+that are due to be
 [graded again](grading.md#grading-again-after-other-programs) wait for that too.
-If that stops right away as well, try again later. If the time runs out during a
-call, the command goes on only if the complete reply still comes in the next 20
-seconds at most, or if the model was
-[provably still writing](trials.md#a-reply-that-comes-too-late). Then it was too
-slow, and the place counts as lost. A limit of the provider is no such end, and
-neither is Ctrl+C.
+
+- **It counts** if an attempt ends as `unsettled`, after a minute without a
+  connection, or if its last call never left when the time ran out.
+- **It counts as well** if the agent was already done and nobody knows what
+  became of its last call, for example because the model was slow. Its work still
+  gets a verdict.
+- **Any other end sets the count back to zero**, also a limit of the provider,
+  Ctrl+C and a model that was too slow. If the time runs out during a call, that
+  is certain only if the complete reply still comes in the next 20 seconds at
+  most, or if the model was
+  [provably still writing](trials.md#a-reply-that-comes-too-late).
+- **A crash changes nothing**, and neither does a stop for another reason. The
+  count comes from the saved attempts, so `resume` still knows of a lost answer
+  right before it.
 
 Some answers mean that the next call would most likely end in the same way, for
 example an [unknown form](remote.md#what-an-answer-means) or a refused key. The
@@ -699,7 +718,7 @@ The program never reads it.
 | 0 | `ok` | Every run has ended and is graded. |
 | 1 | `regression` | The same, but there is a new regression and the plan forbids them. |
 | 2 | `approval_required`, `config`, `busy`, `missing_dependency`, `invalid_artifact`, `unsupported`, `usage` | This command started nothing. The message names the next step. |
-| 3 | `provider` | The provider does not go on for now, an answer did not arrive, it came from another model or was paid outside the subscription, or the sign-in does not fit. The run is open. |
+| 3 | `provider` | The provider does not go on for now, two agents in a row did not get their last answer, one came from another model or was paid outside the subscription, or the sign-in does not fit. The run is open. |
 | 3 | `cancelled` | Ctrl+C. The run is open. |
 | 3 | `incomplete`, `busy`, `approval_required`, `missing_dependency` | The run is open, or it is closed and not every place has a usable grade. |
 | 4 | `internal` | The run, the plan or the record of calls is damaged or cannot be written. |

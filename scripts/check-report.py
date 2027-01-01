@@ -121,6 +121,13 @@ def returned(evidence, back):
     return given, evidence["end"] == "timeout" and wait != given
 
 
+def unanswered(evidence):
+    # It has no verdict because an answer of the provider did not arrive.
+    missing = evidence["calls"][-1:] and evidence["calls"][-1]["outcome"] == "unsent"
+    alone = evidence["duration_ms"] is not None and evidence["provider_limit"] is None
+    return evidence["end"] == "unsettled" or bool(evidence["end"] == "interrupted" and alone and missing)
+
+
 def used(rows, back):
     # Everything that one arm asked for, from the raw records of its attempts.
     raw = [record for row in rows for record in row["raw"]]
@@ -129,6 +136,7 @@ def used(rows, back):
     return dict(second_attempts=sum(record["retry_of"] is not None for record in raw),
                 waiting_ms=total([record["allowance_wait_ms"] for record in raw]), quota_units=allowance(calls),
                 returned_ms=total([ms for ms, _ in given]), excused_timeouts=sum(excused for _, excused in given),
+                unanswered=sum(map(unanswered, raw)),
                 summary_calls=summaries(calls), **tokens(calls), **answers(calls))
 
 
@@ -200,6 +208,7 @@ def schedule(plan, run, grades, sealed, key, agent=None, back=0):
                     assert (grade["outcome"]["reason"] == "infra") == excused
                 shown["provider"] = dict(elapsed=elapsed_time([evidence]), gap_ms=evidence["gap_ms"],
                                          returned_ms=given, excused_timeout=excused,
+                                         unanswered=unanswered(evidence),
                                          waiting_ms=evidence["allowance_wait_ms"], limit=evidence["provider_limit"],
                                          quota_units=allowance(evidence["calls"]),
                                          summary_calls=summaries(evidence["calls"]), **answers(evidence["calls"]))
@@ -415,7 +424,8 @@ def check(folder, run, grades, plan, agent=None, wait=None):
                        lambda p: p["attempts"][0]["provider"].pop("quota_units"),
                        lambda p: p["attempts"][0]["provider"].pop("summary_calls"),
                        lambda p: p["attempts"][0]["provider"].pop("returned_ms"),
-                       lambda p: p["attempts"][0]["provider"].pop("excused_timeout")]:
+                       lambda p: p["attempts"][0]["provider"].pop("excused_timeout"),
+                       lambda p: p["attempts"][0]["provider"].pop("unanswered")]:
             wrong = deepcopy(report)
             change(wrong["places"][0])
             assert not reader.is_valid(wrong)

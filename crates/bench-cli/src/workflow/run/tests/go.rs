@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use crate::remote::tests::{
-    connection::{Go, offline, page, paid, status, told},
+    connection::{Go, filled, offline, page, paid, status, told},
     planted,
 };
 
@@ -82,7 +82,7 @@ fn found(dir: &Path, text: &str) -> Vec<PathBuf> {
 }
 
 #[test]
-fn one_key_and_one_look_per_launch_carry_a_whole_run() {
+fn one_key_and_a_look_around_each_launch_carry_a_whole_run() {
     let Some(bench) = bench() else { return };
     let go = Go::new();
     let (shown, visit) = visit(&bench, &go, How::First);
@@ -91,15 +91,56 @@ fn one_key_and_one_look_per_launch_carry_a_whole_run() {
     assert_eq!((visit.asked.len(), go.asked.get()), (1, 1));
     assert!(visit.asked[0].contains("asks for your API key"));
     // At the start and right after the yes.
-    assert_eq!(visit.events()[..3], ["key", "key", "controls"]);
+    let unknown = |name| format!("The {name} limit of OpenCode Go: not known how much is used.");
+    let unknown = ["5-hour", "weekly", "monthly"].map(unknown).join("\n");
+    let events = visit.events();
+    assert_eq!(events[..4], ["key", "key", &unknown, "controls"]);
+    // Nobody has to know how much is used.
+    assert_eq!(events.iter().filter(|line| **line == unknown).count(), 8);
     let mut expected = vec!["usage"];
     expected.extend(["usage", "chat"].repeat(6));
+    expected.push("usage");
     assert_eq!(go.sent(), expected);
     let lines: String = (1..=6)
         .map(|place| format!("{place} Calls: 1 answered\n"))
         .collect();
     assert_eq!(kept(&bench), lines);
     assert_eq!(found(bench.state(), &planted()), Vec::<PathBuf>::new());
+}
+
+/// A person can see what each run has used.
+#[test]
+fn the_used_part_of_the_allowance_is_shown_before_each_launch_and_at_the_end() {
+    let Some(bench) = bench() else { return };
+    let go = Go::new();
+    // The sign-in, two launches and then a limit, which ends the command.
+    let over = page(["ok", "rate-limited", "ok"]);
+    let looks = [3, 4, 6].map(|used| filled([json!(used), json!(50), json!(70)]));
+    go.usage(
+        &[
+            &looks[..],
+            &[over, filled([json!(0), json!(100), json!(71)])],
+        ]
+        .concat(),
+    );
+    let (shown, visit) = visit(&bench, &go, How::First);
+    assert!(text(&shown).contains("used up"));
+    let lines = |used: [u64; 3]| {
+        let [hours, week, month] = used;
+        format!(
+            "The 5-hour limit of OpenCode Go: {hours} % used.\n\
+             The weekly limit of OpenCode Go: {week} % used.\n\
+             The monthly limit of OpenCode Go: {month} % used."
+        )
+    };
+    let [first, second] = [turn(1), turn(2)];
+    let mut expected = vec!["key".to_owned(), "key".into(), lines([3, 50, 70])];
+    expected.extend(["controls".into(), "checked".into(), lines([4, 50, 70])]);
+    expected.extend(first);
+    expected.push(lines([6, 50, 70]));
+    expected.extend(second);
+    expected.push(lines([0, 100, 71]));
+    assert_eq!(visit.events(), expected);
 }
 
 #[test]
@@ -317,7 +358,7 @@ fn a_broken_reply_of_go_is_asked_for_again_in_the_same_place() {
 }
 
 /// It writes twice a second. Later the provider may only say that it is there.
-fn too_slow(later: Option<&str>, window: &str) -> Option<(Bench, Go, Shown)> {
+fn too_slow(later: Option<&str>, window: &str) -> Option<(Bench, Go, Shown, Visit)> {
     let word = json!({"choices":[{"delta":{"content":"word "}}]});
     let word = format!("data: {word}\n\n");
     let bench = planned(4, solve)?;
@@ -332,18 +373,20 @@ fn too_slow(later: Option<&str>, window: &str) -> Option<(Bench, Go, Shown)> {
     go.usage(&[open.clone(), open, page(["ok", window, "ok"])]);
     // This leaves about four seconds for the end of a late reply.
     OPENING_MS.set(16_000);
-    let (shown, _) = visit(&bench, &go, How::First);
-    Some((bench, go, shown))
+    let (shown, visit) = visit(&bench, &go, How::First);
+    Some((bench, go, shown, visit))
 }
 
 #[test]
 fn a_model_of_go_that_is_still_writing_loses_its_place() {
-    let Some((bench, go, shown)) = too_slow(None, "ok") else {
+    let Some((bench, go, shown, visit)) = too_slow(None, "ok") else {
         return;
     };
     assert_eq!((shown.halt, places(shown.progress)), (None, (6, 6)));
+    assert!(!visit.events().contains(&"lost".to_owned()));
     let mut expected = vec!["usage"];
     expected.extend(["usage", "chat"].repeat(6));
+    expected.push("usage");
     assert_eq!(go.sent(), expected);
     let why = "not complete in time, the model was still writing";
     assert!(kept(&bench).starts_with(&format!("1 Calls: 1 {why}\n2 Calls: 1 answered\n")));
@@ -368,22 +411,23 @@ fn a_model_of_go_that_is_still_writing_loses_its_place() {
 }
 
 #[test]
-fn a_model_of_go_that_only_seems_to_be_there_stops_the_run() {
+fn a_model_of_go_that_only_seems_to_be_there_counts_as_a_lost_answer() {
     for later in [": keep-alive\n\n", ""] {
-        let Some((bench, _, shown)) = too_slow(Some(later), "ok") else {
+        let Some((bench, _, shown, visit)) = too_slow(Some(later), "ok") else {
             return;
         };
-        assert_eq!(shown.halt, Some(Halt::Lost), "{later:?}");
-        assert_eq!(places(shown.progress), (1, 1));
+        assert_eq!((shown.halt, shown.code), (None, Some(3)), "{later:?}");
+        let lost = visit.events().iter().filter(|line| *line == "lost").count();
+        assert_eq!((places(shown.progress), lost), ((6, 6), 1));
         let why = "no complete reply until the wait was over";
-        assert_eq!(kept(&bench), format!("1 Calls: 1 {why}\n"));
+        assert!(kept(&bench).starts_with(&format!("1 Calls: 1 {why}\n2 Calls: 1 answered\n")));
     }
 }
 
 /// Its reply never got as far as the bill, so only the usage page can say it.
 #[test]
 fn a_used_up_allowance_stops_the_run_after_a_model_that_was_too_slow() {
-    let Some((_bench, go, shown)) = too_slow(None, "rate-limited") else {
+    let Some((_bench, go, shown, _)) = too_slow(None, "rate-limited") else {
         return;
     };
     assert!(text(&shown).contains("used up"), "{}", text(&shown));
@@ -410,40 +454,24 @@ fn a_missing_connection_before_a_launch_costs_no_place() {
     assert_eq!(chats(&go), 5);
 }
 
-/// The usage page can still be read, so it doesn't stop the next launch.
+/// It is missing for a minute, which is over after the first try of this test.
+/// Only this attempt is lost.
 #[test]
-fn a_missing_connection_during_an_attempt_stops_the_run() {
-    // It is missing for a minute, or for less when the time runs out.
-    for (seconds, since) in [(900, Some(59_500)), (3, None)] {
-        let Some(bench) = planned(seconds, solve) else {
-            return;
-        };
-        let go = Go::new();
-        go.chat(&[offline()]);
-        OFFLINE.set(since.map(|ms| boot_ms() - ms));
-        let (shown, visit) = visit(&bench, &go, How::First);
-        assert_eq!((shown.halt, shown.code), (Some(Halt::Lost), None));
-        assert_eq!(places(shown.progress), (1, 1));
-        assert_eq!(visit.events().last().unwrap(), "graded 1");
-        let why = "not sent, because there was no connection (curl 7)";
-        let tries = chats(&go);
-        // On a busy computer the time can also end right before another try.
-        let late = "1 Calls: 1 not sent, because the wait was over first\n";
-        let kept = kept(&bench);
-        let kept = match since {
-            Some(_) => &kept,
-            None => kept.strip_suffix(late).unwrap_or(&kept),
-        };
-        assert_eq!(kept, format!("1 Calls: {tries} {why}\n"));
-        if since.is_none() {
-            continue;
-        }
-
-        go.chat(&[paid("go")]);
-        let (shown, _) = self::visit(&bench, &go, How::Again);
-        assert_eq!((shown.halt, shown.code), (None, Some(3)));
-        assert_eq!((places(shown.progress), chats(&go)), ((6, 6), 5));
-    }
+fn a_missing_connection_during_an_attempt_costs_only_its_place() {
+    let Some(bench) = bench() else { return };
+    let go = Go::new();
+    go.chat(&[offline(), paid("go")]);
+    OFFLINE.set(Some(boot_ms() - 60_000));
+    let (shown, visit) = visit(&bench, &go, How::First);
+    assert_eq!((shown.halt, shown.code), (None, Some(3)));
+    assert_eq!(places(shown.progress), (6, 6));
+    let events = visit.events();
+    assert_eq!(events.iter().filter(|line| *line == "lost").count(), 1);
+    let kept = kept(&bench);
+    let why = "not sent, because there was no connection (curl 7)";
+    let first = format!("1 Calls: 1 {why}\n2 Calls: 1 answered\n");
+    assert!(kept.starts_with(&first), "{kept}");
+    assert_eq!(chats(&go), 6);
 }
 
 #[test]
@@ -465,7 +493,8 @@ fn ctrl_c_at_the_question_for_the_key_leaves_the_run_open() {
     go.stop.store(false, Ordering::Relaxed);
     let (shown, visit) = visit(&bench, &go, How::Again);
     assert_eq!((shown.halt, shown.code), (None, Some(0)));
-    assert_eq!(visit.events()[..2], ["key", "controls"]);
+    let events = visit.events();
+    assert_eq!([&events[0], &events[2]], ["key", "controls"]);
     // The yes still holds, but the key was kept nowhere.
     assert_eq!((visit.asked.len(), go.asked.get()), (0, 2));
 }

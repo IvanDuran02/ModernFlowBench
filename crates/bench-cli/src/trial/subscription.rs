@@ -484,7 +484,6 @@ impl Talk<'_> {
                 if let Some(end) = over
                     && (end.is_ok() || answered)
                 {
-                    self.timing.lost = !late;
                     return end.map(ControlFlow::Break);
                 }
                 // What the call has used stays open in each case. Only a proof

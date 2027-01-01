@@ -695,7 +695,7 @@ fn a_mistake_during_a_call_is_judged_when_the_call_has_ended() {
                     };
                     let trial = check((installed, 3, None), work, send, |_| (), &expected);
                     // Nobody knows whether the connection is still there.
-                    assert_eq!(trial.cut_off(), name == "no outcome", "{name}");
+                    assert_eq!(trial.cut_off(), Some(name == "no outcome"), "{name}");
                     if end == End::Interrupted {
                         assert_eq!(ended(&trial).1, harness::broken_exchange().1);
                     }

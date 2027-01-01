@@ -165,7 +165,7 @@ pub fn halted(halt: &Halt) -> Answer {
         Halt::Lost => (
             3,
             PROVIDER,
-            "An answer of the provider to the last run of the agent did not arrive. That can be the connection, the provider or a slow model. Its place counts as used, also if the agent was not done yet. bench resume goes on with the next one. If that stops right away as well, try again later.",
+            "Two agents in a row did not get their last answer from the provider. That can be the connection, the provider or a slow model. Both places count as used, also if an agent was not done yet. bench resume goes on with the next one and counts from the start. If that stops soon as well, try again later.",
         ),
         Halt::Stuck(_) => (
             3,
@@ -349,6 +349,11 @@ pub fn event(event: &Event, now_ms: i64) -> String {
             }
         }
         Event::Paid => "A call was paid by something other than the subscription. Look at the billing page of the provider.".into(),
+        Event::Lost => "The last answer of the provider to this agent did not arrive. If the next agent does not get its last one either, the command stops.".into(),
+        Event::Used(lines) => {
+            let lines: Vec<_> = lines.iter().map(|text| permission::line(text, 200)).collect();
+            lines.join("\n")
+        }
     }
 }
 

@@ -133,7 +133,10 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
                     assert_eq!(provider.0.len(), 1, "{name}");
                     let call = if complete { Accepted } else { Uncertain };
                     assert_eq!(outcomes(&trial), [call], "{name}");
-                    assert!(!runner.lost_a_reply(), "{name}");
+                    // The record does not say what became of the open call. Only
+                    // in a timeout it means that the model was too slow.
+                    let open = !complete && end != End::Timeout;
+                    assert_eq!(trial.cut_off(), Some(open), "{name}");
                     // The rest of the call was no time of the worker.
                     let ms = trial.report().duration_ms.unwrap();
                     let waited = waited as u64;
@@ -491,7 +494,7 @@ fn what_a_reply_says_after_the_answer_never_changes_the_verdict() {
         assert_eq!(evidence.provider_limit, None, "{name}");
         assert_eq!(evidence.allowance_wait_ms, Measure::known(0), "{name}");
         assert_eq!(trial.paid_outside(), name == "another bill", "{name}");
-        assert_eq!(runner.lost_a_reply(), lost, "{name}");
+        assert_eq!(trial.cut_off(), Some(lost), "{name}");
         let next = runner.turn().unwrap().unwrap();
         assert_eq!((next.cell, next.retry_of.is_some()), (1, false), "{name}");
         // The account says the same as without the answer.
@@ -575,7 +578,8 @@ fn ctrl_c_and_a_withdrawal_end_an_attempt_only_before_its_answer() {
         // Only the user can skip the bill.
         assert_eq!(left.unwrap().is_none(), cancels, "{name}");
         assert_eq!(outcomes(&trial), [Uncertain], "{name}");
-        assert_eq!(runner.lost_a_reply(), !before, "{name}");
+        let lost = !(cancels && before);
+        assert_eq!(trial.cut_off(), Some(lost), "{name}");
         let entry = &broker.journal(None).unwrap()[0];
         assert_eq!(entry.status, Status::Uncertain, "{name}");
         let grade = if before { "uncertain" } else { "verified" };

@@ -83,6 +83,10 @@ pub trait Provider: broker::Provider {
     /// no attempt is lost to a limit that is already known, or to a missing
     /// connection. Without this, each place would be used up as interrupted.
     fn ready(&mut self, broker: &Broker) -> Result<(), String>;
+    /// How much of the allowance is used, in lines for a person. They come from
+    /// the last look, or from a new one if it has to be `now`. No number, and
+    /// none that is missing, changes anything.
+    fn used(&mut self, now: bool) -> Vec<String>;
     /// What the server sent since the last question, in short words of this
     /// program. Asked after every attempt, for whoever has to find out later
     /// why one ended.
@@ -139,7 +143,7 @@ pub enum Halt {
     },
     /// A call was paid by something other than the subscription.
     Paid,
-    /// The last attempt ended because an answer did not arrive.
+    /// Two attempts in a row ended because an answer did not arrive.
     Lost,
     /// The connection sends nothing more. Only this command knows why.
     Stuck(String),
@@ -198,6 +202,10 @@ pub enum Event {
     Wait(Wait),
     /// A call was paid by something other than the subscription.
     Paid,
+    /// The last answer to this agent did not arrive, and the next one starts.
+    Lost,
+    /// How much of the allowance is used.
+    Used(Vec<String>),
 }
 
 pub struct Shown {
@@ -749,9 +757,9 @@ fn run_with(
         idle_ms: 0,
         failed: 0,
         barred: Barred::default(),
-        lost: false,
     };
     let halt = course.all().err();
+    course.show_used(true);
     let (mut shown, _) = status(run_id, &dir, &job.plan);
     if shown.code.is_none() {
         shown.halt = halt.or(shown.halt);
@@ -774,8 +782,6 @@ struct Course<'a> {
     idle_ms: i64,
     failed: usize,
     barred: Barred,
-    /// The last attempt ended because an answer did not arrive.
-    lost: bool,
 }
 
 impl<'a> Course<'a> {
@@ -879,6 +885,7 @@ impl<'a> Course<'a> {
         let to = &self.job.agent.subscription;
         let signed = self.provider.connect(self.broker, terms.route, to);
         signed.map_err(|text| self.refused(text))?;
+        self.show_used(false);
         let asked_ms = self.machine.now() - began;
         self.idle_ms += asked_ms;
         self.approve(terms)
@@ -1107,12 +1114,19 @@ impl<'a> Course<'a> {
         kept.map_err(|_| Halt::Storage)
     }
 
+    fn show_used(&mut self, now: bool) {
+        let lines = self.provider.used(now);
+        if !lines.is_empty() {
+            (self.tell)(Event::Used(lines));
+        }
+    }
+
     /// Why the last attempt was the last one of this command. It depends only
     /// on how attempts end, never on a grade or an arm.
     fn stop(&self) -> Option<Halt> {
         over(&self.job.plan, &self.barred)
             .or_else(|| self.provider.stopped().map(Halt::Stuck))
-            .or_else(|| self.lost.then_some(Halt::Lost))
+            .or_else(|| self.barred.lost_too_many().then_some(Halt::Lost))
     }
 
     /// Give the next task to an agent. `false` if every place was used.
@@ -1147,6 +1161,7 @@ impl<'a> Course<'a> {
         }
         let ready = self.provider.ready(self.broker);
         ready.map_err(|text| self.refused(text))?;
+        self.show_used(false);
         let place = turn.position();
         (self.tell)(Event::Launch {
             place,
@@ -1173,10 +1188,13 @@ impl<'a> Course<'a> {
             trial => trial?,
         };
         self.barred.add(&trial, &self.job.plan);
-        self.lost = trial.cut_off() || runner.lost_a_reply();
         if trial.paid_outside() {
             // The last place says it nowhere else.
             (self.tell)(Event::Paid);
+        }
+        let goes_on = self.stop().is_none() && place < self.job.plan.schedule().len();
+        if goes_on && trial.cut_off() == Some(true) {
+            (self.tell)(Event::Lost);
         }
         let report = trial.report();
         let worked = report.duration_ms.unwrap_or_default() as i64;

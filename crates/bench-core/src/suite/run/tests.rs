@@ -1993,7 +1993,10 @@ mod subscriptions {
                 let trial = record(outcomes);
                 assert_eq!(trial.is_ok(), allowed, "{end:?} {outcomes:?}");
                 if let Ok(trial) = trial {
-                    assert!(!trial.cut_off(), "{end:?} {outcomes:?}");
+                    // The attempt has a result, but what became of this call?
+                    let open = outcomes.last() == Some(&U);
+                    assert_eq!(trial.cut_off(), Some(open), "{end:?} {outcomes:?}");
+                    assert!(!trial.unanswered(), "{end:?} {outcomes:?}");
                 }
             }
         }
@@ -2015,36 +2018,55 @@ mod subscriptions {
         let plan = subscription_plan();
         let run = Run::new(&plan, setup_for_plan()).unwrap();
         let limit = Some(ProviderLimit::Allowance);
-        for (outcomes, end, limit, waited_ms, cut) in [
-            (&[A, U][..], End::Unsettled, None, 0, true),
-            (&[B, B, B], End::Unsettled, None, 9, true),
+        // Without an answer there is no verdict. A timeout has its own rule.
+        for (outcomes, end, limit, waited_ms, cut, lost) in [
+            (&[A, U][..], End::Unsettled, None, 0, true, true),
+            (&[B, B, B], End::Unsettled, None, 9, true, true),
             // There was no connection for too long, or when the time ran out.
-            (&[A, N], End::Interrupted, None, 9, true),
-            (&[A, N], End::Timeout, None, 9, true),
-            (&[N, N], End::Timeout, None, 9, true),
+            (&[A, N], End::Interrupted, None, 9, true, true),
+            (&[A, N], End::Timeout, None, 9, true, false),
+            (&[N, N], End::Timeout, None, 9, true, false),
             // The provider said that it does not go on for now.
-            (&[A, R], End::Interrupted, limit, 9, false),
-            (&[A, N], End::Interrupted, limit, 9, false),
-            (&[A, R], End::Timeout, None, 9, false),
-            // Something on this computer went wrong.
-            (&[A], End::Interrupted, None, 0, false),
-            (&[A, U], End::Interrupted, None, 0, false),
+            (&[A, R], End::Interrupted, limit, 9, false, false),
+            (&[A, N], End::Interrupted, limit, 9, false, false),
+            (&[A, R], End::Timeout, None, 9, false, false),
+            // Something on this computer went wrong, in one case after the
+            // worker had its answer, and during its last call.
+            (&[A], End::Interrupted, None, 0, false, false),
+            (&[A, U], End::Interrupted, None, 0, true, false),
             // The model was provably still at work, also after a connection
             // that had been missing for a while.
-            (&[A, U], End::Timeout, None, 0, false),
-            (&[N, U], End::Timeout, None, 9, false),
-            // The worker was too slow. Its last call had no time left to go.
-            (&[N, A], End::Timeout, None, 9, false),
-            (&[A, N], End::Timeout, None, 0, false),
+            (&[A, U], End::Timeout, None, 0, false, false),
+            (&[N, U], End::Timeout, None, 9, false, false),
+            (&[N, A], End::Timeout, None, 9, false, false),
+            // Its last call had no connection, or no time left to go.
+            (&[A, N], End::Timeout, None, 0, true, false),
             // It was up to the user or the worker.
-            (&[A, U], End::Cancelled, None, 0, false),
-            (&[A, N], End::Cancelled, None, 9, false),
-            (&[A, N], End::Exited, None, 9, false),
+            (&[A, U], End::Cancelled, None, 0, false, false),
+            (&[A, N], End::Cancelled, None, 9, false, false),
+            (&[A, N], End::Exited, None, 9, false, false),
         ] {
             let trial = with_calls(&plan, &run, outcomes, end, limit, waited_ms).unwrap();
             let row = format!("{outcomes:?} {end:?} {limit:?} {waited_ms}");
-            assert_eq!(trial.cut_off(), cut, "{row}");
+            assert_eq!(trial.cut_off(), Some(cut), "{row}");
+            assert_eq!(trial.unanswered(), lost, "{row}");
             assert!(!trial.paid_outside());
+        }
+        // Without its coordinator, or without its task, an attempt says nothing.
+        for (outcomes, end) in [
+            (&[A, U][..], End::Interrupted),
+            (&[A, N], End::Interrupted),
+            (&[], End::NotStarted),
+        ] {
+            let (mut r, mut p) = calls_of(&plan, outcomes, end, None, 0);
+            (r.duration_ms, r.paused_ms, r.oom_kills) = (None, None, None);
+            p.allowance_wait_ms = Measure::unknown(match end {
+                End::NotStarted => Missing::NotApplicable,
+                _ => Missing::Missing,
+            });
+            let trial = run.record_subscription(&plan, r, None, p).unwrap();
+            assert_eq!(trial.cut_off(), None, "{outcomes:?} {end:?}");
+            assert!(!trial.unanswered(), "{outcomes:?} {end:?}");
         }
     }
 

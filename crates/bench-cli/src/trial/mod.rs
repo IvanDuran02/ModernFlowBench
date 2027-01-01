@@ -260,8 +260,6 @@ pub struct Runner<'p> {
     #[cfg(test)]
     crash: Option<&'static str>,
     lock: DirectoryLock,
-    /// See [`Self::lost_a_reply`].
-    lost: std::cell::Cell<bool>,
 }
 
 impl<'p> Runner<'p> {
@@ -348,7 +346,6 @@ impl<'p> Runner<'p> {
         );
         Ok(Self {
             lock: lock.inspect_err(|_| journal::discard(dir))?,
-            lost: Default::default(),
             dir: dir.into(),
             plan,
             run,
@@ -409,7 +406,6 @@ impl<'p> Runner<'p> {
             #[cfg(test)]
             crash: None,
             lock,
-            lost: Default::default(),
         };
         // What an earlier coordinator left has to end and be recorded, even if
         // no other worker can start with the files of today.
@@ -524,15 +520,6 @@ impl<'p> Runner<'p> {
         Ok(found.ok_or(Refusal::Format("cell"))?)
     }
 
-    /// The last attempt has a result, but nobody knows how its last call ended,
-    /// or whether the connection was still there. The record alone cannot say
-    /// that, because a slow model leaves the same call open. It looks nearly the
-    /// same as well if the last call had no time left to go.
-    #[must_use]
-    pub fn lost_a_reply(&self) -> bool {
-        self.lost.get()
-    }
-
     /// Receipts of all attempts so far, in order.
     pub fn receipts(&self) -> Result<Vec<Receipt>> {
         journal::receipts(&self.database()?)
@@ -614,7 +601,6 @@ impl<'p> Runner<'p> {
         cancel: &AtomicBool,
         on_wait: &mut dyn FnMut(Wait),
     ) -> Result<Trial> {
-        self.lost.set(false);
         self.recover()?;
         self.plan.check_controls()?;
         clean(self.plan, &self.worker)?;
@@ -877,8 +863,6 @@ impl<'p> Runner<'p> {
         let approval = inference.as_deref().map(Inference::approval);
         let left_early = closed && talk.goes_on(approval, |watch| room.ended(watch));
         let mut timing = talk.timing;
-        // Something can still spoil this answer, but the call stays open.
-        self.lost.set(timing.lost && ended.is_ok());
         let recorder = talk.recorder;
         let watch = talk.watch;
         timing.wait_ms = watch.waited_ms();
@@ -1025,9 +1009,6 @@ impl<'p> Runner<'p> {
                 (report.end, report.detail) = (end, Some(detail));
             }
             Err((end, detail)) => (report.end, report.detail) = (end, Some(detail)),
-        }
-        if report.end == End::Timeout && timing.unconnected {
-            self.lost.set(true);
         }
         drop(project);
         let evidence = recorder.map(|recorder| recorder.finish(&report, &watch, stopped.scratch));

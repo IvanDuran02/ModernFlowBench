@@ -14,7 +14,7 @@ pub(crate) mod tests;
 
 pub use connection::Connection;
 pub use curl::{Ask, MAX_BODY, MAX_REPLY, MAX_STREAM, NotReady, Reason, Sender, Sent};
-pub use go::{Case, End, OpenCodeGo, Window};
+pub use go::{Case, End, OpenCodeGo, Used, Window};
 pub use key::{Key, NoKey};
 
 /// What one unit of the allowance is for the provider at this address. That is

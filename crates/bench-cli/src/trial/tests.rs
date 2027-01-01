@@ -1462,7 +1462,7 @@ fn an_older_plan_counts_an_early_answer_only_if_its_call_is_settled() {
         assert_eq!(trial.report().end, end);
         assert_eq!(trial.report().answer.is_some(), settled);
         assert_eq!(account.broker.calls(), Ok(1));
-        assert!(!runner.lost_a_reply());
+        assert_eq!(trial.cut_off(), None);
     }
 }
 

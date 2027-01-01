@@ -225,7 +225,7 @@ mod tests {
                 shown(None, Some(Halt::Lost)),
                 3,
                 json!(["resume"]),
-                "An answer of the provider",
+                "Two agents in a row",
             ),
             (
                 shown(None, Some(stuck)),

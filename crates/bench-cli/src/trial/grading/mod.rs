@@ -69,13 +69,29 @@ pub struct Barred {
     pub models: BTreeSet<String>,
     /// A call was paid by something other than the subscription.
     pub paid: bool,
+    /// So many attempts in a row ended without the last answer of the provider.
+    lost: usize,
 }
+
+/// A run stops at this many lost answers in a row. One alone says little about
+/// the next attempt.
+const LOST: usize = 2;
 
 impl Barred {
     pub(crate) fn add(&mut self, trial: &Trial, plan: &Locked) {
         let models = trial.other_models(plan).into_iter();
         self.models.extend(models.map(str::to_owned));
         self.paid |= trial.paid_outside();
+        match trial.cut_off() {
+            Some(true) => self.lost += 1,
+            Some(false) => self.lost = 0,
+            None => (),
+        }
+    }
+
+    /// The command has to stop, and another one can go on.
+    pub(crate) fn lost_too_many(&self) -> bool {
+        self.lost >= LOST
     }
 }
 
@@ -330,10 +346,15 @@ impl<'p> Grades<'p> {
         Ok(cell < self.plan.schedule().len())
     }
 
+    /// A command that stops for lost answers first grades the last attempt. So
+    /// whoever goes on after that grade knows of them, and the count starts again.
     pub fn barred(&self) -> Result<Barred> {
         let mut barred = Barred::default();
-        for receipt in self.receipts()? {
+        for (receipt, _, graded) in self.launched()? {
             barred.add(&self.trial(&receipt)?, self.plan);
+            if graded && barred.lost_too_many() {
+                barred.lost = 0;
+            }
         }
         Ok(barred)
     }

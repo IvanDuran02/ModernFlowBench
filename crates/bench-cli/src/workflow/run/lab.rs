@@ -84,6 +84,9 @@ impl Provider for Script<'_> {
     fn ready(&mut self, _: &Broker) -> Result<(), String> {
         Ok(())
     }
+    fn used(&mut self, _: bool) -> Vec<String> {
+        vec![]
+    }
     fn seen(&mut self) -> Vec<String> {
         vec![]
     }

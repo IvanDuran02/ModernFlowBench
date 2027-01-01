@@ -264,10 +264,11 @@ fn returned<'a>(
     };
     let arm = |(arm, usage): (&String, &Usage)| {
         format!(
-            "{}   waiting time given back {}   excused timeouts {}",
+            "{}   waiting time given back {}   excused timeouts {}   lost without an answer {}",
             plain(arm),
             measure(usage.returned_ms, duration),
-            usage.excused_timeouts
+            usage.excused_timeouts,
+            usage.unanswered
         )
     };
     std::iter::once(rule).chain(arms.map(arm)).collect()
@@ -299,6 +300,9 @@ impl Provider {
         });
         if self.excused_timeout {
             head.push_str(" It had to wait for the provider too long, so this is excused.");
+        }
+        if self.unanswered {
+            head.push_str(" An answer of the provider did not arrive, so it has no verdict.");
         }
         if n < of {
             head.push_str(" The next attempt decides the result.");
@@ -976,14 +980,15 @@ mod tests {
         let mut waited = attempt(Calls::default(), known(700_000));
         let provider = waited.provider.as_mut().unwrap();
         (provider.returned_ms, provider.excused_timeout) = (known(600_000), true);
+        provider.unanswered = true;
         let usage = |attempts| Usage::new([place(known(0), attempts)].iter()).unwrap();
         let (one, other) = ("ordinary".to_owned(), "current".to_owned());
         let (used, idle) = (usage(vec![waited]), usage(vec![]));
         let lines = |back| returned(back, [(&one, &used), (&other, &idle)].into_iter());
         let expected = [
             "If an attempt has to wait for the provider, it gets up to 10 min back. A timeout after a longer wait is excused, so it has no verdict.",
-            "ordinary   waiting time given back 10 min   excused timeouts 1",
-            "current   waiting time given back 0 ms   excused timeouts 0",
+            "ordinary   waiting time given back 10 min   excused timeouts 1   lost without an answer 1",
+            "current   waiting time given back 0 ms   excused timeouts 0   lost without an answer 0",
         ];
         assert_eq!(lines(Some(600)), expected);
         assert!(lines(None)[0].contains("its deadline stays the same. A timeout after any wait"));

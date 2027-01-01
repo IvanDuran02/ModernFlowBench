@@ -4,6 +4,7 @@ use super::Problem;
 use modernflowbench::{
     output, permission, stages,
     workflow::{
+        packages::{self, Problem::Unknown},
         prepare::shown,
         suite::{Selection, Stop, build, marker},
     },
@@ -253,8 +254,14 @@ fn problem(stop: &Stop, attended: bool) -> Problem {
         Stop::Ungradable => (
             2,
             "unsupported",
-            "This version can only grade Rust projects without a service and without registry packages.",
+            "This version can only grade Rust projects without a service.",
         ),
+        Stop::Packages(Unknown(_), _) => (
+            2,
+            CONFIG,
+            "The private copy of the project's registry packages is gone. Run bench prepare again with the same options and --packages DIR. Then repeat this command, or use the new environment if a tool has changed since.",
+        ),
+        Stop::Packages(problem, _) => packages::answer(problem),
         Stop::Environment(text) => (2, CONFIG, text),
         Stop::Faults(_) if attended => (
             2,
@@ -268,6 +275,13 @@ fn problem(stop: &Stop, attended: bool) -> Problem {
         ),
         // Only the commands in `check` can stop in another way.
         _ => stage(&stages::Error::Storage),
+    }
+}
+
+/// The command that brings lost packages back. An ID says nothing about them.
+fn lost(stop: &Stop, json: bool) {
+    if let (Stop::Packages(Unknown(_), inventory), false) = (stop, json) {
+        eprintln!("Missing     bench prepare --inventory {inventory} --packages DIR\n");
     }
 }
 
@@ -294,6 +308,7 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
                 eprintln!("{}\n", list(faults, *attended));
             }
         }
+        lost(&stop, *json);
         let problem = problem(&stop, *attended);
         result["next"] = match problem.1 {
             CONFIG => json!(["check_config"]),

@@ -6,9 +6,9 @@ use crate::{
         suite::check::tests::{Fake, Lab, example, ids, rewrite},
     },
 };
-use modernflowbench_core::suite::{Observation, Query, Tree};
+use modernflowbench_core::suite::{File as Content, Observation, Query, Tree};
 use serde_json::Value;
-use std::{cell::Cell, fs};
+use std::{cell::Cell, collections::BTreeMap, fs};
 
 const README: &str = "# Prices\n\nEvery tenth item is free.\n";
 const AGENTS: &str = "Run cargo test before you finish.\n";
@@ -38,10 +38,18 @@ pub(in crate::workflow) fn install(agent: &Preset) -> trial::Result<Installed> {
 
 impl Desk {
     pub fn new() -> Option<Self> {
-        let lab = Lab::with(&[("README.md", README), ("AGENTS.md", AGENTS)])?;
+        Self::needing(&BTreeMap::new())
+    }
+    /// The project uses these registry packages. Their private copy ends once
+    /// the suite is tried, because nothing later may need it.
+    pub fn needing(archives: &BTreeMap<String, Content>) -> Option<Self> {
+        let lab = Lab::needing(&[("README.md", README), ("AGENTS.md", AGENTS)], archives)?;
         let cases = lab.save(&example(), &[1, 2]);
         let mut pin = Fake::default();
         let shown = lab.validate(&cases, &mut pin).unwrap();
+        if !archives.is_empty() {
+            fs::remove_dir_all(lab.copies()).unwrap();
+        }
         let (suite, _) = lab.freeze(&ids(&shown)).unwrap();
         let [agent, setup] = ["agent.json", "setup.json"].map(|name| lab.case.dir.0.join(name));
         let desk = Self {

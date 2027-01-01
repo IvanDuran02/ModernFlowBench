@@ -19,7 +19,7 @@ use super::{
 use crate::{
     broker::{self, Broker, Id, Route, Subscription, boot_ms},
     permission::{self, Ask, Operation, Refused, Subject, line},
-    prepare::{self, Installation, rust},
+    prepare::{self, Copies, Installation, Offline, rust},
     preset::{Account, Preset},
     stages,
     supervisor::{Error as Short, Limits, Pool},
@@ -28,7 +28,6 @@ use crate::{
         grading::{Barred, Grades, Progress},
         harness::Installed,
     },
-    verifier::project::claim,
 };
 use modernflowbench_core::{
     inventory::digest,
@@ -106,6 +105,8 @@ pub enum Stop {
     Unattended,
     Declined,
     Changed,
+    /// The new run could not get what it needs.
+    Early(Halt),
 }
 
 /// Why a run is still open.
@@ -145,7 +146,15 @@ pub enum Halt {
     /// No agent got its task in several launches.
     NotStarted(Option<String>),
     Sandbox(&'static str),
-    Space,
+    /// Too little of this is free, if it is known.
+    Room(Option<Pool>),
+    /// Too little disk space for an agent. So many bytes are missing next to
+    /// the tools and packages, or it is private state.
+    Space(Option<u64>),
+    /// Why an agent cannot get the tools and packages of the project.
+    Supply(&'static str),
+    /// The verifier did not start.
+    Verifier,
     Unmeasured,
     Storage,
 }
@@ -235,14 +244,29 @@ impl From<trial::Error> for Halt {
             E::Provider { message, .. } => Self::Provider(message),
             E::Busy => Self::Busy,
             E::Cancelled => Self::Cancelled,
-            E::Space => Self::Space,
+            E::Space => Self::Space(None),
             E::Sandbox(needs) => Self::Sandbox(needs),
-            E::Tools(prepare::Error::Tool(name)) => Self::Tool(Some(name)),
-            E::Tools(_) => Self::Tool(None),
+            E::Tools(error) => error.into(),
             E::Version | E::Refused(Refusal::Config("installed settings")) => Self::Agent,
             E::Refused(Refusal::Driver) => Self::Tool(None),
             E::Refused(Refusal::Disagreement(_) | Refusal::Unverified(..)) => Self::Controls,
             _ => Self::Storage,
+        }
+    }
+}
+
+impl From<prepare::Error> for Halt {
+    fn from(error: prepare::Error) -> Self {
+        use prepare::Error as E;
+        match error {
+            E::Tool(name) => Self::Tool(Some(name)),
+            E::Capacity(Short::Insufficient(pool, _)) => Self::Room(Some(pool)),
+            E::Capacity(_) => Self::Unmeasured,
+            E::Space(bytes) => Self::Space(Some(bytes)),
+            E::Copies(why) => Self::Supply(why),
+            E::Storage => Self::Supply("the folder for them cannot be read or written"),
+            E::Sandbox | E::Unsupported(_) => Self::Supply("the packages cannot be unpacked"),
+            _ => Self::Tool(None),
         }
     }
 }
@@ -282,8 +306,9 @@ trait Machine {
     ) -> Result<Option<Halt>, suite::Stop> {
         check::grade(state, grading, work)
     }
-    fn free(&self, state: &Path) -> Result<Limits, suite::Stop> {
-        check::free(state)
+    /// What is free now, with the disk of this folder.
+    fn free(&self, folder: &Path) -> Result<Limits, suite::Stop> {
+        check::free(folder)
     }
     /// Milliseconds since the start of this computer.
     fn now(&self) -> i64 {
@@ -349,20 +374,35 @@ impl Job {
             visible: machine.visible().map_err(|_| Stop::Names)?,
             plan,
         };
-        // Later both of these wait instead.
-        let free = room(machine.free(state)?);
-        for claim in [job.trial()?, job.grade()] {
-            free.admit(claim).map_err(|_| suite::Stop::Room)?;
+        // Later all of these wait instead.
+        let own = (state.to_owned(), vec![job.trial()?, job.grade()]);
+        let packages = job.packages().map(|(folder, claim)| (folder, vec![claim]));
+        for (folder, claims) in [Some(own), packages].into_iter().flatten() {
+            let free = room(machine.free(&folder)?);
+            for claim in claims {
+                free.admit(claim).map_err(|_| suite::Stop::Room)?;
+            }
         }
         Ok(job)
     }
 
     fn trial(&self) -> Result<Limits, Stop> {
-        trial::demand(&self.agent.limits()).map_err(|_| suite::Stop::Room.into())
+        let agent = trial::demand(&self.agent.limits()).map_err(|_| suite::Stop::Room)?;
+        let parts = &self.grading.parts;
+        Ok(Offline::beside(&parts.record, &parts.packages, agent))
     }
 
     fn grade(&self) -> Limits {
-        claim(&self.grading.pin, &self.grading.tree)
+        let grading = &self.grading;
+        check::demand(&grading.tree, &grading.parts, &grading.pin)
+    }
+
+    /// The agents get their packages from a folder that can be on another disk
+    /// than private state.
+    fn packages(&self) -> Option<(PathBuf, Limits)> {
+        let parts = &self.grading.parts;
+        let claim = Offline::demand(&parts.record, &parts.packages)?;
+        Some((Copies::default().base, claim))
     }
 
     /// The text covers every name of this computer that the sandbox cannot
@@ -610,6 +650,7 @@ fn run_with(
                 Halt::Agent => Stop::Agent,
                 Halt::Sandbox(needs) => Stop::Program(needs),
                 Halt::Tool(name) => suite::Stop::Tool(name).into(),
+                halt @ (Halt::Room(_) | Halt::Space(_) | Halt::Supply(_)) => Stop::Early(halt),
                 _ => stages::Error::Storage.into(),
             })
         })?;
@@ -659,7 +700,7 @@ struct Course<'a> {
     lost: bool,
 }
 
-impl Course<'_> {
+impl<'a> Course<'a> {
     fn calm(&self) -> Result<(), Halt> {
         match self.cancel.load(Ordering::Relaxed) {
             true => Err(Halt::Cancelled),
@@ -670,7 +711,7 @@ impl Course<'_> {
     /// Grade what has ended, sign in, and then go on until nothing is left.
     fn all(&mut self) -> Result<(), Halt> {
         // This settles an attempt that a crash left open.
-        let runner = turns(|| self.machine.open(self.dir, self.job))?;
+        let runner = self.runner()?;
         let terms = runner.subscription(principal())?;
         let left = runner.turn()?.is_some();
         drop(runner);
@@ -688,19 +729,38 @@ impl Course<'_> {
         self.judged(Self::go)
     }
 
+    fn unpacked(&mut self) -> Result<(), Halt> {
+        match self.job.packages() {
+            Some((folder, claim)) => self.room(&folder, claim),
+            None => Ok(()),
+        }
+    }
+
+    /// Open the journal of the agents. This also unpacks their packages.
+    fn runner(&mut self) -> Result<Runner<'a>, Halt> {
+        self.unpacked()?;
+        let (machine, dir, job) = (self.machine, self.dir, self.job);
+        Ok(turns(|| machine.open(dir, job))?)
+    }
+
     /// Open the verifier for this. It holds a folder that other commands need,
-    /// so nobody is asked for anything in the meantime.
+    /// so nobody is asked for anything in the meantime. It unpacks the registry
+    /// packages, so the room has to be there before.
     fn judged(
         &mut self,
         work: impl Fn(&mut Self, &mut dyn Judge) -> Result<(), Halt>,
     ) -> Result<(), Halt> {
         let (machine, state, job) = (self.machine, self.state, self.job);
+        self.room(state, job.grade())?;
         let judged = machine.judge(state, &job.grading, &mut |judge| work(self, judge).err());
         let halt = judged.unwrap_or_else(|stop| {
             Some(match stop {
                 suite::Stop::Tool(name) => Halt::Tool(name),
                 suite::Stop::Busy => Halt::Busy,
-                suite::Stop::Room | suite::Stop::Unmeasured => Halt::Unmeasured,
+                // Something else was faster.
+                suite::Stop::Room => Halt::Room(None),
+                suite::Stop::Unmeasured => Halt::Unmeasured,
+                suite::Stop::Lost(_) => Halt::Verifier,
                 _ => Halt::Storage,
             })
         });
@@ -747,13 +807,14 @@ impl Course<'_> {
         Ok(())
     }
 
-    /// Wait until this much is free. A place is only taken after that.
-    fn room(&mut self, claim: Limits) -> Result<(), Halt> {
+    /// Wait until this much is free, with the disk of this folder. A place is
+    /// only taken after that.
+    fn room(&mut self, folder: &Path, claim: Limits) -> Result<(), Halt> {
         let began = self.machine.now();
         let mut told = false;
         loop {
             self.calm()?;
-            let free = self.machine.free(self.state);
+            let free = self.machine.free(folder);
             match room(free.map_err(|_| Halt::Unmeasured)?).admit(claim) {
                 Ok(()) => break,
                 Err(Short::Insufficient(pool, _)) if !told => {
@@ -774,7 +835,7 @@ impl Course<'_> {
     /// right before each grade, because a grade is final.
     fn grade(&mut self, judge: &mut dyn Judge) -> Result<(), Halt> {
         loop {
-            self.room(self.job.grade())?;
+            self.room(self.state, self.job.grade())?;
             if self.idle_ms >= OLD_MS {
                 self.controls = None;
             }
@@ -857,20 +918,21 @@ impl Course<'_> {
         if let Some(halt) = self.stop() {
             // This holds for every arm. After the last place nothing is left
             // to stop.
-            let runner = turns(|| self.machine.open(self.dir, self.job))?;
+            let runner = self.runner()?;
             return match runner.turn()? {
                 Some(_) => Err(halt),
                 None => Ok(false),
             };
         }
         let claim = self.job.trial().map_err(|_| Halt::Unmeasured)?;
-        self.room(claim)?;
+        self.room(self.state, claim)?;
+        self.unpacked()?;
         if self.idle_ms >= OLD_MS {
             // The controls first. A launch is too good for a verifier that
             // may no longer work.
             return Ok(true);
         }
-        let mut runner = turns(|| self.machine.open(self.dir, self.job))?;
+        let mut runner = self.runner()?;
         let Some(turn) = runner.turn()? else {
             return Ok(false);
         };

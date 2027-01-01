@@ -2,6 +2,7 @@
 //! of the model, because the plan only has a short one.
 use super::{Inputs, Selection};
 use crate::workflow::{
+    packages::lent,
     prepare::shown,
     suite::check::{LISTED, exact, time},
 };
@@ -187,6 +188,9 @@ pub(super) fn screen(selection: &Selection, inputs: &Inputs, draft: &Draft) -> S
         "{INDENT}{} MiB new files in the project, {} at home, {} in each temporary folder",
         limits.project_mib, limits.home_mib, limits.scratch_mib
     ));
+    let prepared = inputs.suite.preparation();
+    let packages = prepared.map_or_else(Vec::new, |parts| lent(&parts.packages));
+    list(&mut lines, "Packages", &packages);
     lines.push(format!(
         "At most    {calls} calls to the model in {}, plus the checks of each result",
         time(attempts * selection.timeout_seconds)

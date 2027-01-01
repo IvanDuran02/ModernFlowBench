@@ -35,6 +35,13 @@ const UNPACKED: &str = r#"{"v":1}"#;
 /// The helper's exit status for an archive that it does not take.
 const REFUSED: i32 = 3;
 
+/// Until they are checked, the files are only in this process.
+const BUFFER: u64 = MAX_BYTES as u64;
+/// The most disk space for the files of one project, in whole blocks.
+const SPACE: u64 = (MAX_BYTES + MAX_FILES * 4096) as u64;
+/// Files and folders. Hardly any archive has more folders than files.
+const ENTRIES: u64 = 2 * MAX_FILES as u64;
+
 type Files = BTreeMap<String, File>;
 
 /// Where the files go. A worker can read the path of a mount, so its place must
@@ -126,17 +133,9 @@ impl<'a> Offline<'a> {
         if found.is_none() {
             return Ok(offline);
         }
-        let limits = &record.limits;
-        let service = supervisor::Limits {
-            cpu_millis: 10 * limits.cpu_percent,
-            ram_bytes: limits.memory_bytes,
-            processes: limits.tasks,
-            scratch_bytes: limits.scratch_bytes,
-            files: 1,
-        };
+        let service = service(record);
         let unpacking = supervisor::Limits {
-            // Until they are checked, the files are only in this process.
-            ram_bytes: service.ram_bytes + MAX_BYTES as u64,
+            ram_bytes: service.ram_bytes + BUFFER,
             scratch_bytes: service.scratch_bytes + size(archives),
             files: service.files + archives.files().len() as u64,
             ..service
@@ -194,11 +193,53 @@ impl<'a> Offline<'a> {
         Some(digest(&parts).try_into().expect("sha256"))
     }
 
+    /// The most that unpacking these archives takes, together with the files
+    /// that stay. How much that is shows only afterwards. `None` without any.
+    pub fn demand(record: &Record, archives: &Tree) -> Option<supervisor::Limits> {
+        let service = service(record);
+        (!archives.files().is_empty()).then(|| supervisor::Limits {
+            ram_bytes: service.ram_bytes + BUFFER,
+            scratch_bytes: service.scratch_bytes + SPACE,
+            files: service.files + ENTRIES,
+            ..service
+        })
+    }
+
+    /// The same for something that runs next to these files afterwards.
+    pub fn beside(
+        record: &Record,
+        archives: &Tree,
+        claim: supervisor::Limits,
+    ) -> supervisor::Limits {
+        let Some(first) = Self::demand(record, archives) else {
+            return claim;
+        };
+        supervisor::Limits {
+            cpu_millis: first.cpu_millis.max(claim.cpu_millis),
+            ram_bytes: first.ram_bytes.max(claim.ram_bytes),
+            processes: first.processes.max(claim.processes),
+            scratch_bytes: first.scratch_bytes.max(claim.scratch_bytes + SPACE),
+            files: first.files.max(claim.files + ENTRIES),
+        }
+    }
+
     /// Add what these files take, because they exist next to every sandbox.
     pub fn claim(&self, mut claim: supervisor::Limits) -> supervisor::Limits {
         claim.scratch_bytes += self.bytes;
         claim.files += self.entries;
         claim
+    }
+}
+
+/// What the helper gets, without the archives.
+fn service(record: &Record) -> supervisor::Limits {
+    let limits = &record.limits;
+    supervisor::Limits {
+        cpu_millis: 10 * limits.cpu_percent,
+        ram_bytes: limits.memory_bytes,
+        processes: limits.tasks,
+        scratch_bytes: limits.scratch_bytes,
+        files: 1,
     }
 }
 

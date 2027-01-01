@@ -5,6 +5,7 @@ use super::Job;
 use crate::{
     permission::line,
     workflow::{
+        packages::lent,
         prepare::shown,
         suite::check::{exact, time},
     },
@@ -29,6 +30,9 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
     let program = shown(&agent.program);
     let program = format!("OpenCode at {program}, fixed by checksum");
     entry("Agent", &[&program]);
+    let packages = lent(&job.grading.parts.packages);
+    let packages: Vec<_> = packages.iter().map(String::as_str).collect();
+    entry("Packages", &packages);
     let effort = match &agent.effort {
         Some(effort) => format!("effort {}", &**effort),
         None => "effort not set, the provider decides".into(),

@@ -147,6 +147,7 @@ fn problem(stop: &Stop, request: &Request, result: &mut Value) -> Problem {
         }
         _ => {}
     }
+    super::lost(stop, request.json);
     let freezing = matches!(request.step, Step::Freeze(..));
     let problem = match stop {
         Stop::Stage(error) => stage(error, freezing),

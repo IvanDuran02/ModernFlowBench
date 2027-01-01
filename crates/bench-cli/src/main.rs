@@ -24,7 +24,7 @@ Usage: bench [--ci] [--format text|json] demo --fixture inventory-v1 [--out DIR]
        bench [--ci] [--format text|json] doctor --repo DIR
        bench [--ci] [--format text|json] discover --repo DIR [--revision REF | --working-tree]
        bench [--ci] [--format text|json] prepare --inventory ID [--entry FILE] [--target KIND:NAME]
-             [--toolchain DIR] [--memory-mib N] [--timeout-seconds N]
+             [--toolchain DIR] [--packages DIR] [--memory-mib N] [--timeout-seconds N]
        bench [--ci] [--format text|json] suite build --environment ID --cases FILE
        bench [--ci] [--format text|json] suite validate --candidate ID [--candidate ID ...]
        bench [--ci] [--format text|json] suite freeze --validation ID [--validation ID ...]
@@ -43,6 +43,7 @@ Usage: bench [--ci] [--format text|json] demo --fixture inventory-v1 [--out DIR]
   --entry        Cargo.toml or app.py inside the project, if there are several
   --target       lib:NAME or bin:NAME, if there are several
   --toolchain    Installed Rust toolchain, if there are several
+  --packages     Folder with the .crate files of the project's registry packages
   --memory-mib, --timeout-seconds   Limits of each build (default 512 and 30)
                  For plan, the time of each run of the agent (default 900)
   --environment, --cases   Check a file of tasks against a prepared project and save it

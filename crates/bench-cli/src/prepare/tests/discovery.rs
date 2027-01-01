@@ -322,7 +322,7 @@ fn a_complete_project_becomes_one_proposal() {
     assert_eq!(review.toolchain, Some(tools.join("fixture")));
     let pinned: Vec<_> = review.proposal.review().lockfiles.keys().collect();
     assert_eq!(pinned, ["crate/Cargo.lock"]);
-    // Registry packages need their own approval before this build.
+    // The digest of this build covers the archive, but nobody has supplied it.
     assert_eq!(review.packages[0].filename(), "dep-1.0.0.crate");
     let store = Store::create(&dir.0.join("store")).unwrap();
     let digest = review.proposal.review().digest();
@@ -342,7 +342,9 @@ fn a_complete_project_becomes_one_proposal() {
     let recipe = &review.proposal.review().recipe;
     assert_eq!(recipe.argv[2..4], ["--frozen", "--lib"]);
     assert_eq!(recipe.artifact, "debug/libmy_unit.rlib");
-    assert!(review.packages.is_empty() && !review.proposal.needs_packages);
+    assert!(review.packages.is_empty());
+    let recipe = &review.proposal.review().recipe;
+    assert_eq!(recipe.packages_digest, None);
 
     // The project's pin also binds a toolchain that the user names, and
     // nothing inside the project can supply its own compiler.

@@ -488,12 +488,6 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
         larger.build_with(&pin, &store, capacity(), |_, _, _, _| panic!("too large")),
         Err(Error::Capacity(_))
     ));
-    let mut pending = propose(recipe.clone()).unwrap();
-    pending.needs_packages = true;
-    assert_eq!(
-        pending.build(&confirmed, &store, capacity()).err(),
-        Some(Error::PackageSource)
-    );
     let mut nested = recipe.clone();
     nested.root = "src".into();
     assert!(propose(nested.clone()).is_ok());

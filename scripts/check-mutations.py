@@ -3495,6 +3495,8 @@ CASES = [
     ("core", "suite/run.rs", "if !quota || !sizes.iter().chain(&others).all(useful)", "if false", "a_report_has_to_be_consistent"),
     ("repo", "scripts/check-preflight.py", "/proc/{scan.pid}/status", "/proc/self/status",
      "check-scan-memory.py"),
+    ("repo", "scripts/check-preflight.py", 'started or status.with_name("cmdline").read_bytes() == arguments', "True",
+     "check-scan-memory.py"),
     ("repo", "scripts/check-preflight.py", "0 < peak < 256 * 1024", "peak < 256 * 1024",
      "check-scan-memory.py"),
     ("repo", "scripts/check-preflight.py", "0 < peak < 256 * 1024", "peak > 0", "check-scan-memory.py"),

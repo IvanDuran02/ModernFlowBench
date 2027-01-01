@@ -45,13 +45,16 @@ def sha(path):
 def measured_scan(command, **options):
     """Read only this scanner's high-water mark after exec, while it is alive."""
     deadline = time.monotonic() + 130
-    peak = 0
+    arguments = b"".join(os.fsencode(argument) + b"\0" for argument in command)
+    started, peak = False, 0
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as scan:
         status = Path(f"/proc/{scan.pid}/status")
         try:
             while True:
+                # Right after its start, the process can still show the memory of this script.
+                started = started or status.with_name("cmdline").read_bytes() == arguments
                 # An exiting process can lose its memory map before it is reaped.
-                for line in status.read_bytes().splitlines():
+                for line in status.read_bytes().splitlines() if started else []:
                     if line.startswith(b"VmHWM:"):
                         peak = max(peak, int(line.split()[1]))
                         break

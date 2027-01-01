@@ -794,18 +794,39 @@ assert jobs["setup"] == {
 }, "include setup unless every merge has run it"
 setup = yaml.load((ROOT / ".github/workflows/setup.yml").read_text(), Loader=yaml.BaseLoader)
 assert setup["on"] == {"push": {"branches": ["main"]}, "workflow_call": ""}, "run setup on every merge"
-assert "concurrency" not in setup and "concurrency" not in setup["jobs"]["setup"], "never coalesce setup"
+assert "concurrency" not in setup, "never coalesce setup"
+for job, command in [("setup", "./setup --without-tests"), ("tests", "cargo test --locked --workspace")]:
+    job = setup["jobs"].pop(job)
+    assert not {"concurrency", "if", "needs", "continue-on-error"} & set(job), "both jobs run on every merge"
+    found = [set(step) for step in job["steps"] if step.get("run") == command]
+    assert found == [{"name", "env", "run"}], f"{command} must run and its failure must count"
+assert not setup["jobs"], "setup is these two jobs"
 # The shares run only what they need, so a test that fails beside others shows up only here.
 # Compare whole lines. One that is commented out or ignores a failure checks nothing.
-steps = {line.strip() for file in ("setup", "scripts/check-rust.sh", "scripts/check-suite.py")
+steps = {line.strip() for file in ("setup", "scripts/check-suite.py")
          for line in (ROOT / file).read_text().splitlines()}
 python = ".venv/bin/python3 -I scripts/"
-needed = {"./scripts/check-rust.sh", "cargo test --locked --workspace", f"{python}check-mutations.py --check-catalog",
+needed = {'./scripts/check-rust.sh "$@"', 'main "$@"', f"{python}check-mutations.py --check-catalog",
           'runpy.run_path(str(ROOT / "scripts/check-verifier.py"))'}
 assert needed <= steps, f"setup must run {needed - steps}"
 for script in sorted({case[4] for case in cases if case[4].endswith(".py")} - {"check-verifier.py"}):
     lines = {f"{python}{script}", f'{python}{script} "${{CARGO_TARGET_DIR:-target}}/release/bench"'}
     assert not lines.isdisjoint(steps), f"setup must run {script}"
+with tempfile.TemporaryDirectory() as directory:
+    cargo = Path(directory, "cargo")
+    cargo.write_text('#!/bin/sh\necho "$@" >> "$CALLS"\n[ "$1" != "$BROKEN" ]\n')
+    cargo.chmod(0o700)
+    rust = ["fmt --all -- --check", "clippy --locked --workspace --all-targets --all-features -- -D warnings",
+            "test --locked --workspace", "build --locked --workspace --release"]
+    for option, expected in [([], rust), (["--without-tests"], rust[:2] + rust[3:])]:
+        for broken in [None, *expected]:
+            calls = Path(directory, "calls")
+            calls.write_text("")
+            result = subprocess.run(["bash", "scripts/check-rust.sh", *option], cwd=ROOT, timeout=15, env={
+                "PATH": directory + ":/usr/bin:/bin", "CALLS": str(calls), "BROKEN": (broken or "nothing").split()[0]})
+            assert (result.returncode == 0) == (broken is None), f"a failure of {broken} must count"
+            last = expected.index(broken) + 1 if broken else None
+            assert calls.read_text().splitlines() == expected[:last], "only the tests are left out, and only if asked"
 release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
 allowed = {"contents": "read", "actions": "read"}
 assert jobs["regressions"]["permissions"] == release["jobs"]["checks"]["permissions"] == allowed, (

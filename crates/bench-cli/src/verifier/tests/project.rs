@@ -417,7 +417,8 @@ fn a_hanging_question_or_project_test_loses_at_the_task_and_cpu_boundaries() {
             let trial = run.record(&plan, report(i), Some(&tree)).unwrap();
             let grade = grader.grade(&trial).unwrap().unwrap();
             let outcome = &grade.record()["outcome"];
-            assert_eq!(outcome["reason"], reason);
+            // Other programs on a busy computer can be the reason for "grader".
+            assert_eq!(outcome["reason"], reason, "{:?}", grade.explanation());
             assert_eq!(outcome["status"], "fail");
         }
         let check_id = PROJECT_TESTS;

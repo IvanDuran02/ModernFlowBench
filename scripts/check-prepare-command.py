@@ -270,7 +270,7 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
     (shop / "deploy.key").write_text("synthetic")
     refused("sensitive_review", b"Then run bench discover again\n    found   deploy.key\n")
     (shop / "deploy.key").unlink()
-    refused("project_root", b"Add --entry PATH\n    found   one/Cargo.toml\n    found   two/Cargo.toml\n", "--entry", "Cargo.toml")
+    refused("project_root", b"Add --entry PATH\n    found   one/Cargo.toml\n    needed  one crate of the workspace\n", "--entry", "Cargo.toml")
     refused("missing_lock", b"    found   nothing\n    needed  Cargo.lock\n", "--entry", "one/Cargo.toml")
     refused("workspace", b"under exclude is not supported\n    found   two/Cargo.toml\n", "--entry", "two/Cargo.toml")
 

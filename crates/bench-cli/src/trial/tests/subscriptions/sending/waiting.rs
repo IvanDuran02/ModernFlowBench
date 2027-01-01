@@ -44,14 +44,6 @@ fn send(
     Some((trial, waited))
 }
 
-fn at_once<T: Sync>(cases: &[T], run: impl Fn(&T) -> Option<()> + Sync) {
-    std::thread::scope(|scope| {
-        for case in cases {
-            scope.spawn(|| twice(|| run(case)));
-        }
-    });
-}
-
 #[test]
 fn a_timeout_counts_if_all_of_the_wait_came_back() {
     // How long it has waited already, and for how long it waits now.

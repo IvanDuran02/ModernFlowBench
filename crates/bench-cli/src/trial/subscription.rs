@@ -1,7 +1,7 @@
 //! Subscription authority and provider waits belong to the coordinator.
 //! A worker sends exactly the same requests as on the legacy path.
 use super::*;
-use crate::broker::{Charge, Error as Limit, RETRY_DELAYS_MS, Subscription};
+use crate::broker::{Charge, Error as Limit, Subscription};
 use modernflowbench_core::suite::{
     CallOutcome, MAX_BROKEN_REPLIES, MAX_RESENDS, Measure, ProviderCall, ProviderLimit,
 };
@@ -39,10 +39,15 @@ pub(super) fn notice(reason: Limit, remaining: usize) -> String {
 pub(super) struct Breaks {
     pub(super) all: u64,
     /// Since the last accepted reply.
-    in_a_row: u64,
+    pub(super) in_a_row: u64,
     /// The last request that may have left got such a reply.
     last: bool,
 }
+
+/// How long a request waits after its first and its second broken reply in a
+/// row. Most of these replies come from a provider with too much to do, so a few
+/// longer pauses are better than more calls.
+pub(super) const RESEND_MS: [i64; MAX_RESENDS as usize] = [5_000, 30_000];
 
 fn sleep_until(until: i64) {
     #[cfg(test)]
@@ -301,13 +306,27 @@ impl Talk<'_> {
         Ok(())
     }
 
+    /// This time comes back. In a plan of an earlier version it does not, and a
+    /// long pause could cost the worker its result.
+    pub(super) fn resend_ms(&self) -> i64 {
+        #[cfg(test)]
+        let long = tests::RESEND_MS.get();
+        #[cfg(not(test))]
+        let long = RESEND_MS;
+        let pauses = match self.watch.gives_back() {
+            true => long,
+            false => [1_000, 2_000],
+        };
+        pauses[(self.breaks.in_a_row as usize).clamp(1, pauses.len()) - 1]
+    }
+
     /// The reply broke off, and the worker does not know about it. Prepare to
     /// send the same request again, which the user has approved.
     pub(super) fn resend(&mut self, to: &Inference<'_>, retry_at: Option<i64>) -> Ended<()> {
         self.breaks.all += 1;
         self.breaks.in_a_row += 1;
         let too_often = self.breaks.in_a_row > MAX_RESENDS || self.breaks.all >= MAX_BROKEN_REPLIES;
-        let pause = RETRY_DELAYS_MS[self.breaks.in_a_row as usize - 1];
+        let pause = self.resend_ms();
         let until = (boot_ms() + pause).max(retry_at.unwrap_or(0));
         if too_often || self.watch.over() || !self.watch.fits(until) {
             // The user may have ended this attempt in the meantime.

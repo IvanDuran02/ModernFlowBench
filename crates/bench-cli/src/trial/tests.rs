@@ -61,6 +61,8 @@ thread_local! {
     pub(super) static RETURNED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     /// Runs once, when a reply is sent and the worker may already have read it.
     static SENT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// The pauses before a request is sent again. Tests don't wait as long.
+    pub(crate) static RESEND_MS: std::cell::Cell<[i64; 2]> = const { std::cell::Cell::new([1_000, 2_000]) };
     /// The next call finds nobody who can listen meanwhile.
     static UNHEARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Runs whenever the journal of the run has a request that the broker does

@@ -8287,6 +8287,8 @@ CASES += [
      'nobody_has_to_sit_out_a_known_pause'),
     ('cli', 'workflow/run.rs', '        if !turns(|| Grades::open(self.dir, &self.job.plan))?.due()? {\n            return Ok(());\n        }\n        (self.tell)(Event::Wait(Wait::Pause', '        (self.tell)(Event::Wait(Wait::Pause',
      'a_pause_after_the_last_place_ends_nothing'),
+    ('cli', 'workflow/run.rs', '        if let Some(halt) = self.stop() {\n            // This holds', '        self.paused()?;\n        if let Some(halt) = self.stop() {\n            // This holds',
+     'a_lost_answer_ends_the_command_without_a_known_pause'),
     ('cli', 'broker/subscription.rs', 'if stopped(db, &pool, plan, boot)?.is_some()\n            || !db', 'if !db',
      'a_known_pause_lasts_as_long_as_no_attempt_can_start'),
     ('cli', 'broker/subscription.rs', '"calls", i64::MAX, s.now(), boot)', '"calls", i64::MAX, 0, boot)',

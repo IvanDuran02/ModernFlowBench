@@ -597,7 +597,10 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
    command then stops. These names are compared before each launch as well.
    **`run` asks whenever it has to make the run**, also if you have already
    allowed this plan. Otherwise an old yes could send all calls a second time
-   after the run was moved away or deleted. The screen then says this first.
+   after the run was moved away or deleted. The screen then says this first, but
+   only if the rest of it is still the same text. After an update of the kernel,
+   of ModernFlowBench or a new name of a disk it asks without this hint, and a
+   yes sends all calls again as well.
 3. A finished run of an earlier command that has no grade yet gets it now. This
    needs the same checks as step 5, but no key. If every place was used and no
    second attempt is due, no key is needed at all.
@@ -734,7 +737,9 @@ a look at the usage page, `run` and `resume` compare them:
 | The run has started an attempt that the record does not know. | The record is an older copy and misses calls. |
 
 Then the command ends with `invalid_artifact`, says which of the two is too old,
-and asks, sends, grades and changes nothing. Restore that one from a newer copy.
+and asks, sends and grades nothing. The run stays the same byte for byte. In the
+record only a counter goes up that counts how often it was opened. Restore the
+older one from a newer copy.
 Without one, only a new plan goes on. It starts from nothing and has limits of
 its own. `bench report` still shows a run that is there. Other plans in the same
 record do not matter, and neither does a command that ended early or a
@@ -746,7 +751,11 @@ record do not matter, and neither does a command that ended early or a
   the calls after that copy again. It asks no question as long as the yes to this
   plan is there, and that one is older than the first call.
 - A copy made while an agent was at work can miss its later calls. Its place
-  counts as used in both, so none of them is sent again.
+  counts as used in both, so none of them is sent again. If only `runs` comes
+  back from such a copy, a result that was finished later is lost: `resume` sends
+  nothing for this place and treats it as interrupted.
+- An attempt made no call, and `runs` comes back from a copy before it. Its place
+  counts as free again and gets a new agent, because only calls count.
 - Other things that only the record knows, such as an approval that somebody took
   back or a limit of the provider, can be missing in an older copy of it in which
   no attempt is missing.

@@ -156,6 +156,14 @@ copies only and can be deleted while nothing runs. Ctrl+C saves nothing. A
 build that already runs ends at its own time limit. 1 GiB of memory, 2 GiB of
 disk space, 256 processes and 10,000 files stay free for everything else.
 
+**A build needs room for 1,280 processes and threads,** 1,024 of them for
+itself. It rarely uses that many, but so a limit of the computer never stops a
+build or a grade unnoticed. An ordinary computer has room for many more. A
+container or server with its own limit needs a `pids.max` of at least that plus
+what already runs there. Before, 304 were enough. If something is missing, the
+command names it with both numbers and nothing runs, for example "This needs
+1,280 free processes and threads, and only 600 are free."
+
 A Python API can be prepared, but this version cannot freeze tasks for one, and
 the result says so. JSON output follows the
 [result schema 2.0](../crates/bench-cli/src/commands/prepare-result.schema.json)
@@ -349,7 +357,9 @@ nothing. These are the causes:
   happen because the computer is busy, so it never counts for or against an
   edit. Try again. An edit that needs more every time cannot be tried: make it
   faster, raise `question_timeout_seconds`, `timeout_seconds` or `memory_mib`,
-  or leave the case out.
+  or leave the case out. In your own terminal, the line below the case names the
+  example edit and the limit that it reached. Nobody can raise the one of
+  [1,024 processes and threads](grading.md#when-an-edit-uses-up-all-processes).
 - **The unchanged project hangs or runs out of memory on a check.** It hits the
   same limit each time, so a repair of this cannot be a case. Ask something that
   the unchanged project answers wrongly within the limits.

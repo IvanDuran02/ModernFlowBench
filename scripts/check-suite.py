@@ -135,7 +135,7 @@ def prepare(project, stack):
     blobs = sorted([sha("discovery"), *(inventory[f"{part}_digest"] for part in ("snapshot", "exclusions", "context_index"))])
     manifest = dict(schema_version="1.0", kind="manifest", producer="preflight_3", created_ms=2,
                     artifact_kind="inventory", artifact_digest=digest(inventory), inputs=[], blobs=blobs)
-    limits = dict(memory_bytes=512 << 20, scratch_bytes=256 << 20, tasks=48, cpu_percent=100, timeout_seconds=30)
+    limits = dict(memory_bytes=512 << 20, scratch_bytes=256 << 20, tasks=1024, cpu_percent=100, timeout_seconds=30)
     record = dict(
         format="prepared-environment-1", platform="linux-x86_64", unpinned=["/usr"], limits=limits,
         manifest_digest=digest(manifest), snapshot_digest=digest(tree(project)), driver_digest=sha("preparation"),
@@ -978,17 +978,22 @@ private.validate(samples["trial-1"])
 private.validate(dict(samples["verifier-1"], recipe="rewards"))
 private.validate(dict(samples["isolated-grade-evidence-1"], calls=None))
 private.validate(dict(samples["isolated-grade-evidence-1"], calls=[]))
-for seen in ["unlinked", dict(outside="memory"), *(dict(outside=dict(processors=share)) for share in [0, 100])]:
+for seen in ["unlinked", dict(outside="memory"), *(dict(outside=dict(processors=share)) for share in [0, 100]),
+             *(dict(stopped=limit) for limit in ["time", "memory", "processes"]),
+             dict(refused=dict(processes=1, answers=None)),
+             dict(refused=dict(processes=1024, answers=[["a", "1"], ["b", None]]))]:
     private.validate(dict(format="observation-2", seen=seen))
 pin = dict(format="verifier-2", question_timeout_seconds=2, prepared_digest="a" * 64, snapshot_digest="b" * 64,
            script_digest="c" * 64, isolation="bubblewrap", probe={"rust_function": "cost"},
            regression={"target": "rates", "names": ["small", "zero"]},
            limits=dict(memory_bytes=512 << 20, scratch_bytes=256 << 20, cpu_percent=100,
-                       tasks=48, timeout_seconds=30))
+                       tasks=1024, timeout_seconds=30))
 samples["verifier-2"] = pin
 assert bundles["verifier"] == pin and bundles["verifier_digest"] == digest(pin)
 private.validate(pin)
 private.validate(dict(pin, regression=None, probe="executable"))
+# An older suite keeps its own limit. New ones get the most that is allowed.
+private.validate(dict(pin, limits=dict(pin["limits"], tasks=48)))
 private.validate(dict(pin, probe={"rust_source": "fn main() {}"}))
 private.validate(dict(samples["frozen-suite-1"], format="frozen-suite-2", verifier=pin))
 samples["profile-components-1"] = fixture["components"]
@@ -1029,7 +1034,10 @@ invalid = {
         lambda d: d.update(format="observation-1"), lambda d: d.update(format="observation-3"),
         *(lambda d, seen=seen: d.update(seen=seen) for seen in [
             "broken", "lost", "unresolved", dict(answers=[]), dict(unlinked="ghost"), dict(unresolved=None),
-            "outside", dict(outside="disk"), dict(outside=dict(memory=1)),
+            "outside", dict(outside="disk"), dict(outside=dict(memory=1)), "stopped", dict(stopped="disk"), "refused",
+            *(dict(refused=dict(processes=most, answers=None)) for most in [0, 1025, None]),
+            *(dict(refused=dict(processes=1024, answers=rows)) for rows in [[], [["a", "1"]], "none"]),
+            dict(refused=dict(processes=1024)), dict(refused=dict(answers=None)),
             *(dict(outside=dict(processors=share)) for share in [-1, 101, 0.5, "42", None]),
             *(dict(unresolved=name) for name in ["", "gh ost", "2x", "-x", "g" * 65])])],
     "workflow-1": [lambda d: d.update(workflow="factory")],
@@ -1169,7 +1177,7 @@ invalid = {
         lambda d: d.update(probe="rust_function"), lambda d: d["probe"].update(rust_function="cost()"),
         lambda d: d["regression"].update(names=[]), lambda d: d["regression"].update(target="--all"),
         lambda d: d["regression"].update(names=["same", "same"]), lambda d: d.pop("regression"),
-        lambda d: d["limits"].update(tasks=65), lambda d: d["limits"].update(cpu_percent=99),
+        lambda d: d["limits"].update(tasks=1025), lambda d: d["limits"].update(cpu_percent=99),
         lambda d: d["limits"].update(memory_bytes=500000000), lambda d: d["limits"].update(scratch_bytes=1048577),
         *(lambda d, k=k: d["limits"].update({k: 0}) for k in pin["limits"])],
     "verifier-1": [

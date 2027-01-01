@@ -89,7 +89,7 @@ pub fn refused(stop: &Stop) -> Answer {
             MISSING,
             "A tool of the project is missing or no longer the one that bench prepare used. Restore it, or start again with bench prepare. Nothing was sent.",
         ),
-        Stop::Suite(suite::Stop::Room) | Stop::Early(Halt::Room(_) | Halt::Space(_)) => (
+        Stop::Suite(suite::Stop::Room(_)) | Stop::Early(Halt::Room(_) | Halt::Space(_)) => (
             3,
             INCOMPLETE,
             "Not enough free memory, processes or disk space for a run right now. Nothing was started. Close something or try again later.",
@@ -287,7 +287,7 @@ pub fn detail(halt: &Halt) -> Option<String> {
         Halt::Tool(Some(name)) => format!("Changed tool: {name}"),
         Halt::Sandbox(needs) => format!("The sandbox {needs}."),
         Halt::NotStarted(Some(text)) => format!("The last reason: {text}"),
-        Halt::Room(Some(pool)) => format!("Too little {} is free.", named(*pool)),
+        Halt::Room(Some(lack)) => lack.to_string(),
         Halt::Space(Some(0)) => "The disk with /var/tmp is full, or a quota is used up.".into(),
         Halt::Space(Some(bytes)) => format!(
             "At least {} MiB more have to be free on the disk with /var/tmp.",
@@ -304,6 +304,7 @@ pub fn detail(halt: &Halt) -> Option<String> {
 pub fn reason(stop: &Stop) -> Option<String> {
     match stop {
         Stop::Suite(suite::Stop::Tool(name)) => detail(&Halt::Tool(name.clone())),
+        Stop::Suite(suite::Stop::Room(lack)) => detail(&Halt::Room(*lack)),
         Stop::Program(needs) => Some(format!("The agent {needs}.")),
         Stop::Early(halt) => detail(halt),
         _ => None,
@@ -393,7 +394,7 @@ mod tests {
         }
         assert_eq!([0, 1, 3].map(|code| closed(code).0), [0, 1, 3]);
         assert_eq!(refused(&Stop::Ledger).0, 4);
-        assert_eq!(refused(&Stop::Suite(suite::Stop::Room)).0, 3);
+        assert_eq!(refused(&Stop::Suite(suite::Stop::Room(None))).0, 3);
         for stop in [
             Stop::Unattended,
             Stop::Declined,

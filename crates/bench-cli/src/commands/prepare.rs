@@ -3,8 +3,9 @@ use super::Problem;
 use modernflowbench::{
     output,
     permission::{self, Ask},
-    prepare::discovery::Decision,
+    prepare::{Error::Capacity, discovery::Decision},
     stages,
+    supervisor::Error::Insufficient,
     workflow::{
         packages::{self, answer},
         prepare::{Selection, Stop, build, failed, review, shown},
@@ -262,6 +263,7 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
         // What was found contains private paths. A log gets the reasons only.
         match &stop {
             Stop::Open(list) if *attended => eprintln!("{}\n", choices(list)),
+            Stop::Build(Capacity(Insufficient(lack))) => eprintln!("{lack}"),
             Stop::Build(error) if *attended => eprintln!("Details   {error:?}"),
             Stop::Packages(problem) => super::archives(problem, *attended, 10),
             _ => {}

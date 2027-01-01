@@ -43,7 +43,7 @@ fn unpacked_packages_need_room_on_their_own_disk() {
     bench.elsewhere.replace(vec![0]);
     let mut visit = Visit::saying(true);
     let refused = bench.go(How::First, &mut visit).err();
-    let Some(Stop::Suite(suite::Stop::Room)) = refused else {
+    let Some(Stop::Suite(suite::Stop::Room(Some(_)))) = refused else {
         panic!("{refused:?}");
     };
     assert!(visit.asked.is_empty() && missing(&bench.dir()));

@@ -33,9 +33,12 @@ fn gone(lab: &Lab, stop: Option<Stop>) {
 
 #[test]
 fn a_full_disk_while_packages_are_unpacked_is_no_lost_answer() {
-    let short = crate::supervisor::Error::Insufficient(crate::supervisor::Pool::Files, 1);
+    let short = crate::supervisor::Error::Unsupported;
     assert!(matches!(Stop::from(Error::Storage), Stop::Work));
-    assert!(matches!(Stop::from(Error::Capacity(short)), Stop::Room));
+    assert!(matches!(
+        Stop::from(Error::Capacity(short)),
+        Stop::Room(None)
+    ));
     assert!(matches!(Stop::from(Error::Sandbox), Stop::Lost(_)));
     // Another version of this program may refuse what `prepare` has unpacked.
     let (file, why) = ("rate-1.0.0.crate".into(), "is cut off");

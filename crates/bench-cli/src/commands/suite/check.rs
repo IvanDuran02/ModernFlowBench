@@ -140,6 +140,7 @@ fn problem(stop: &Stop, request: &Request, result: &mut Value) -> Problem {
             let part = name.strip_prefix("/tools/");
             eprintln!("Changed     {}\n", shown(part.unwrap_or(name)));
         }
+        Stop::Room(Some(lack)) => eprintln!("{lack}"),
         Stop::Archives(packages) => crate::commands::archives(packages, request.attended, 12),
         _ => {}
     }
@@ -231,18 +232,27 @@ mod tests {
             candidate_id: id,
             task: "price_cap".into(),
             reason: "unverified",
+            detail: Some("reference: private_package".into()),
         }];
         for (ci, json) in [(true, false), (false, true)] {
             let request = parse("validate", &args, ci, json).unwrap();
             assert!(!request.private && !request.attended, "{ci} {json}");
             let text = left(&list, &request);
             assert_eq!(text.is_some(), !json);
-            assert!(!text.is_some_and(|text| text.contains("price_cap")));
+            assert!(!text.is_some_and(|text| {
+                ["price_cap", "private"]
+                    .iter()
+                    .any(|name| text.contains(name))
+            }));
         }
         let own = Request {
             attended: true,
             ..parse("validate", &args, true, false).unwrap()
         };
-        assert!(left(&list, &own).unwrap().contains("price_cap"));
+        let text = left(&list, &own).unwrap();
+        assert!(
+            text.contains("price_cap\n            reference: private_package\n"),
+            "{text}"
+        );
     }
 }

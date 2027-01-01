@@ -43,7 +43,7 @@ def deadline(*_):
 
 
 class Stopped(RuntimeError):
-    """A limit on time, memory or processes ended a program early."""
+    """A limit ended a program early: "time", "memory" or "processes"."""
 
 
 class Late(Stopped):
@@ -157,15 +157,18 @@ def launch_target(group, args, until, command, data, bound, binary=None, manifes
         # A program can also wait for a process that is gone.
         if killed and not own:
             raise Outside("memory")
+        # A program can wait for a process that it never got.
+        limit = "processes" if refused else "memory" if killed else "time"
         if late:
-            raise Late()
+            raise Late(limit)
         # An OOM kill can take Bubblewrap itself after a successful launch.
         # Without that evidence, a missing exit report is a verifier fault.
         if killed:
-            raise Stopped()
+            raise Stopped(limit)
         code, = [r["exit-code"] for r in map(json.loads, report) if "exit-code" in r]
+        # It counts even if the program goes on without this process.
         if refused:
-            raise Stopped()
+            raise Stopped(limit)
         return output if code == 0 else None
 
 
@@ -301,9 +304,10 @@ def collect(job, run):
     return {"answers": answers}
 
 
-def observe(group, args, job, seconds, per_question, strict=False, helpers=(), slowest=None):
-    """In a grade, a program that a limit stops gives no answer. When examples
-    show what the checks can do, it shows nothing, so a strict run is lost.
+def observe(group, args, job, seconds, per_question, strict=False, helpers=(), slowest=None, refused=None):
+    """In a grade, a program that a limit stops gives no answer. `refused` gets
+    its command if the limit was the one on processes. When examples show what
+    the checks can do, it shows nothing, so a strict run is lost.
     Every run is lost if others on the computer can be the reason. These are
     not the `helpers`, which work for this service. `slowest` gets the longest
     time in seconds that counted against each kind of limit."""
@@ -322,7 +326,7 @@ def observe(group, args, job, seconds, per_question, strict=False, helpers=(), s
         doubt = None
         try:
             if time.monotonic() >= until:
-                raise Late()
+                raise Late("time")
             result = launch_target(group, args, until, command, data, bound, binary, manifest)
             if slowest is not None:
                 kind, limit = ("question", per_question) if command == ["/probe"] else (stage, seconds)
@@ -336,6 +340,8 @@ def observe(group, args, job, seconds, per_question, strict=False, helpers=(), s
                     doubt = outside(others, every)
             if strict:
                 raise
+            if refused is not None and limit.args == ("processes",):
+                refused.append(command)
             result = None
         # Reaping Bubblewrap can precede the last task in its namespace.
         # Only this observer should remain in the service between launches.
@@ -379,10 +385,13 @@ def main():
     # user's service manager.
     helpers = [Path("/proc") / str(job.pop("controller")),
                *(parent / "init.scope" for parent in group.parents if parent.name.startswith("user@"))]
-    slowest = {}
+    slowest, refused = {}, []
     try:
-        answer = observe(group, sys.argv[2:], job, seconds, per_question, strict, helpers, slowest)
+        answer = observe(group, sys.argv[2:], job, seconds, per_question, strict, helpers, slowest, refused)
     except Outside as reason:
         answer = {"outside": reason.args[0]}
-    # Only the answer is evidence. The times are others in every run.
-    json.dump({"answer": answer, "slowest": {kind: round(1000 * took) for kind, took in slowest.items()}}, sys.stdout)
+    except Stopped as limit:  # Only in a strict run.
+        answer = {"stopped": limit.args[0]}
+    # The times are no evidence, because they are others in every run.
+    json.dump({"answer": answer, "refused": bool(refused),
+               "slowest": {kind: round(1000 * took) for kind, took in slowest.items()}}, sys.stdout)

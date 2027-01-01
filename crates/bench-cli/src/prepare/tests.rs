@@ -79,7 +79,7 @@ pub(crate) fn capacity() -> Capacity {
             ram_bytes: 512 << 20,
             scratch_bytes: 256 << 20,
             files: 1000,
-            processes: 48,
+            processes: LIMITS.tasks,
         },
         committed: supervisor::Limits::default(),
         emergency: supervisor::Limits::default(),
@@ -480,12 +480,14 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
             .unwrap()
             .with_limits(Limits { tasks, ..LIMITS })
     };
-    assert!(resized(129).is_err());
-    let larger = resized(49).unwrap();
-    let pin = larger.review().digest();
+    assert!(resized(1025).is_err());
+    let smaller = resized(100).unwrap();
+    let pin = smaller.review().digest();
     assert_ne!(pin, confirmed);
+    let mut room = capacity();
+    room.available.processes = 99;
     assert!(matches!(
-        larger.build_with(&pin, &store, capacity(), |_, _, _, _| panic!("too large")),
+        smaller.build_with(&pin, &store, room, |_, _, _, _| panic!("too large")),
         Err(Error::Capacity(_))
     ));
     let mut nested = recipe.clone();
@@ -518,8 +520,11 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
             ))
             .err(),
         Some(Error::Capacity(supervisor::Error::Insufficient(
-            supervisor::Pool::RamBytes,
-            1
+            supervisor::Lack {
+                pool: supervisor::Pool::RamBytes,
+                needs: small.available.ram_bytes + 1,
+                free: small.available.ram_bytes,
+            }
         )))
     );
     let mut uninstalled = recipe;
@@ -641,7 +646,7 @@ if names == ["127.0.0.1", "::1"] and families == [1, 2, 16] and calls == [(-1, e
             r#"import threading
 stop = threading.Event()
 try:
-    for _ in range(48):
+    for _ in range(1024):
         threading.Thread(target=stop.wait).start()
 finally:
     stop.set()

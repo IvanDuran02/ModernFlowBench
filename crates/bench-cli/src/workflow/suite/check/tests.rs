@@ -842,9 +842,16 @@ fn the_screen_names_the_most_builds_and_everything_that_runs() {
 
 #[test]
 fn a_verifier_that_misses_room_later_gives_the_same_reason() {
-    let missing = supervisor::Error::Insufficient(supervisor::Pool::RamBytes, 1);
-    let stop = Stop::from(Error::Capacity(missing));
-    assert!(matches!(stop, Stop::Room), "{stop:?}");
+    let lack = supervisor::Lack {
+        pool: supervisor::Pool::RamBytes,
+        needs: 2,
+        free: 1,
+    };
+    let stop = Stop::from(Error::Capacity(supervisor::Error::Insufficient(lack)));
+    assert!(
+        matches!(stop, Stop::Room(Some(seen)) if seen == lack),
+        "{stop:?}"
+    );
 }
 
 #[test]
@@ -858,7 +865,7 @@ fn a_check_starts_only_alone_and_with_enough_room() {
     let enough = Limits {
         cpu_millis: 1000,
         ram_bytes: (512 << 20) + (1 << 30),
-        processes: 48 + 256,
+        processes: 1024 + 256,
         scratch_bytes: (256 << 20) + (2 << 30),
         files: 4 + 10_000,
     };
@@ -876,8 +883,10 @@ fn a_check_starts_only_alone_and_with_enough_room() {
     ] {
         let mut free = enough;
         less(&mut free);
-        let refused = start(&check, &store, free, &place).err();
-        assert!(matches!(refused, Some(Stop::Room)), "{refused:?}");
+        let Some(Stop::Room(Some(lack))) = start(&check, &store, free, &place).err() else {
+            panic!("{free:?}")
+        };
+        assert_eq!(lack.needs, lack.free + 1, "{lack:?}");
     }
     // The same room is too little to unpack registry packages as well.
     let mut packed = lab.allowed(&selection).value;
@@ -886,7 +895,7 @@ fn a_check_starts_only_alone_and_with_enough_room() {
     packed.parts.record.recipe.packages_digest = Some(sha.try_into().unwrap());
     packed.pin = suite::pin(&packed.authored, &packed.parts.record).unwrap();
     let refused = start(&packed, &store, enough, &place).err();
-    assert!(matches!(refused, Some(Stop::Room)), "{refused:?}");
+    assert!(matches!(refused, Some(Stop::Room(Some(_)))), "{refused:?}");
     // A run already waits for that much before it opens the verifier.
     let most = demand(&packed.tree, &packed.parts, &packed.pin);
     assert_eq!(most.ram_bytes, (512 + 96) << 20);

@@ -43,6 +43,11 @@ pub struct Limits {
     pub timeout_seconds: u64,
 }
 
+/// The most processes and threads at the same time, for preparation and grading.
+/// It is also the default. The example for `bench plan` gives an agent no more,
+/// so an edit has as much room in its grade as when the agent tried it.
+pub const TASKS: u64 = 1024;
+
 impl Limits {
     #[must_use]
     pub fn valid(&self) -> bool {
@@ -50,7 +55,7 @@ impl Limits {
             && self.memory_bytes.is_multiple_of(4096)
             && (1 << 20..=self.memory_bytes).contains(&self.scratch_bytes)
             && self.scratch_bytes.is_multiple_of(4096)
-            && (8..=128).contains(&self.tasks)
+            && (8..=TASKS).contains(&self.tasks)
             && (100..=6400).contains(&self.cpu_percent)
             && (1..=3600).contains(&self.timeout_seconds)
     }
@@ -59,7 +64,7 @@ impl Limits {
 pub const LIMITS: Limits = Limits {
     memory_bytes: 512 << 20,
     scratch_bytes: 256 << 20,
-    tasks: 48,
+    tasks: TASKS,
     cpu_percent: 100,
     timeout_seconds: 30,
 };

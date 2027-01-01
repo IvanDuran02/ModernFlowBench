@@ -572,29 +572,35 @@ def strict_limits():
     observe = observer["observe"]
     stopped = observer["Stopped"]
 
-    def run(strict, limited, crash=None):
+    def run(strict, limited, crash=None, limit="memory", refused=None):
         seen = []
 
         def launch(group, args, until, command, data, bound, program, manifest):
             seen.append(data if command == ["/probe"] else "libraries" if program else "build")
             if seen[-1] == limited:
-                raise stopped()
+                raise stopped(limit)
             if seen[-1] == "libraries":
                 return libraries
             return None if seen[-1] == crash else b"ok" if program else libraries + binary
 
         with patch.dict(observe.__globals__, launch_target=launch, processors=quiet), \
                 patch("time.monotonic", lambda: 0), patch.object(Path, "read_text", return_value="1"):
-            return observe(Path("unit"), [], hidden(), 7, 2, strict)
+            return observe(Path("unit"), [], hidden(), 7, 2, strict, refused=refused)
 
     for limited in ["build", "libraries"]:
         assert run(False, limited) == "broken", "a grade counts a build without a result"
     assert run(False, b"one") == {"answers": [None, "ok", "ok"]}, "a grade counts a missing answer"
     assert run(True, None, crash=b"one") == {"answers": [None, "ok", "ok"]}, "a crash is an answer about the edit"
     for limited in ["build", "libraries", b"one"]:
+        for limit, noted in [("memory", False), ("processes", True)]:
+            refused = []
+            run(False, limited, limit=limit, refused=refused)
+            assert bool(refused) == noted, f"only a refused process is noted, {limit} {limited!r}"
+        refused = []
         try:
-            run(True, limited)
-        except stopped:
+            run(True, limited, limit=limit, refused=refused)
+        except stopped as reason:
+            assert reason.args == ("processes",) and not refused, "a strict run has nothing but its reason"
             continue
         raise AssertionError(f"strict evidence ends when a limit stops {limited!r}")
 
@@ -611,7 +617,8 @@ def strict_limits():
             patch.object(Path, "read_text", return_value="1"):
         try:
             observe(Path("unit"), [], dict(job, manifest=source), 7, 2, True)
-        except stopped:
+        except stopped as reason:
+            assert reason.args == ("time",), "the reason"
             return
         except RuntimeError:
             pass
@@ -829,22 +836,30 @@ def the_job_decides():
             observer["main"]()
         users = Path("/sys/fs/cgroup/user.slice")
         helpers = [Path("/proc/7"), users / "user@7.service/init.scope"]
-        assert seen == [(users / "user@7.service/unit", ["launcher"], dict(inputs=[]), 7, 2, strict, helpers, {})], seen
+        assert seen == [(users / "user@7.service/unit", ["launcher"], dict(inputs=[]), 7, 2, strict, helpers, {}, [])], seen
 
-    def crowded(*args):
-        args[-1].update(build=1.2346, question=0.5)
-        raise observer["Outside"]("memory")
+    for error, noted, reply in [
+            (observer["Outside"]("memory"), [], dict(answer={"outside": "memory"}, refused=False)),
+            (observer["Stopped"]("processes"), [], dict(answer={"stopped": "processes"}, refused=False)),
+            (observer["Late"]("time"), [], dict(answer={"stopped": "time"}, refused=False)),
+            (None, [["/probe"]], dict(answer={"answers": [None]}, refused=True))]:
+        def ended(*args):
+            args[-2].update(build=1.2346, question=0.5)
+            args[-1].extend(noted)
+            if error:
+                raise error
+            return {"answers": [None]}
 
-    with patch.dict(observer["main"].__globals__, enforced=lambda *_: True, observe=crowded), \
-            patch.object(Path, "read_text", return_value="0::/unit"), patch("signal.signal"), \
-            patch("sys.argv", ["", "{}", "launcher"]), patch("sys.stdin", io.StringIO(json.dumps(sent))), \
-            patch("sys.stdout", io.StringIO()) as told:
-        try:
-            observer["main"]()
-        except observer["Outside"] as error:
-            raise AssertionError("the service has to tell the reason") from error
-    reply = {"answer": {"outside": "memory"}, "slowest": {"build": 1235, "question": 500}}
-    assert json.loads(told.getvalue()) == reply, "the reason, and the times in milliseconds beside it"
+        with patch.dict(observer["main"].__globals__, enforced=lambda *_: True, observe=ended), \
+                patch.object(Path, "read_text", return_value="0::/unit"), patch("signal.signal"), \
+                patch("sys.argv", ["", "{}", "launcher"]), patch("sys.stdin", io.StringIO(json.dumps(sent))), \
+                patch("sys.stdout", io.StringIO()) as told:
+            try:
+                observer["main"]()
+            except (observer["Outside"], observer["Stopped"]) as lost:
+                raise AssertionError("the service has to tell the reason") from lost
+        reply["slowest"] = {"build": 1235, "question": 500}
+        assert json.loads(told.getvalue()) == reply, "the reason, and the times in milliseconds beside it"
 
 
 the_job_decides()
@@ -917,12 +932,16 @@ try:
     assert simulate(overlay=(source["path"], b"normalized")) == b"answer", "mounted manifest"
 except (observer["Stopped"], observer["Outside"]) as error:
     raise AssertionError("what happened to an earlier program does not count") from error
-for limit in [dict(kills=1, own=1, report=False), dict(tasks=1), dict(kills=1, own=1), dict(timeout=True),
-              dict(timeout=True, own=1), dict(timeout=True, kills=2, own=1)]:
+# A program can go on without the process, or wait for it until its time limit.
+for name, limit in [("memory", dict(kills=1, own=1, report=False)), ("processes", dict(tasks=1)),
+                    ("memory", dict(kills=1, own=1)), ("time", dict(timeout=True)), ("time", dict(timeout=True, own=1)),
+                    ("memory", dict(timeout=True, kills=2, own=1)), ("processes", dict(tasks=1, status=101)),
+                    ("processes", dict(tasks=1, timeout=True)), ("processes", dict(tasks=1, kills=1, own=1))]:
     try:
         simulate(**limit)
     except observer["Stopped"] as stopped:
         assert isinstance(stopped, observer["Late"]) == ("timeout" in limit), "load only excuses a time limit"
+        assert stopped.args == (name,), f"the first limit that somebody has to know: {limit}"
         continue
     except observer["Outside"] as error:
         raise AssertionError(f"the program reached its own limit: {limit}") from error

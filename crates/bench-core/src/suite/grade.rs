@@ -525,7 +525,8 @@ fn observe(
         _ if !pinned => None,
         "build_break" => both.iter().find_map(|seen| seen.reason.clone()),
         "grader" => lost.and_then(|seen| seen.reason.clone()),
-        _ => None,
+        // This counts like any other missing answer, but never silently.
+        _ => (both.iter().find(|seen| seen.refused)).and_then(|seen| seen.reason.clone()),
     };
     decision.outside = lost.and_then(|seen| seen.outside).filter(|_| pinned);
     Ok((decision, calls, session.objects, explained))

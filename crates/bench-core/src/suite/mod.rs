@@ -65,7 +65,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 pub use cell::CellRecord;
-pub use driver::{Driver, Observation, Outside, Query};
+pub use driver::{Driver, Limit, Observation, Outside, Query, Refused};
 pub use freeze::{Cases, Environment, MAX_BLOB, Rejection, Suite, Validated};
 pub use grade::{Controls, Grade, Grader};
 pub use plan::{

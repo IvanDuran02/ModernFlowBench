@@ -157,7 +157,10 @@ fn shrinking_capacity_abandons_before_allocation() {
         },
         Load::default(),
     );
-    assert_eq!(result.err(), Some(Error::Insufficient(Pool::Processes, 1)));
+    let Some(Error::Insufficient(lack)) = result.err() else {
+        panic!("one process is missing");
+    };
+    assert_eq!((lack.pool, lack.needs - lack.free), (Pool::Processes, 1));
     assert_eq!(count(&s, "image"), 0);
     assert_eq!(count(&s, "dispatch"), 0);
     assert_eq!(s.status(id(1)).unwrap(), Some(Status::Abandoned));
@@ -433,7 +436,12 @@ fn admission_is_checked_before_and_after_approval() {
     };
     let mut small = live();
     small.available.ram_bytes -= 1;
-    let denied = Some(Error::Insufficient(Pool::RamBytes, 1));
+    let free = small.available.ram_bytes;
+    let denied = Some(Error::Insufficient(Lack {
+        pool: Pool::RamBytes,
+        needs: free + 1,
+        free,
+    }));
     assert_eq!(s.approve(j, small, true, true).err(), denied);
     assert_eq!(
         s.approve(
@@ -629,7 +637,11 @@ fn vm_lab_needs_explicit_approval_and_exact_outcomes() {
     small.available.scratch_bytes -= 1;
     assert_eq!(
         lab().approve(&s, j, small, Probe::Disk, true, true).err(),
-        Some(Error::Insufficient(Pool::ScratchBytes, 1))
+        Some(Error::Insufficient(Lack {
+            pool: Pool::ScratchBytes,
+            needs: small.available.scratch_bytes + 1,
+            free: small.available.scratch_bytes,
+        }))
     );
     assert_eq!(count(&s, "dispatch"), 0);
     for probe in [

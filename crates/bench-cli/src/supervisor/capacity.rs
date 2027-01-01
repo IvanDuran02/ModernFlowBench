@@ -2,6 +2,7 @@
 //! backend supplies the lower of host, parent group and policy availability.
 use super::{Error, Result};
 use serde::Serialize;
+use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Pool {
@@ -12,6 +13,45 @@ pub enum Pool {
     Files,
     Writes,
     Output,
+}
+
+/// The first resource that has less free than a job needs. Both numbers include
+/// what always stays free for everything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Lack {
+    pub pool: Pool,
+    pub needs: u64,
+    pub free: u64,
+}
+
+impl fmt::Display for Lack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never the same number twice, and never more than there is.
+        let (unit, needs, free) = match self.pool {
+            Pool::CpuMillis => (10, "% of a core", "% are"),
+            Pool::RamBytes => (1 << 20, " MiB of free memory", " MiB are"),
+            Pool::Processes => (1, " free processes and threads", " are"),
+            Pool::Files => (1, " free files on the disk", " are"),
+            _ => (1 << 20, " MiB of free disk space", " MiB are"),
+        };
+        let (most, least) = (
+            grouped(self.needs.div_ceil(unit)),
+            grouped(self.free / unit),
+        );
+        write!(f, "This needs {most}{needs}, and only {least}{free} free.")
+    }
+}
+
+/// `1280` as `1,280`.
+fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let parts: Vec<_> = digits
+        .as_bytes()
+        .rchunks(3)
+        .rev()
+        .map(String::from_utf8_lossy)
+        .collect();
+    parts.join(",")
 }
 
 /// CPU in thousandths of a core. Other units are bytes or counts.
@@ -84,7 +124,11 @@ impl Capacity {
                 .and_then(|v| v.checked_add(held))
                 .ok_or(Error::Invalid)?;
             if total > free {
-                return Err(Error::Insufficient(pool, total - free));
+                return Err(Error::Insufficient(Lack {
+                    pool,
+                    needs: total,
+                    free,
+                }));
             }
         }
         Ok(())
@@ -160,16 +204,48 @@ mod tests {
         };
         assert_eq!(
             c.admit(claim),
-            Err(Error::Insufficient(Pool::ScratchBytes, 4 << 30))
+            Err(Error::Insufficient(Lack {
+                pool: Pool::ScratchBytes,
+                needs: 54 << 30,
+                free: 50 << 30,
+            }))
         );
         c.available.scratch_bytes = 54 << 30;
         assert_eq!(c.admit(claim), Ok(()));
         c.emergency.files = 1;
-        assert_eq!(c.admit(claim), Err(Error::Insufficient(Pool::Files, 1)));
+        let lack = |pool, needs, free| Lack { pool, needs, free };
+        let files = lack(Pool::Files, 129, 128);
+        assert_eq!(c.admit(claim), Err(Error::Insufficient(files)));
         c.emergency.files = u64::MAX;
         assert_eq!(c.admit(claim), Err(Error::Invalid));
         c.enforced = false;
         assert_eq!(c.admit(claim), Err(Error::Unsupported));
+
+        // For a person. Rounding never makes both numbers the same.
+        for (lack, text) in [
+            (
+                lack(Pool::Processes, 1280, 600),
+                "1,280 free processes and threads, and only 600 are",
+            ),
+            (
+                lack(Pool::RamBytes, (1536 << 20) - 1, 1535 << 20),
+                "1,536 MiB of free memory, and only 1,535 MiB are",
+            ),
+            (
+                lack(Pool::ScratchBytes, 1 << 40, 0),
+                "1,048,576 MiB of free disk space, and only 0 MiB are",
+            ),
+            (
+                lack(Pool::Files, 10_005, 999),
+                "10,005 free files on the disk, and only 999 are",
+            ),
+            (
+                lack(Pool::CpuMillis, 2000, 1500),
+                "200% of a core, and only 150% are",
+            ),
+        ] {
+            assert_eq!(lack.to_string(), format!("This needs {text} free."));
+        }
     }
 
     #[test]

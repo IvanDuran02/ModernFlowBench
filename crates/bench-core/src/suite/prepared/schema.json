@@ -56,7 +56,7 @@
       "properties": {
         "memory_bytes": {"type": "integer", "minimum": 67108864, "maximum": 68719476736, "multipleOf": 4096},
         "scratch_bytes": {"type": "integer", "minimum": 1048576, "maximum": 68719476736, "multipleOf": 4096},
-        "tasks": {"type": "integer", "minimum": 8, "maximum": 128},
+        "tasks": {"type": "integer", "minimum": 8, "maximum": 1024},
         "cpu_percent": {"type": "integer", "minimum": 100, "maximum": 6400},
         "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600}
       }

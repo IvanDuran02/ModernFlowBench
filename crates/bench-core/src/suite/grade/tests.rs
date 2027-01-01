@@ -975,7 +975,7 @@ mod project {
             ("/limits/timeout_seconds", json!(0)),
             ("/question_timeout_seconds", json!(0)),
             ("/limits/tasks", json!(7)),
-            ("/limits/tasks", json!(65)),
+            ("/limits/tasks", json!(1025)),
             ("/limits/cpu_percent", json!(99)),
             ("/limits/cpu_percent", json!(6401)),
             ("/probe", json!({"rust_function":"f()"})),
@@ -1149,8 +1149,23 @@ mod project {
         let queries = plan.draft().suite.entries[0].case.queries();
         let rows = queries.iter().map(|q| (q.check_id.to_owned(), None));
         let silent = &Observation::Answers(rows.collect());
+        // The same without an answer because of a process that was refused.
+        let (rows, refused) = (&silent.clone().refused(1024), &broken.clone().refused(1024));
+        let answered = queries
+            .iter()
+            .map(|q| (q.check_id.to_owned(), Some("1".into())));
+        let other_answers = &Observation::Answers(answered.collect());
+        let [crowd, crowded] = [
+            "all 1024 processes and threads that the verifier allows, so at least one answer",
+            "all 1024 processes and threads that the verifier allows, so the build",
+        ]
+        .map(Some);
         let evidence = |grade: &Grade| {
-            let id = field(grade.record(), "adjudication_digest");
+            let record = grade.record();
+            let id = match record["adjudication_digest"].as_str() {
+                Some(id) => id,
+                None => field(&record["checks"][0], "evidence_digest"),
+            };
             fetch(id, &mut |id| Some(grade.objects().get(id)?.to_vec())).unwrap()
         };
         let plain = |grade: &Grade| {
@@ -1158,12 +1173,19 @@ mod project {
             for field in ["grade_id", "adjudication_digest"] {
                 record.as_object_mut().unwrap().remove(field);
             }
+            for check in record["checks"].as_array_mut().unwrap() {
+                check.as_object_mut().unwrap().remove("evidence_digest");
+            }
             record
         };
         let (build_break, grader_fault) =
             (grade([broken, broken], None), grade([lost, lost], None));
         assert_eq!(build_break.record()["outcome"]["reason"], "build_break");
         assert_eq!(grader_fault.record()["outcome"]["reason"], "grader");
+        let unanswered = grade([silent, silent], None);
+        assert_eq!(unanswered.record()["outcome"]["reason"], "regression");
+        let unclear = grade([silent, other_answers], None);
+        assert_eq!(unclear.record()["outcome"]["reason"], "uncertain");
         for (seen, base, expected, says) in [
             ([ghost, ghost], None, &build_break, Some("`ghost-2_x`")),
             ([ghost, broken], None, &build_break, Some("`ghost-2_x`")),
@@ -1213,6 +1235,17 @@ mod project {
             ([broken, broken], Some(busy), &grader_fault, load),
             ([silent, silent], Some(busy), &grader_fault, load),
             ([silent, unlinked], Some(busy), &grader_fault, load),
+            // It counts like the same result without this reason.
+            ([rows, rows], None, &unanswered, crowd),
+            ([rows, silent], None, &unanswered, crowd),
+            ([silent, rows], None, &unanswered, crowd),
+            ([rows, other_answers], None, &unclear, crowd),
+            ([refused, refused], None, &build_break, crowded),
+            ([broken, refused], None, &build_break, crowded),
+            // The original project needs more than that too.
+            ([rows, rows], Some(rows), &grader_fault, None),
+            ([refused, refused], Some(refused), &grader_fault, None),
+            ([rows, busy], None, &grader_fault, load),
         ] {
             let grade = grade(seen, base);
             assert_eq!(plain(&grade), plain(expected), "{seen:?} {base:?}");
@@ -1231,10 +1264,15 @@ mod project {
             );
         }
         // Without a reason, every byte stays the same as before.
-        for grade in [&build_break, &grader_fault] {
+        for grade in [&build_break, &grader_fault, &unanswered, &unclear] {
             assert_eq!(evidence(grade)["format"], "isolated-grade-evidence-1");
             assert_eq!(grade.explanation(), None);
             assert_eq!(grade.outside(), None);
+        }
+        for most in [0, 1025] {
+            let hidden = &broken.clone().refused(most);
+            let grade = grade([hidden, hidden], None);
+            assert_eq!(grade.digest(), build_break.digest(), "{most}");
         }
         let hidden = &Observation::Outside(Outside::Processors(101));
         assert_eq!(

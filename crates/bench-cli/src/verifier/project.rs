@@ -7,7 +7,7 @@ use crate::{
 use modernflowbench_core::{
     inventory::digest,
     suite::{
-        Driver, Observation, Outside, Query, Start, Tree, links,
+        Driver, Limit, Observation, Outside, Query, Start, Tree, links,
         prepared::{self, Recipe, Record},
         verification::{PROJECT_TESTS, Probe, RustTests, Verification},
     },
@@ -134,6 +134,8 @@ pub struct Project<'a> {
     capacity: Capacity,
     pub(crate) strict: bool,
     slowest: Cell<Slowest>,
+    /// The verifier refused a process or thread since the last question.
+    refused: Cell<bool>,
 }
 
 impl<'a> Project<'a> {
@@ -175,6 +177,7 @@ impl<'a> Project<'a> {
             capacity,
             strict: false,
             slowest: Cell::default(),
+            refused: Cell::default(),
         };
         qualify(project.pin.regression.as_ref(), |target| {
             let job = json!({"recipe":project.recipe,"qualify":target});
@@ -235,6 +238,7 @@ impl<'a> Project<'a> {
         let job = self.job(job);
         let reply = service(&self.tools, source, &self.packages, &self.pin, job)?;
         self.slowest.set(self.slowest.get().max(reply.slowest));
+        self.refused.set(self.refused.get() || reply.refused);
         Some(reply.answer)
     }
 }
@@ -287,6 +291,7 @@ fn collect(
         Response::Unresolved(name) => return Some(Observation::Unresolved(name)),
         Response::Unlinked => return Some(Observation::Unlinked),
         Response::Outside(outside) => return Some(Observation::Outside(outside)),
+        Response::Stopped(limit) => return Some(Observation::Stopped(limit)),
         Response::Answers(rows) if rows.len() == inputs.len() => rows,
         _ => return None,
     };
@@ -307,6 +312,7 @@ fn collect(
         let passed = match run(&clean, job)? {
             Response::Tests(passed) => passed,
             Response::Outside(outside) => return Some(Observation::Outside(outside)),
+            Response::Stopped(limit) => return Some(Observation::Stopped(limit)),
             _ => return None,
         };
         local = passed.then(|| "ok".to_owned());
@@ -338,7 +344,8 @@ impl Driver for Project<'_> {
 
     fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], _: u64) -> Observation {
         self.slowest.take();
-        collect(
+        self.refused.take();
+        let seen = collect(
             self.base,
             self.recipe,
             &self.pin,
@@ -346,7 +353,12 @@ impl Driver for Project<'_> {
             queries,
             |source, job| self.run(source, |path| self.service(path, job)),
         )
-        .unwrap_or(Observation::Lost)
+        .unwrap_or(Observation::Lost);
+        if self.refused.get() {
+            seen.refused(self.pin.limits.tasks)
+        } else {
+            seen
+        }
     }
 }
 
@@ -359,6 +371,7 @@ impl Timed for Project<'_> {
 #[derive(Deserialize)]
 struct Reply {
     answer: Response,
+    refused: bool,
     slowest: Slowest,
 }
 
@@ -373,6 +386,7 @@ enum Response {
     Unresolved(String),
     Unlinked,
     Outside(Outside),
+    Stopped(Limit),
     Answers(Vec<Option<String>>),
     Tests(bool),
 }

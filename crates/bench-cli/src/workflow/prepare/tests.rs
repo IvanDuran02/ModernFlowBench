@@ -130,7 +130,7 @@ fn a_yes_prepares_exactly_what_the_screen_showed() {
         "in /work/api, twice, for app.pyc",
         "from db/migrate.sql (1 files) and db/seed.sql",
         "GET /health answers 200",
-        "512 MiB memory, 256 MiB of it for new files, 48 processes, 100% of a core, 30 s",
+        "512 MiB memory, 256 MiB of it for new files, 1024 processes, 100% of a core, 30 s",
     ] {
         assert!(seen.contains(part), "{part}\n{seen}");
     }
@@ -418,7 +418,7 @@ fn a_build_leaves_room_for_everything_else() {
     let enough = supervisor::Limits {
         cpu_millis: 1000,
         ram_bytes: (512 << 20) + (1 << 30),
-        processes: 48 + 256,
+        processes: LIMITS.tasks + 256,
         scratch_bytes: (256 << 20) + (2 << 30),
         files: 20_000,
     };

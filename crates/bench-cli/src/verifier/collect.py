@@ -142,6 +142,11 @@ def launch_target(group, args, until, command, data, bound, binary=None, manifes
             inherited.append(payload(content))
             # The source tree is already mounted at /work.
             args = [*args, "--perms", "0444", "--ro-bind-data", str(inherited[-1]), path]
+        # These files belong to the computer. A program can touch one, and the
+        # next would see when. So each program finds all of them just touched.
+        for option, device in zip(args, args[1:]):
+            if option == "--dev-bind":
+                os.utime(device)
         before = events(group)
         late, first = False, None
 

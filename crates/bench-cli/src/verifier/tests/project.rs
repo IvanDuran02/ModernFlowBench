@@ -573,6 +573,12 @@ fn main() {
         "hang" => loop { std::thread::park() },
         "crash" => { println!("PASS"); std::process::exit(2); }
         "large" => print!("{}", "x".repeat(65537)),
+        "touch" => print!("{}", std::process::Command::new("/usr/bin/touch").arg("/dev/zero").status().unwrap().success()),
+        "touched" => {
+            // Without a program in between, the last device is never older.
+            let time = |path| std::fs::metadata(path).unwrap().modified().unwrap();
+            print!("{}", time("/dev/zero") > time("/dev/urandom"))
+        }
         "local" => {
             use std::net::{TcpListener, TcpStream, ToSocketAddrs};
             // Some clients only take the first address.
@@ -1776,9 +1782,11 @@ fn rust_source_probe_at_both_project_limits() {
 fn executable_reports_values_and_loses_failed_answers() {
     let tree = executable().tree().unwrap();
     with_driver(&tree, Probe::Executable, |driver| {
-        let inputs = ["crash", "3", "large", "local"];
+        let inputs = ["crash", "3", "large", "local", "touch", "touched"];
         let seen = answers(driver, &tree, &inputs);
-        assert_eq!(seen, [None, Some("21".into()), None, Some("true".into())]);
+        let seen: Vec<_> = seen.iter().map(Option::as_deref).collect();
+        let yes = Some("true");
+        assert_eq!(seen, [None, Some("21"), None, yes, yes, Some("false")]);
     });
 }
 

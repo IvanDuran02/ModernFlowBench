@@ -990,7 +990,9 @@ def simulate(status=0, output=b"answer", tasks=0, kills=0, own=0, timeout=False,
     reads = {name: iter(["max 3\noom 3\noom_kill 3\n"] * lines + [text] * lines)
              for (name, text), lines in zip(late.items(), [1, 2])}
     launch = observer["launch_target"]
-    with patch.object(Path, "read_text", lambda path: next(reads[path.name])), patch("subprocess.Popen") as start:
+    devices = ["--dev-bind", "/dev/one", "/dev/one", "--dev-bind", "/dev/two", "/dev/two"]
+    with patch.object(Path, "read_text", lambda path: next(reads[path.name])), patch("subprocess.Popen") as start, \
+            patch("os.utime") as touch:
         child = start.return_value.__enter__.return_value
         child.stdout = io.BytesIO(output)
         if timeout:
@@ -1003,6 +1005,10 @@ def simulate(status=0, output=b"answer", tasks=0, kills=0, own=0, timeout=False,
                 assert int(argv[6]) in kwargs["pass_fds"], "names reach the sandbox"
                 assert os.read(int(argv[6]), 100) == content, "names in the sandbox"
                 argv = argv[:3] + argv[8:]
+            at = argv.index(devices[0])
+            assert argv[at:at + 6] == devices, "devices of the sandbox"
+            assert touch.call_args_list == [(("/dev/one",),), (("/dev/two",),)], "no time from an earlier program"
+            argv = argv[:at] + argv[at + 6:]
             if overlay:
                 assert argv[3:7] == ["/work", "--perms", "0444", "--ro-bind-data"], "read-only manifest after tree"
                 assert argv[8:] == [overlay[0], "cargo"], "resolved manifest path"
@@ -1030,7 +1036,7 @@ def simulate(status=0, output=b"answer", tasks=0, kills=0, own=0, timeout=False,
                 patch("signal.pidfd_send_signal", side_effect=over[1]) as kill:
             handle, error, answer = find.return_value, None, None
             try:
-                answer = launch(Path("unit"), ["/work"], time.monotonic() + 30, ["cargo" if overlay else "/probe"],
+                answer = launch(Path("unit"), [*devices, "/work"], time.monotonic() + 30, ["cargo" if overlay else "/probe"],
                                 b"question", 6, None if overlay else binary, overlay)
             except ProcessLookupError as reason:
                 raise AssertionError("a program can end at any time") from reason

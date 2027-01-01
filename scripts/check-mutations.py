@@ -727,6 +727,7 @@ CASES = [
      "every_sandbox_knows_the_same_names"),
     ("cli", "prepare/limits.py", 'in NAMES.items()', 'in list(NAMES.items())[:2]', "check-prepared.py"),
     ("cli", "verifier/collect.py", 'in NAMES.items()', 'in list(NAMES.items())[:2]', "check-verifier.py"),
+    ("cli", "verifier/collect.py", 'os.utime(device)', 'break', "check-verifier.py"),
     ("cli", "verifier/sandbox.py", 'in NAMES.items()', 'in ()',
      "every_sandbox_knows_the_same_names"),
     ("cli", "verifier/sandbox.py", 'str(handle(content)), path]', 'str(handle(b"")), path]',

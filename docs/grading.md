@@ -193,7 +193,7 @@ Many programs start one thread per processor. So with a low limit the same edit 
 
 ### Where the sandbox of the agent is different
 
-The agent, the preparation and the grade have the same `/usr`, tools, packages, names for `localhost`, kinds of sockets and refused system calls. They also have the usual device files: `/dev/null`, `zero`, `full`, `random` and `urandom`, and `/dev/fd`, `stdin`, `stdout` and `stderr`. Nothing can be added to `/dev`.
+The agent, the preparation and the grade have the same `/usr`, tools, packages, names for `localhost`, kinds of sockets and refused system calls. They also have the usual device files: `/dev/null`, `zero`, `full`, `random` and `urandom`, and `/dev/fd`, `stdin`, `stdout` and `stderr`. Nothing can be added to `/dev`. These files belong to the computer, so a program could leave the time at which it touched one. The verifier therefore touches all of them before it starts the next program.
 
 **Before, the preparation and the grade only had `/dev/null`.** A correct edit that opened `/dev/urandom` worked for the agent and lost with `fail/build_break` or `fail/regression`. A program that uses random numbers must still give the same answer twice.
 
@@ -202,7 +202,7 @@ These differences remain:
 | | Agent | Preparation and grade | What it means for an edit |
 | --- | --- | --- | --- |
 | The project in `/work` | Takes files | Read-only | A build script that writes next to the source breaks the build. Cargo has [`OUT_DIR`](https://doc.rust-lang.org/cargo/reference/build-scripts.html#outputs-of-the-build-script) for that. A program or test can only leave files in `/tmp`. |
-| `/dev/shm` | A folder of its own | Leads to `/tmp` | Shared memory works. Its files count towards the same limit as those in `/tmp` and disappear with them before the next question. |
+| `/dev/shm` | A folder of its own | Leads to `/tmp` | Shared memory works. Its files count towards the same limit as those in `/tmp` and disappear with them before the next question. But both are one folder: an edit cannot create the same name in both, and it finds files of others there, such as the output of Cargo. |
 | Terminals | Can open new ones with `/dev/ptmx` | None, and no `/dev/tty` | A program that needs a terminal fails. All programs of the computer share a fixed number of them, and what is written there does not count towards the memory limit. So the verifier has none. |
 | Memory, files and time | The limits of the run | The [limits of the verifier](commands.md#the-file-authored-cases-1) | An edit that needs more in its grade than the verifier allows gives no answer. |
 | `HOME` | `/home` with the files of the arm | `/tmp` | Both take files. |

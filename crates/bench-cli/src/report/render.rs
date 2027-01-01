@@ -858,13 +858,14 @@ mod tests {
         let mut second = attempt(Calls::default(), unknown);
         second.provider.as_mut().unwrap().gap_ms = known(61_000);
         second.provider.as_mut().unwrap().summary_calls = known(2);
+        second.provider.as_mut().unwrap().unanswered = true;
         let lines = place(known(4), vec![first, second]).detail(&Missing::new());
         let expected = [
             "Attempt 1 of 2 ended collected. A rate limit of the provider ended it. It had to wait for the provider too long, so this is excused. The next attempt decides the result.",
             "Elapsed   1.5 s, time lost to limits, missing connections and broken replies 1.2 s",
             "Calls to the model   2 refused, 1 not sent, 3 with a reply that broke off, 1 with an unknown end   no model named in the answers (4 calls)",
             "Allowance used   unknown (missing)",
-            "Attempt 2 of 2 ended collected.",
+            "Attempt 2 of 2 ended collected. An answer of the provider did not arrive, so it has no verdict.",
             "Since the attempt before   1 min 1 s",
             "Elapsed   1.5 s, time lost to limits, missing connections and broken replies unknown (missing)",
             "Calls to the model   none   no answers",

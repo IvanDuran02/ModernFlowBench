@@ -289,6 +289,8 @@ fn ctrl_c_while_only_the_bill_is_missing_keeps_the_work() {
     assert_eq!(shown.halt, Some(Halt::Cancelled));
     assert_eq!(places(shown.progress).0, 1);
     assert_eq!(visit.model.calls, 1);
+    // No other agent starts now, so nobody announces one.
+    assert_eq!(visit.events(), billed(1..=1, None)[..4]);
 
     let mut visit = Visit::alone();
     visit.model.after = true;

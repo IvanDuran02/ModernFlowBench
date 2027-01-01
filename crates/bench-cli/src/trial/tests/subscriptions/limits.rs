@@ -962,6 +962,23 @@ fn queued_messages(stop: Stop) {
     }
 }
 
+/// A wait inside of the write would be one in which nobody listens.
+#[test]
+fn a_slow_reader_only_gets_what_surely_fits() {
+    let (stream, _reader) = UnixStream::pair().unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let bytes = vec![b'x'; 1 << 20];
+    let error = loop {
+        match sandbox::offered(&stream, &bytes) {
+            Ok(n) => assert!(0 < n && n <= 1 << 16, "{n}"),
+            Err(error) => break error,
+        }
+    };
+    assert!(again(&error), "{error}");
+}
+
 /// The conversation is over once a reply cannot be delivered. A worker that
 /// goes on writing cannot hold up the stop or a cancellation.
 #[test]

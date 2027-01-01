@@ -1192,7 +1192,8 @@ impl<'a> Course<'a> {
             // The last place says it nowhere else.
             (self.tell)(Event::Paid);
         }
-        let goes_on = self.stop().is_none() && place < self.job.plan.schedule().len();
+        let left = place < self.job.plan.schedule().len();
+        let goes_on = left && self.stop().is_none() && self.calm().is_ok();
         if goes_on && trial.cut_off() == Some(true) {
             (self.tell)(Event::Lost);
         }

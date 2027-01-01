@@ -664,27 +664,31 @@ If the allowance is used up, the command stops with what the provider said.
 attempt that a limit ended is repeated once if the plan allows it.
 
 **If the last answer of the provider to an agent does not arrive**, the command
-says so and goes on with the next agent. The place counts as used and gets
-neither a verdict nor another try, and `bench report` counts these places for
-each arm. **After two such ends in a row the command stops**, because a bad
+says so and goes on with the next agent. The place counts as used and gets no
+other try. **After two such ends in a row the command stops**, because a bad
 connection would use up one place after the other. `resume` goes on with the next
 place and counts from zero. If it stops soon as well, try again later. Results
 that are due to be
 [graded again](grading.md#grading-again-after-other-programs) wait for that too.
 
-- **It counts** if an attempt ends as `unsettled`, after a minute without a
-  connection, or if its last call never left when the time ran out.
-- **It counts as well** if the agent was already done and nobody knows what
-  became of its last call, for example because the model was slow. Its work still
-  gets a verdict.
+These ends count, and most of them leave the place without a verdict:
+
+| What happened | Verdict | In `bench report` |
+| --- | --- | --- |
+| The attempt ended as `unsettled`, or after a minute without a connection | None | Counted for each arm as lost without an answer |
+| The time ran out before the last call had a connection | **`fail/task_timeout`, a loss for this arm.** [Nobody can tell](trials.md#time-spent-waiting-for-the-provider) a missing connection from one that was about to be there. Only after more than 10 minutes of waiting it is excused | A timeout like any other, or an excused one |
+| The agent was already done, and nobody knows what became of its last call. The model can have been slow, or you pressed Ctrl+C | The one that its work gets | Nothing special |
+| Something on this computer ended the attempt during a call, for example because it slept | None | Only the end `interrupted` |
+
 - **Any other end sets the count back to zero**, also a limit of the provider,
-  Ctrl+C and a model that was too slow. If the time runs out during a call, that
-  is certain only if the complete reply still comes in the next 20 seconds at
-  most, or if the model was
+  Ctrl+C while the agent was at work and a model that was too slow. If the time
+  runs out during a call, that is certain only if the complete reply still comes
+  in the next 20 seconds at most, or if the model was
   [provably still writing](trials.md#a-reply-that-comes-too-late).
 - **A crash changes nothing**, and neither does a stop for another reason. The
   count comes from the saved attempts, so `resume` still knows of a lost answer
-  right before it.
+  right before it. Only if the command ends right after it has graded the second
+  one, the message about the two can be missing, and `resume` counts from zero.
 
 Some answers mean that the next call would most likely end in the same way, for
 example an [unknown form](remote.md#what-an-answer-means) or a refused key. The

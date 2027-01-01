@@ -7148,8 +7148,8 @@ CASES += [
     ('cli', 'supervisor/capacity.rs', 'self.needs.div_ceil(unit)', 'self.needs / unit', 'whole_vector_preserves_headroom_and_rejects_overflow'),
     ('cli', 'supervisor/capacity.rs', 'self.free / unit', 'self.free.div_ceil(unit)', 'whole_vector_preserves_headroom_and_rejects_overflow'),
     ('cli', 'supervisor/capacity.rs', 'needs: total,', 'needs: total - held,', 'whole_vector_preserves_headroom_and_rejects_overflow'),
-    ('cli', 'workflow/suite/answer.rs', 'row.detail.as_ref().filter(|_| private)', 'row.detail.as_ref()', 'a_log_gets_no_names'),
-    ('cli', 'workflow/suite/answer.rs', 'row.detail.as_ref().filter(|_| private)', 'None::<&String>', 'a_log_gets_no_names'),
+    ('cli', 'workflow/suite/answer.rs', 'row.detail.as_ref().filter(|_| private)', 'row.detail.as_ref()', 'a_result_says_what_it_does_not_show_and_names_tasks_only_to_their_author'),
+    ('cli', 'workflow/suite/answer.rs', 'row.detail.as_ref().filter(|_| private)', 'None::<&String>', 'a_result_says_what_it_does_not_show_and_names_tasks_only_to_their_author'),
     # The rest of the computer is no fault of the graded program.
     ('core', 'suite/driver.rs', 'Self::Unlinked | Self::Outside(_) | Self::Stopped(_) => Self::Lost', 'Self::Unlinked | Self::Stopped(_) => Self::Lost', 'a_reason_never_decides_and_has_its_own_formats'),
     ('core', 'suite/driver.rs', 'return *share <= 100', 'return true', 'an_observation_with_a_reason_needs_its_own_format_and_evidence'),

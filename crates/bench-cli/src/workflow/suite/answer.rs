@@ -289,7 +289,10 @@ mod tests {
         let shown = |regression| Shown {
             environment_id: "environment_0".into(),
             eligible: vec![case(regression)],
-            rejected: vec![left("regression_missed")],
+            rejected: vec![Rejected {
+                detail: Some("regression: other_crate".into()),
+                ..left("regression_missed")
+            }],
             tight: Some(vec![Tight {
                 candidate_id: "candidate1_0".into(),
                 task: "free_tenth".into(),
@@ -301,7 +304,7 @@ mod tests {
         };
         let text = result(&shown(Regression::External), true);
         for part in [
-            "Cases       1 of 2 can be used\nEligible    validation1_0   free_tenth\nRejected    candidate2_0   regression_missed   price_cap\n            The regression edit",
+            "Cases       1 of 2 can be used\nEligible    validation1_0   free_tenth\nRejected    candidate2_0   regression_missed   price_cap\n            regression: other_crate\n            The regression edit",
             "\nSlow        candidate1_0   free_tenth\n            A correct edit took 0.7 s",
             "\nNot shown   That the checks notice every mistake.",
         ] {
@@ -337,10 +340,9 @@ mod tests {
             assert!(!result(&shown, true).contains("Slow"));
         }
         let log = result(&shown(Regression::External), false);
-        assert!(
-            !log.contains("free_tenth") && !log.contains("price_cap"),
-            "{log}"
-        );
+        for name in ["free_tenth", "price_cap", "other_crate"] {
+            assert!(!log.contains(name), "{log}");
+        }
         assert!(
             log.contains(
                 "\nEligible    validation1_0\nRejected    candidate2_0   regression_missed\n"

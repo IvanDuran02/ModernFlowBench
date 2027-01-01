@@ -203,7 +203,7 @@ native = dict(root="", argv=["/tools/bin/gcc", "main.c"])
 native_builds = []
 
 
-def native_build(command, data, bound):
+def native_build(command, data, bound, **_):
     native_builds.append(data and json.loads(data)["recipe"])
 
 
@@ -215,11 +215,12 @@ def failed_build(found, request=hidden):
     """What counts after a failed build and this answer about the lock file."""
     steps = [None, found]
 
-    def run(command, data, limit):
+    def run(command, data, limit, copy=False):
+        assert copy == (len(steps) == 1), "only Cargo's own file needs another place for the project"
         if len(steps) == 1:
             split = metadata.index("/tools/bin/cargo")
             cargo = [arg.replace("--frozen", "--offline") for arg in metadata[split:-len(profile)]]
-            helper = ["/usr/bin/python3", "-I", "-S", "-c", "lock helper"]
+            helper = ["--chdir", "/", "/usr/bin/python3", "-I", "-S", "-c", "lock helper", recipe["root"]]
             assert command == metadata[:split] + helper + cargo + ["--color", "never"], "ask without the project's wrappers"
             assert (data, limit) == (b"", 4 << 20), "bounded lock file"
         step = steps.pop(0)
@@ -257,41 +258,47 @@ for fault in [RuntimeError(), observer["Outside"]("memory"), observer["Stopped"]
 def lock_file():
     """The helper with a stand-in for Cargo, which writes the file as told."""
     helper = runpy.run_path(str(helpers / "lock.py"))
-    stand_in = """import json, sys
+    stand_in = """import sys
 from pathlib import Path
-text, member, root = sys.argv[1:]
-place = Path.cwd()
-assert place.is_relative_to(root) and Path("Cargo.toml").read_text() == member, "the same project in a copy"
-assert Path("../shared/lib.rs").read_text() == "shared" and Path(root, "linked/lib.rs").read_text() == "shared"
+top, text, place, *options = sys.argv[1:]
+assert Path.cwd() == Path(top, "one") and Path("Cargo.toml").read_text() == "member", "the same project at the usual place"
+assert Path("../shared/lib.rs").read_text() == "shared" and Path(top, "linked/lib.rs").read_text() == "shared"
+if options:
+    sys.exit(0 if options == ["--locked"] and text == "fits" else "error: another reason")
+assert text != "fits", "Cargo has nothing to write"
 if text == "refused":
     sys.exit("error: " + "x" * 70000)
-if text != "same":
-    Path(root, "Cargo.lock").write_text(text)
-print(json.dumps(dict(workspace_root=root)))
+Path(top, place).write_text(text)
 """
-    for before, text, answer in [
-        ("old", "same", {}), ("old", "old", {}), ("old", "new", {"lock": ["Cargo.lock", "new"]}),
-        (None, "new", {"lock": ["Cargo.lock", "new"]}), ("old", "refused", {"errors": "error: " + "x" * 65529}),
+    top, member, other = "Cargo.lock", "one/Cargo.lock", "shared/Cargo.lock"
+    for before, text, place, answer in [
+        # The edit is broken for another reason.
+        ("old", "fits", top, {}), (None, "fits", top, {}),
+        ("old", "new", top, {"lock": [top, "new"]}), (None, "new", top, {"lock": [top, "new"]}),
+        # The workspace can lie deeper, and a setting can name another place.
+        ("old", "new", member, {"lock": [member, "new"]}), ("old", "new", other, {"lock": [other, "new"]}),
+        ("old", "new", "../Cargo.lock", {}), ("old", "refused", top, {"errors": "error: " + "x" * 65529}),
     ]:
         with TemporaryDirectory() as directory:
-            work, copy = Path(directory, "work").resolve(), Path(directory, "lock").resolve()
+            source, work = Path(directory, "source").resolve(), Path(directory, "work").resolve()
+            work.mkdir()
             for name, content in [("Cargo.toml", "top"), ("one/Cargo.toml", "member"), ("shared/lib.rs", "shared"),
-                                  ("one/Cargo.lock", "ignored"), ("locks/now", before)]:
+                                  ("one/Cargo.lock", "ignored"), ("locks/now", before), ("odd/Cargo.lock/file", "a folder")]:
                 if content is not None:
-                    Path(work, name).parent.mkdir(parents=True, exist_ok=True)
-                    Path(work, name).write_text(content)
+                    Path(source, name).parent.mkdir(parents=True, exist_ok=True)
+                    Path(source, name).write_text(content)
             if before is not None:
                 # Cargo writes through a link. The project itself never changes.
-                Path(work, "Cargo.lock").symlink_to("locks/now")
-            Path(work, "linked").symlink_to("shared")
-            files = lambda: {path: path.read_text() for path in work.rglob("*") if path.is_file()}
+                Path(source, "Cargo.lock").symlink_to("locks/now")
+            Path(source, "linked").symlink_to("shared")
+            files = lambda: {path: path.read_text() for path in source.rglob("*") if path.is_file()}
             project = files()
-            with patch.dict(helper["answer"].__globals__, WORK=work, COPY=copy):
+            with patch.dict(helper["answer"].__globals__, SOURCE=source, WORK=work):
                 try:
-                    found = helper["answer"]([sys.executable, "-I", "-c", stand_in, text, "member", str(copy)], work / "one")
+                    found = helper["answer"]("one", sys.executable, "-I", "-c", stand_in, str(work), text, place)
                 except (OSError, ValueError) as error:
-                    raise AssertionError(f"no answer about lock file {before} and {text}") from error
-            assert found == answer, f"lock file {before} and {text}: {str(found)[:200]}"
+                    raise AssertionError(f"no answer about {before}, {text} and {place}") from error
+            assert found == answer, f"{before}, {text} and {place}: {str(found)[:200]}"
             assert files() == project, "only the copy gets another lock file"
 
 
@@ -567,6 +574,10 @@ for inputs in (["big"] * 112 + ["small"], ["small"] + ["big"] * 112):
     assert rows == ["ok" if s == "small" else None for s in inputs], "equal shares of seven MiB"
 
 
+# The observer needs the place of the project on the computer.
+mounts = ["--ro-bind", "/usr", "/usr", "--ro-bind", "host", "/work", "--chdir", "/work"]
+
+
 def quiet(*_):
     """Nobody else uses a processor."""
     return 0, 0, time.perf_counter()
@@ -607,7 +618,7 @@ def time_slices(stuck, build=3):
             patch("time.monotonic", lambda: clock), patch("time.sleep", cleanup), \
             patch.object(Path, "read_text", tasks):
         try:
-            result = observe(Path("unit"), [], hidden(), 7, 2)
+            result = observe(Path("unit"), mounts, hidden(), 7, 2)
         except RuntimeError:
             assert stuck and launches == 3 and clock == 14, "five seconds to reap the first target"
             return
@@ -641,7 +652,7 @@ def strict_limits():
 
         with patch.dict(observe.__globals__, launch_target=launch, processors=quiet), \
                 patch("time.monotonic", lambda: 0), patch.object(Path, "read_text", return_value="1"):
-            return observe(Path("unit"), [], hidden(), 7, 2, strict)
+            return observe(Path("unit"), mounts, hidden(), 7, 2, strict)
 
     for limited in ["build", "libraries"]:
         assert run(False, limited) == "broken", "a grade counts a build without a result"
@@ -666,7 +677,7 @@ def strict_limits():
     with patch.dict(observe.__globals__, launch_target=slow, processors=quiet), patch("time.monotonic", lambda: clock), \
             patch.object(Path, "read_text", return_value="1"):
         try:
-            observe(Path("unit"), [], dict(job, manifest=source), 7, 2, True)
+            observe(Path("unit"), mounts, dict(job, manifest=source), 7, 2, True)
         except stopped:
             return
         except RuntimeError:
@@ -778,7 +789,7 @@ def load_from_outside():
                 patch("time.monotonic", lambda: now), patch("os.cpu_count", lambda: count), \
                 patch("time.sleep", sleep), patch.object(Path, "read_text", return_value="1"):
             try:
-                return observe(Path("unit"), [], dict(job, manifest=source) if tests else hidden(), 7, 2, strict)
+                return observe(Path("unit"), mounts, dict(job, manifest=source) if tests else hidden(), 7, 2, strict)
             except observer["Outside"] as reason:
                 return reason.args[0]["processors"]
             except observer["Stopped"]:
@@ -844,7 +855,7 @@ def longest_times():
         with patch.dict(observe.__globals__, launch_target=launch, processors=quiet), \
                 patch("time.monotonic", lambda: now), patch.object(Path, "read_text", tasks):
             try:
-                observe(Path("unit"), [], sent, 7, 2, slowest=found)
+                observe(Path("unit"), mounts, sent, 7, 2, slowest=found)
             except (RuntimeError, ValueError):
                 assert "tests" in expected, "only the made-up metadata ends a run"
         assert found == expected, (found, expected)
@@ -864,6 +875,8 @@ def an_open_reason_is_no_verdict():
         def launch(group, args, until, command, *_):
             nonlocal now
             asked.append(command == build_helper)
+            other = [] if asked[-1] else ["--ro-bind", "host", "/tmp/source", "--tmpfs", "/work"]
+            assert args == [*mounts, *other], "only this question may write at the place of the project"
             if asked == [True] and not limit:
                 return None
             now = until - 1 if limit == "Stopped" else until
@@ -872,7 +885,7 @@ def an_open_reason_is_no_verdict():
         with patch.dict(observe.__globals__, launch_target=launch, processors=lambda *_: (now * load, now * load, now)), \
                 patch("time.monotonic", lambda: now), patch.object(Path, "read_text", return_value="1"):
             try:
-                return observe(Path("unit"), [], hidden(), 7, 2), len(asked)
+                return observe(Path("unit"), mounts, hidden(), 7, 2), len(asked)
             except observer["Outside"]:
                 return "outside", len(asked)
 
@@ -932,7 +945,7 @@ def regression_timeout():
     with patch.dict(observe.__globals__, launch_target=launch, processors=quiet), patch("time.monotonic", lambda: clock), \
             patch.object(Path, "read_text", return_value="1"):
         try:
-            observe(Path("unit"), [], dict(job, manifest=source), 7, 2)
+            observe(Path("unit"), mounts, dict(job, manifest=source), 7, 2)
         except RuntimeError:
             return
         raise AssertionError("metadata ran out of time")

@@ -68,7 +68,7 @@ Pass the archives of the preparation to `Project::open` together with its record
 
 A build for a grade never changes `Cargo.lock`. In a trial every `cargo build` brings it up to date without a word. So an agent that edits a `Cargo.toml` and does not run Cargo again leaves a lock file that no longer fits. In a [workspace](prepare.md#a-crate-of-a-workspace) the `Cargo.toml` of any member is enough for that.
 
-Such an edit does not lose for it. After a failed build the verifier lets Cargo write the lock file in a copy of the project, offline and with the same packages. If that file is another one, Cargo had refused to start the build, and the verifier repeats it once with this file. The [named tests](#add-the-projects-tests) use it too. The recorded edit stays as it is. If Cargo cannot write a lock file, for example because a package was not prepared, the build stays broken.
+Such an edit does not lose for it. After a failed build the verifier asks Cargo whether it would change the lock file. If so, Cargo had refused to start the build. Then it writes the file in a copy of the project, offline and with the same packages, and the verifier repeats the build once with this file. The [named tests](#add-the-projects-tests) use it too. The recorded edit stays as it is. If Cargo cannot write a lock file, for example because a package was not prepared, the build stays broken. The same holds if the edit moves the lock file out of the project with `resolver.lockfile-path`.
 
 ### Write a hidden check
 

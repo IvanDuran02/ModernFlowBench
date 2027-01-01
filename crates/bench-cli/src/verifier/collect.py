@@ -108,6 +108,12 @@ def prefer_sandbox():
     Path("/proc/self/oom_score_adj").write_text("1000")
 
 
+def writable(args):
+    """The project in another place, and an empty /work for a copy of it."""
+    source = args[args.index("/work") - 1]
+    return [*args, "--ro-bind", source, "/tmp/source", "--tmpfs", "/work"]
+
+
 def launch_target(group, args, until, command, data, bound, binary=None, manifest=None):
     """Give a single sandbox a single input. Require Bubblewrap's own report
     of launch and exit. Missing service evidence is never a project failure."""
@@ -195,7 +201,9 @@ def unbuilt(recipe, run):
     """Why Cargo built nothing, if its packages or the lock file are the reason.
     With `--offline` alone it writes the lock file, as in a trial."""
     inside, cargo = metadata(recipe, "--color", "never", lock="--offline")
-    found = json.loads(run([*inside, *PYTHON, LOCK, *cargo], b"", LOCKED) or b"{}")
+    # The folder is there only after the helper has made its copy.
+    helper = [*inside, "--chdir", "/", *PYTHON, LOCK, recipe["root"], *cargo]
+    found = json.loads(run(helper, b"", LOCKED, copy=True) or b"{}")
     if "lock" in found:
         return {"lock": found["lock"]}
     name = UNRESOLVED.search(found.get("errors", ""))
@@ -318,7 +326,7 @@ def observe(group, args, job, seconds, per_question, strict=False, helpers=(), s
     stage = "tests" if "tests" in job else "build"
     stopped = False
 
-    def run(command, data, bound, binary=None, manifest=None):
+    def run(command, data, bound, binary=None, manifest=None, copy=False):
         nonlocal stopped
         if stopped and command != ["/probe"]:
             # A limit ended the build. Nobody has to look for another reason.
@@ -330,7 +338,7 @@ def observe(group, args, job, seconds, per_question, strict=False, helpers=(), s
         try:
             if time.monotonic() >= until:
                 raise Late()
-            result = launch_target(group, args, until, command, data, bound, binary, manifest)
+            result = launch_target(group, writable(args) if copy else args, until, command, data, bound, binary, manifest)
             if slowest is not None:
                 kind, limit = ("question", per_question) if command == ["/probe"] else (stage, seconds)
                 slowest[kind] = max(slowest.get(kind, 0), limit - (until - time.monotonic()))

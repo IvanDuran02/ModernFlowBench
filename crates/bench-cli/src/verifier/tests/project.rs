@@ -1941,6 +1941,13 @@ fn a_member_is_graded_with_the_lock_file_and_settings_of_its_workspace() {
         edit
     };
     let needy = |needs: &str| (TOOL, member("tool", needs));
+    let fresh = |needs: &str| {
+        vec![
+            ("crates/new/Cargo.toml", member("new", "")),
+            ("crates/new/src/lib.rs", String::new()),
+            needy(needs),
+        ]
+    };
     let patched = "[package]\nname = 'rate'\nversion = '1.0.0'\n";
     let rows: Vec<(&str, Edit, Observation)> = vec![
         ("unchanged", vec![], seen("70", Some("ok"))),
@@ -2005,12 +2012,32 @@ fn a_member_is_graded_with_the_lock_file_and_settings_of_its_workspace() {
             fix(vec![needy("factor.workspace = true\n")]),
             fixed(),
         ),
+        ("a new member", fix(fresh("")), fixed()),
+        // An agent sees the project at /work too.
         (
-            "a new member",
+            "a new member by its full path",
+            fix(fresh("new = { path = '/work/crates/new' }\n")),
+            fixed(),
+        ),
+        (
+            "another member by its full path",
+            fix(vec![needy("factor = { path = '/work/crates/factor' }\n")]),
+            fixed(),
+        ),
+        (
+            "a folder with this name",
             fix(vec![
-                ("crates/new/Cargo.toml", member("new", "")),
-                ("crates/new/src/lib.rs", String::new()),
+                needy("factor.workspace = true\n"),
+                ("docs/Cargo.lock/note", String::new()),
             ]),
+            fixed(),
+        ),
+        (
+            "another place",
+            fix(vec![(
+                ".cargo/config.toml",
+                "[resolver]\nlockfile-path = 'locks/Cargo.lock'\n".into(),
+            )]),
             fixed(),
         ),
         (

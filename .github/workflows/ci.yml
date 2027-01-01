@@ -1,7 +1,7 @@
 name: CI
 
 on:
-  # The full list needs many runners for up to an hour. After a merge only
+  # The full list needs many runners for about an hour. After a merge only
   # setup.yml runs. These times are away from the daily Linux labs.
   schedule:
     - cron: '17 10,22 * * *'
@@ -43,8 +43,8 @@ jobs:
     if: needs.selection.outputs.shards != '[]'
     name: Known mistakes, share ${{ matrix.shard }}
     runs-on: ubuntu-24.04
-    # The slowest share of a full run has taken 36.
-    timeout-minutes: 60
+    # The slowest share of a full run has taken 55, and the list grows.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

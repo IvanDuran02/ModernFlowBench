@@ -470,6 +470,10 @@ fn service(
         .take(MAX_REPLY + 1)
         .read_to_end(&mut reply);
     let status = child.wait().ok()?;
+    #[cfg(test)]
+    if !status.success() {
+        eprintln!("the observer ended without a reply, {status}");
+    }
     if !status.success() || sent.is_err() || read.is_err() || reply.len() as u64 > MAX_REPLY {
         return None;
     }

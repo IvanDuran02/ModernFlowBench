@@ -1,4 +1,4 @@
-# Only for the proof of #308 in this pull request. Removed again before its review.
+# Only for the proof of #308 and #294 in this pull request. Removed again before its review.
 name: Temporary proof for the load lab
 
 on:
@@ -31,31 +31,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Record what the service of the lost row used
+      - name: Run the lab five times and show every result
         run: |
+          nproc
+          sysctl net.core.rmem_default net.core.rmem_max
           cargo test --locked --release -p modernflowbench --lib --no-run
-          cat > /tmp/record.py <<'PY'
-          import glob, time
-          names = ("memory.peak", "memory.events", "pids.events", "cgroup.events")
-          seen, sock = {}, {}
-          end = time.time() + 130
-          while time.time() < end:
-              for group in glob.glob("/sys/fs/cgroup/user.slice/user-*.slice/user@*.service/app.slice/mfb-verify-*.service"):
-                  try:
-                      now = {n: open(f"{group}/{n}").read().split() for n in names}
-                      stat = dict(l.split() for l in open(f"{group}/memory.stat"))
-                  except OSError: continue
-                  seen[group] = now
-                  for k in ("sock", "anon", "shmem", "kernel", "file"): sock.setdefault(group, {})[k] = max(int(stat.get(k, 0)) >> 20, sock.get(group, {}).get(k, 0))
-              time.sleep(0.02)
-          for group, now in seen.items():
-              events = dict(zip(now["memory.events"][::2], now["memory.events"][1::2]))
-              if int(events["max"]) or int(events["oom_kill"]) or sock[group]["sock"] > 1:
-                  print(group[-40:], "peak MiB", int(now["memory.peak"][0]) >> 20, sock[group], events, now["pids.events"])
-          PY
-          python3 -I /tmp/record.py > /tmp/record.txt & recorder=$!
-          cargo test --locked --release -p modernflowbench --lib -- \
-            --ignored --test-threads=1 --nocapture --exact "$LAB" || true
-          wait "$recorder"; echo "== Recorded"; cat /tmp/record.txt
-          echo "== Kernel"; sudo journalctl -k --no-pager --since -5min | grep -i 'oom\|killed\|memory' | cut -c1-220 | tail -n 40
-          echo "== User services"; journalctl --user --no-pager --since -5min | grep -i 'mfb-verify' | grep -iv 'started\|consumed' | cut -c1-220 | tail -n 20
+          failed=0
+          for round in 1 2 3 4 5; do
+            echo "== Round $round"
+            cargo test --locked --release -p modernflowbench --lib -- \
+              --ignored --test-threads=1 --nocapture --exact "$LAB" || failed=1
+          done
+          exit "$failed"
+      - name: Without the detection of outside load, the same lab has to fail
+        if: always()
+        run: |
+          sed -i 's|^    return used > max(every / 10, .*|    return False|' crates/bench-cli/src/verifier/collect.py
+          git diff --exit-code --stat && exit 1
+          ! cargo test --locked --release -p modernflowbench --lib -- \
+            --ignored --test-threads=1 --nocapture --exact "$LAB" > blind.log 2>&1
+          tail -n 25 blind.log
+          grep -F 'left: String("requirement")' blind.log
+      - name: If packets count as outside load at once, the packet row has to fail
+        if: always()
+        run: |
+          git checkout crates/bench-cli/src/verifier/collect.py
+          sed -i 's|doubt = outside(others, every)|raise outside(others, every)|' crates/bench-cli/src/verifier/collect.py
+          git diff --exit-code --stat && exit 1
+          sed -i '/^            (kernel, false, "requirement"),$/d' crates/bench-cli/src/verifier/tests/project.rs
+          ! cargo test --locked --release -p modernflowbench --lib -- \
+            --ignored --test-threads=1 --nocapture --exact "$LAB" > packets.log 2>&1
+          tail -n 50 packets.log
+          tail -n 30 packets.log | grep -F '"grader","regression":"unknown","status":"invalid","strict_pass":null}, Some(Processors('
+          tail -n 30 packets.log | grep -F '127.255.255.255:7777'

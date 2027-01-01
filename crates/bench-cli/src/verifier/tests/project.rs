@@ -701,7 +701,7 @@ impl Driver for Loaded<'_, '_> {
         let seen = self.driver.observe(tree, queries, seed);
         let share = load.map(|load| load.share(load.busy.unwrap()));
         // Only a question in time has a duration here.
-        println!("load {share:?}%, {:?}", self.driver.slowest());
+        println!("load in percent: {share:?}, {:?}", self.driver.slowest());
         self.shares.borrow_mut().extend(share);
         seen
     }
@@ -742,7 +742,8 @@ fn load_from_outside_is_no_fault_of_a_solution() {
         }
     "#;
     // The kernel copies each packet to every one of these sockets and charges
-    // that to nobody, so it looks like others used the processors.
+    // that to nobody, so it looks like others used the processors. The smallest
+    // buffers, because on some computers 900 usual ones fill the memory limit.
     let packets = r#"
         if n == 10 {
             extern "C" {
@@ -755,6 +756,7 @@ fn load_from_outside_is_no_fault_of_a_solution() {
                 unsafe {
                     let s = socket(2, 2, 0);
                     assert_eq!(setsockopt(s, 1, 2, &1, 4), 0);
+                    assert_eq!(setsockopt(s, 1, 8, &1, 4), 0);
                     assert_eq!(bind(s, &port, 16), 0);
                 }
             }

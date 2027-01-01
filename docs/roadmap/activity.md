@@ -123,7 +123,7 @@ A later experiment could give the worker a local stand-in for CI. The worker han
 
 The [recorder](../../crates/bench-cli/src/trial/recording.rs) writes one private document per attempt under a newly locked plan. The coordinator commits the activity object and its association with the attempt in the same transaction as the [trial](../trials.md#time-and-pauses). Use `Runner::activity` or `Grades::activity` with a receipt to read it. Neither trial replay nor grading reads the activity. An older plan has no rules digest and no activity. Both methods return `None` for it.
 
-The [Rust library](../../crates/bench-core/src/suite/activity/mod.rs) verifies the document and computes the measures on demand. The private format stays open through M3.4b, when a harness can supply requested commands in model replies. The [schema](../../crates/bench-core/src/suite/activity/schema.json) covers the stored document, its rules and the temporary harness input. Use compact UTF-8 JSON, sorted keys, unique fields and nonnegative whole numbers through 2^53 − 1. Each digest is lowercase SHA-256 of those bytes. All fields stay local. Even a timeline stripped of arguments can reveal private work. Keep it out of publication, the grading inputs and the reducer.
+The [Rust library](../../crates/bench-core/src/suite/activity/mod.rs) verifies the document and computes the measures on demand. The private format stays open until the first comparison in M3.7. The [schema](../../crates/bench-core/src/suite/activity/schema.json) covers the stored document, its rules and the temporary harness input. Use compact UTF-8 JSON, sorted keys, unique fields and nonnegative whole numbers through 2^53 − 1. Each digest is lowercase SHA-256 of those bytes. All fields stay local. Even a timeline stripped of arguments can reveal private work. Keep it out of publication, the grading inputs and the reducer.
 
 | Field | Meaning |
 | --- | --- |
@@ -159,6 +159,8 @@ Both launches use `systemd-run --pipe --wait --quiet --collect`. Quiet mode supp
 
 The coordinator starts a read-only walk 50 ms into a model wait. It keeps a state only if the walk finishes at least 50 ms before the reply. This avoids replacing a harness reading at a check boundary with one from a different source. Shorter waits than 100 ms have no sample. A late or cancelled walk leaves a missing reading at the intended sampling point. A separate coordinator thread does the work. It never holds up a reply or the watch.
 
+One more walk follows after the sandbox has stopped. Its offset is `duration_ms`, although it takes none of the measured time. It shows what the worker left behind. The coordinator waits for this one, for 500 ms at most.
+
 The walk uses the same descriptors and mount restrictions as [final capture](../trials.md#what-counts-as-the-edit). It skips reserved generated folders and never changes permissions. Compare names, file contents, owner executable bits and exact link text. Never follow a link. Read every file again on each walk. Keep the tree digests in memory during this attempt and save only local state numbers. A [sandbox test](../../crates/bench-cli/src/trial/lab.rs) writes twice through the same shared memory mapping. The second write between samples must change the observed state even when the file timestamps stay the same.
 
 Every arm uses the same budgets. Exceeding 500 ms, 20,000 files or 96 MiB gives `limit`. An entry outside the capture rules, such as a file over 16 MiB or more than 64 nested folders, gives `unavailable`. So does an inaccessible entry, a special file or a detected change in a file or folder's metadata during its read.
@@ -169,7 +171,7 @@ If a worker holds a [Linux write lease](https://man7.org/linux/man-pages/man2/F_
 
 ### How the library handles a report
 
-The harness can write [activity-report-1](../../crates/bench-core/src/suite/activity/harness.json) to `/tmp/mfb-activity-1.json` in the **worker's scratch folder**. The worker can write it too. That is why the contents are always `reported` and can never decide a grade. After stopping the group, the coordinator reads that file once, only if it is a regular file. No raw report, argument, working directory or absolute timestamp goes into the journal.
+For OpenCode the relay writes this report ([what it can and cannot know](../opencode.md#where-its-time-goes)). Any other harness can write [activity-report-1](../../crates/bench-core/src/suite/activity/harness.json) to `/tmp/mfb-activity-1.json` in the **worker's scratch folder**. The worker can write it too. That is why the contents are always `reported` and can never decide a grade. After stopping the group, the coordinator reads that file once, only if it is a regular file. No raw report, argument, working directory or absolute timestamp goes into the journal.
 
 `Activity::from_harness` expects `format` equal to `activity-report-1`, `commands` and `final_state`. Use whole absolute milliseconds of Linux `CLOCK_BOOTTIME` for `start_ms` and `end_ms`. The coordinator subtracts the start of the trial clock and rejects a start or finish outside the trial. `Activity::record` accepts the same commands with relative times and no format field for in-memory calculations.
 
@@ -224,13 +226,26 @@ If another command overlapped a check, compare the check's start and end states 
 
 When the harness reports a check running alone, its own file claims may include output from the check. Only differing coordinator readings from the start through the finish give `concurrent_change` in this case. The coordinator cannot tell output from an unreported edit. For example, if it sees state 7 at the start and 8 at the finish, it cannot establish which version the check tested. This holds even without an intermediate reading. The reported pass or failure still counts. A single reading or several identical readings inside the check do not affect its result.
 
-Equal observed state numbers mean the walks read the same names, contents, executable bits and link text, subject to the [limits of a live walk](#sampling-files). Equal reported numbers are a claim by the harness. A source that can only establish that files were touched must use different numbers, so `changed` can mean possibly changed. Prefer the observation at each boundary. Either source can show a change between its own samples. Never compare a reported number with an observed one. Changes between samples can go unseen. Missing evidence leaves the affected measure empty with `missing_state`, `different_sources` or the measurement's reason. A tie that prevents choosing the preceding or last check gives `ambiguous_order`.
+Equal observed state numbers mean the walks read the same names, contents, executable bits and link text, subject to the [limits of a live walk](#sampling-files). Equal reported numbers are a claim by the harness. A source that can only establish that files were touched must use different numbers, so `changed` can mean possibly changed. Prefer the observation [at each boundary](#readings-near-a-boundary). Either source can show a change between its own samples. Never compare a reported number with an observed one. Changes between samples can go unseen. Missing evidence leaves the affected measure empty with `missing_state`, `different_sources` or the measurement's reason. A tie that prevents choosing the preceding or last check gives `ambiguous_order`.
 
-Run `cargo test --locked -p modernflowbench-core --lib suite::activity` and `.venv/bin/python -I scripts/check-activity.py`. The [Python calculation](../../scripts/check-activity.py) counts individual milliseconds. The Rust calculation visits only interval boundaries. Both check the same private document digests, hand answers and [shell examples](../../crates/bench-core/src/suite/activity/shell-examples.json) ([second revision](../../crates/bench-core/src/suite/activity/shell-examples-2.json)). Each shell example gives the input step, reported status, expected group, stored status and retained labels in that order.
+#### Readings near a boundary
+
+A walk happens during a model call or after the stop, hardly ever in the millisecond in which a check starts or ends. If the harness claims no state for a boundary, or if the other boundary has only a reading, a walk from another moment counts there too, as long as nothing was reported in between.
+
+- **For the end of a check** this is the next reading. Its model call must have begun after the check ended, because the walk can begin with the call. No other command may still run at the end of the check, and none may start before the reading.
+- **For the start of a check** it is the last reading before it. Every earlier command must have ended before the model call of this reading began. The same holds for the state at the stop if the record has no reading after it. If that reading failed, the measure is empty with its reason.
+
+A failed walk is skipped if a further one still counts. Otherwise the measure is empty with the reason of the nearest failed walk, or with `missing_state` if there was none. A claim that no reading can replace gives `different_sources`. For example, an agent edits, waits for the model, runs the tests and answers. The walk during the last call and the one after the stop see the same files, so the final version has `passed`. If the edit and the tests were in the same reply, they ran at the same time. Then nobody knows which files the tests saw, and the final version is empty with `concurrent_change` or `missing_state`.
+
+This relies on a complete report. What a command leaves running is not in it, so such a process can change a file between a check and the next walk without a trace.
+
+The summary is calculated again from the stored record each time. So a record from before this rule can now show a value where it had `missing_state` or `different_sources`. From the first comparison in M3.7 on, the rule is fixed.
+
+Run `cargo test --locked -p modernflowbench-core --lib suite::activity` and `.venv/bin/python -I scripts/check-activity.py`. The [Python calculation](../../scripts/check-activity.py) counts individual milliseconds. The Rust calculation visits only interval boundaries. Both check the same private document digests, hand answers and [shell examples](../../crates/bench-core/src/suite/activity/shell-examples.json) ([second revision](../../crates/bench-core/src/suite/activity/shell-examples-2.json)). Each shell example gives the input step, reported status, expected group, stored status and retained labels in that order. The [examples of readings](../../crates/bench-core/src/suite/activity/reading-examples.json) give the commands, the readings, the final version and the number of repeats.
 
 ### Recording cost
 
-Run the [trial lab](../trials.md#reproduce) on a dedicated Linux machine. This test compares recording off and on in five pairs per arm, alternating which runs first. Each run uses the same plan, memory limit and scripted worker. The worker fills its live tree to exactly 20,000 files and 96 MiB, makes two 800 ms model requests with one same-size edit between them and leaves a report in scratch. The lab prints the cost of each walk and any missing state. When both walks finish within budget they must see different states.
+Run the [trial lab](../trials.md#reproduce) on a dedicated Linux machine. This test compares recording off and on in five pairs per arm, alternating which runs first. Each run uses the same plan, memory limit and scripted worker. The worker fills its live tree to exactly 20,000 files and 96 MiB, makes two 800 ms model requests with one same-size edit between them and leaves a report in scratch. The lab prints the cost of each walk and any missing state. The three walks that finish within budget, two during the requests and one after the stop, must see different states.
 
 For each pair, divide the difference in attempt time by the time with recording off. The median of the five changes must be below +1% in every arm. Compare within pairs because the host can speed up or slow down during the lab. In one run both modes got faster halfway through. Comparing the two separate medians suggested a 5.04% speedup in portable current. Within pairs the median change was −0.38%. These runs cannot establish a speedup.
 
@@ -238,15 +253,15 @@ For each pair, divide the difference in attempt time by the time with recording 
 cargo test --release --locked -p modernflowbench --lib trial::lab::activity_cost_at_the_suite_limits -- --ignored --exact --nocapture
 ```
 
-In a fresh run on 29 December 2026, the median paired change was below 1% in each arm. These small differences on one machine can come from timing noise. Each arm had five attempts with recording off and five with it on. All 30 walks finished within budget and detected the expected state. The slowest took 180 ms. A slower machine may reach the 500 ms limit and leave a state missing.
+In a fresh run on 31 December 2026, the median paired change was below 1% in each arm. These small differences on one machine can come from timing noise. Each arm had five attempts with recording off and five with it on. All 45 walks finished within budget and detected the expected state. The slowest took 194 ms. A slower machine may reach the 500 ms limit and leave a state missing.
 
 | Arm | Median off | Median on | Median paired change | Median elapsed per sample | Median coordinator CPU per sample |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Bare | 1,823 ms | 1,823 ms | +0.11% | 167.4 ms | 166.7 ms |
-| Ordinary | 1,822 ms | 1,827 ms | −0.11% | 163.2 ms | 162.5 ms |
-| Portable current | 1,824 ms | 1,824 ms | +0.11% | 169.5 ms | 168.9 ms |
+| Bare | 1,828 ms | 1,828 ms | −0.06% | 174.6 ms | 173.9 ms |
+| Ordinary | 1,826 ms | 1,824 ms | −0.11% | 178.1 ms | 177.5 ms |
+| Portable current | 1,827 ms | 1,828 ms | −0.11% | 169.7 ms | 169.0 ms |
 
-The lab also times `Runner::run` end to end, including sandbox setup, final capture and journal writes outside the attempt clock. Median paired changes were +0.47% for bare, −0.34% for ordinary and −0.32% for portable current. The walks run during model waits. Their CPU and memory costs fall on the coordinator and matter when several trials share a computer.
+The lab also times `Runner::run` end to end, including sandbox setup, final capture and journal writes outside the attempt clock. There the walk after the stop does cost time, about 180 ms in every trial of this size. For these short trials of 2.5 seconds that was +7.74% for bare, +6.51% for ordinary and +7.03% for portable current. It is the same for all arms and not part of the attempt time. The two other walks run during model waits. The CPU and memory costs of all three fall on the coordinator and matter when several trials share a computer.
 
 ## Done when
 

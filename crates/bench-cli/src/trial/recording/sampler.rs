@@ -12,14 +12,17 @@ use std::{
 
 const MARGIN: u64 = 50;
 
-struct Request {
-    index: usize,
-    ended: Receiver<()>,
+enum Request {
+    /// During this call, until it ends.
+    Call(usize, Receiver<()>),
+    /// After the stop. Nothing can change or wait any more.
+    Left,
 }
 
 #[derive(Default)]
 struct Samples {
     rows: BTreeMap<usize, (i64, Measurement<u64>)>,
+    left: Option<Measurement<u64>>,
     #[cfg(test)]
     costs: Vec<Cost>,
 }
@@ -68,19 +71,30 @@ impl Sampler {
             .spawn(move || {
                 let mut states = States::default();
                 let mut samples = Samples::default();
-                for Request { index, ended } in pending {
-                    if ended.recv_timeout(Duration::from_millis(MARGIN))
-                        != Err(mpsc::RecvTimeoutError::Timeout)
+                for request in pending {
+                    if let Request::Call(_, ended) = &request
+                        && ended.recv_timeout(Duration::from_millis(MARGIN))
+                            != Err(mpsc::RecvTimeoutError::Timeout)
                     {
                         continue;
                     }
                     #[cfg(test)]
                     drop(end_after_margin.take());
-                    let cancelled = || !matches!(ended.try_recv(), Err(mpsc::TryRecvError::Empty));
+                    let cancelled = || match &request {
+                        Request::Call(_, ended) => {
+                            !matches!(ended.try_recv(), Err(mpsc::TryRecvError::Empty))
+                        }
+                        Request::Left => false,
+                    };
                     #[cfg(test)]
                     let start = (std::time::Instant::now(), cpu());
                     let sample = states.sample(&root, policy.as_ref(), &cancelled);
-                    samples.rows.insert(index, (boot_ms(), sample));
+                    match request {
+                        Request::Call(index, _) => {
+                            samples.rows.insert(index, (boot_ms(), sample));
+                        }
+                        Request::Left => samples.left = Some(sample),
+                    }
                     #[cfg(test)]
                     {
                         samples.costs.push(Cost {
@@ -104,17 +118,22 @@ impl Sampler {
         }
         let (stop, ended) = mpsc::channel();
         // A busy or failed sampler leaves a missing measurement.
-        self.requests.try_send(Request { index, ended }).ok()?;
+        self.requests.try_send(Request::Call(index, ended)).ok()?;
         Some(stop)
     }
 
+    /// Everything has stopped by now, so the last reading is what the worker
+    /// left behind. It takes none of the measured time.
     pub(super) fn collect(
         worker: Option<Self>,
         began: i64,
         model: &[[u64; 2]],
+        duration: u64,
     ) -> Vec<(u64, Reading<u64>)> {
+        let started = worker.is_some();
         let mut samples = worker
             .and_then(|s| {
+                let _ = s.requests.send(Request::Left);
                 drop(s.requests);
                 s.thread.join().ok()
             })
@@ -136,6 +155,10 @@ impl Sampler {
                 _ => (earliest, Reading::missing(Reason::Unavailable)),
             };
             states.push((at, reading));
+        }
+        if started {
+            let left = samples.left.unwrap_or(Err(Reason::Unavailable));
+            states.push((duration, left.map_or_else(Reading::missing, Reading::known)));
         }
         states
     }
@@ -167,10 +190,25 @@ fn a_reply_ending_after_the_margin_cancels_the_walk() {
     let (stop, ended) = mpsc::channel();
     END_AFTER_MARGIN.set(Some(stop));
     let sampler = Sampler::start(Some(root), None).unwrap();
-    sampler.requests.send(Request { index: 0, ended }).unwrap();
+    sampler.requests.send(Request::Call(0, ended)).unwrap();
     drop(sampler.requests);
     let samples = sampler.thread.join().unwrap();
     assert_eq!(samples.rows[&0].1, Err(Reason::Unavailable));
+}
+
+#[test]
+fn the_last_reading_is_what_the_worker_left_behind() {
+    let scratch = crate::broker::tests::Scratch::new();
+    let file = scratch.0.join("file");
+    std::fs::write(&file, "one").unwrap();
+    let sampler = Sampler::start(Some(File::open(&scratch.0).unwrap()), None).unwrap();
+    let call = sampler.request(0).unwrap();
+    std::thread::sleep(Duration::from_millis(4 * MARGIN));
+    drop(call);
+    std::fs::write(&file, "two").unwrap();
+    // It goes into the queue after a walk, and it is not one of a call.
+    let rows = Sampler::collect(Some(sampler), boot_ms() - 1000, &[], 1000);
+    assert_eq!(rows, vec![(1000, Reading::known(2))]);
 }
 
 #[test]
@@ -184,6 +222,7 @@ fn only_samples_inside_a_reply_can_supply_a_state() {
             (3, (1551, Ok(3))),
             (4, (1800, Err(Reason::Limit))),
         ]);
+        samples.left = Some(Ok(5));
         samples
     });
     let sampler = Sampler { requests, thread };
@@ -198,6 +237,7 @@ fn only_samples_inside_a_reply_can_supply_a_state() {
             [600, 900],
             [900, 1100],
         ],
+        1100,
     );
     assert_eq!(
         rows,
@@ -207,6 +247,13 @@ fn only_samples_inside_a_reply_can_supply_a_state() {
             (450, Reading::missing(Reason::Unavailable)),
             (650, Reading::missing(Reason::Limit)),
             (950, Reading::missing(Reason::Unavailable)),
+            (1100, Reading::known(5)),
         ]
     );
+    // Without a thread, nothing was looked at. With a broken one, nobody knows.
+    assert_eq!(Sampler::collect(None, 1000, &[], 1100), vec![]);
+    let (requests, _) = mpsc::sync_channel(1);
+    let thread = std::thread::spawn(Samples::default);
+    let rows = Sampler::collect(Some(Sampler { requests, thread }), 1000, &[], 1100);
+    assert_eq!(rows, vec![(1100, Reading::missing(Reason::Unavailable))]);
 }

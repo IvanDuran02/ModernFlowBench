@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 #[cfg(test)]
+mod activity;
+#[cfg(test)]
 mod lab;
 #[cfg(test)]
 mod tests;

@@ -146,8 +146,9 @@ impl Recorder {
     ) -> Evidence {
         let mut seen = self.observations(report, watch);
         if let Ok(observed) = &mut seen {
+            let duration = observed.duration_ms;
             observed.file_states =
-                Sampler::collect(self.sampler.take(), self.began, &observed.model);
+                Sampler::collect(self.sampler.take(), self.began, &observed.model, duration);
         }
         Evidence {
             launch_ms: self.began as u64,

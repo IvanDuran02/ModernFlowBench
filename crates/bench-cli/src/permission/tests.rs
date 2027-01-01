@@ -580,47 +580,60 @@ fn only_a_terminal_on_both_sides_outside_ci_is_attended() {
     }
 }
 
-/// One hidden question. The keys follow as soon as it is visible.
-fn hidden_answer(keys: &'static [u8], stop: &AtomicBool) -> (Option<String>, String) {
+/// One hidden question. The keys follow as soon as it is visible. A shell can
+/// have stopped the command before that and gone on with it.
+fn hidden_answer(keys: &'static [u8], stop: &AtomicBool, shell: bool) -> (Option<String>, String) {
     let (person, command) = pseudo_terminal();
-    let mode = || format!("{:?}", tcgetattr(&command).unwrap());
-    let before = mode();
-    (&person).write_all(b"typed too early\n").unwrap();
-    let screen = person.try_clone().unwrap();
-    let watcher = std::thread::spawn(move || {
-        let more = |seen: &mut String| {
-            let limit = Timespec {
-                tv_sec: 5,
-                tv_nsec: 0,
-            };
-            let mut wait = [PollFd::new(&screen, PollFlags::IN)];
-            if poll(&mut wait, Some(&limit)) != Ok(1) {
-                // Ctrl+C ends the question, so that the test ends as well.
-                (&screen).write_all(b"\x03").unwrap();
-                panic!("nothing new on the terminal for 5 seconds after {seen:?}");
-            }
-            let mut some = [0; 4096];
-            let size = (&screen).read(&mut some).unwrap();
-            seen.push_str(std::str::from_utf8(&some[..size]).unwrap());
+    let before = tcgetattr(&command).unwrap();
+    let more = |person: &mut File, seen: &mut String| {
+        let limit = Timespec {
+            tv_sec: 5,
+            tv_nsec: 0,
         };
-        // What was typed too early is still shown, in the same piece or alone.
+        let mut wait = [PollFd::new(&*person, PollFlags::IN)];
+        let new = poll(&mut wait, Some(&limit)) == Ok(1);
+        assert!(new, "nothing new on the terminal for 5 s after {seen:?}");
+        let mut some = [0; 4096];
+        let size = person.read(&mut some).unwrap();
+        seen.push_str(std::str::from_utf8(&some[..size]).unwrap());
+    };
+    // Its echo shows that it has arrived before the question.
+    let mut person = person;
+    person.write_all(b"typed too early\n").unwrap();
+    let mut early = String::new();
+    while !early.contains('\n') {
+        more(&mut person, &mut early);
+    }
+    let usual = before.clone();
+    // The terminal belongs to the watcher. If that fails, it closes, and the
+    // question ends as well.
+    let watcher = std::thread::spawn(move || {
         let mut seen = String::new();
         while !seen.contains("Key: ") {
-            more(&mut seen);
+            more(&mut person, &mut seen);
         }
-        let (_, after) = seen.split_once("Key: ").unwrap();
-        let mut after = after.to_owned();
+        if shell {
+            tcsetattr(&person, OptionalActions::Now, &usual).unwrap();
+            let limit = Instant::now() + Duration::from_secs(5);
+            let shows = || tcgetattr(&person).unwrap().local_modes;
+            while shows().contains(LocalModes::ECHO) {
+                assert!(Instant::now() < limit, "keys are still shown");
+                sleep(Duration::from_millis(5));
+            }
+        }
         // Only from now on nothing is shown any more.
-        (&screen).write_all(keys).unwrap();
-        while !after.contains('\n') {
-            more(&mut after);
+        person.write_all(keys).unwrap();
+        while !seen.contains('\n') {
+            more(&mut person, &mut seen);
         }
-        after
+        (person, seen)
     });
     let output = command.try_clone().unwrap();
     let answer = hidden(&command, output, "Key:", stop);
-    assert_eq!(mode(), before);
-    (answer, watcher.join().unwrap())
+    let (_person, seen) = watcher.join().unwrap();
+    let after = tcgetattr(&command).unwrap();
+    assert_eq!(format!("{after:?}"), format!("{before:?}"));
+    (answer, seen)
 }
 
 #[test]
@@ -636,11 +649,13 @@ fn a_hidden_answer_is_never_shown() {
         (b"oc_sk\x03\n", None),
         (b"\x04", None),
     ] {
-        let (answer, seen) = hidden_answer(keys, &go);
-        assert_eq!(answer.as_deref(), expected);
-        assert_eq!(seen.trim_end_matches(['\r', '\n']), "", "{keys:?}");
+        for shell in [false, true] {
+            let (answer, seen) = hidden_answer(keys, &go, shell);
+            assert_eq!(answer.as_deref(), expected);
+            assert_eq!(seen, "Key: \r\n", "{keys:?} {shell}");
+        }
     }
     // Something else ends the command meanwhile.
-    let (answer, _) = hidden_answer(b"oc_sk", &AtomicBool::new(true));
+    let (answer, _) = hidden_answer(b"oc_sk", &AtomicBool::new(true), false);
     assert_eq!(answer, None);
 }

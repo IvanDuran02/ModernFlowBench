@@ -145,7 +145,8 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
         for name, script in packages.items():
             package = tmp / "packed" / name
             (package / "src").mkdir(parents=True)
-            manifest = f'[package]\nname = "{name}"\nversion = "1.0.0"\nedition = "2024"\n'
+            # The temporary folder can be below another workspace.
+            manifest = f'[workspace]\n[package]\nname = "{name}"\nversion = "1.0.0"\nedition = "2024"\n'
             (package / "Cargo.toml").write_text(manifest)
             (package / "build.rs").write_text(script)
             (package / "src/lib.rs").write_text("pub const TIMES: usize = 7;\n")

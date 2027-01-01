@@ -474,6 +474,11 @@ fn remote_reply_in_an_unknown_form_is_not_passed_on() {
         (format!("{good}data: {{\"cho\n\n\n"), unreadable("data")),
         (format!("{good}{}", other.trim_end()), Told::CutOff),
         (format!("{good}{other}"), unreadable("delta.text")),
+        // What follows says nothing yet.
+        (format!("{other}data:"), unreadable("delta.text")),
+        (format!("{other}data: "), unreadable("delta.text")),
+        (format!("{other}data: :\n"), unreadable("delta.text")),
+        (format!("{good}data: :\n"), Told::CutOff),
         (format!("{other}{good}"), unreadable("delta.text")),
         (format!("{good}{line}\n{line}"), unreadable("data")),
         // One object in two lines, and everything without empty lines.

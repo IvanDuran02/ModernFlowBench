@@ -9,12 +9,14 @@ use crate::broker::{self, Call, Id, Left, Outcome, Refusal, boot_ms};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fmt};
 
-/// How a call ended, in our own words. Nobody ever sees the provider's text.
+/// How a call ended, in our own words. Nobody ever sees the provider's text,
+/// except for a plain name of an error.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct End {
     pub case: Case,
-    /// What helps to find the cause: the status, curl's exit code, or the name
-    /// of a field that is missing or unknown. Often empty.
+    /// What helps to find the cause: the status with the kind of the error,
+    /// curl's exit code, or the name of a field that is missing or unknown.
+    /// Often empty.
     pub detail: String,
 }
 
@@ -145,7 +147,8 @@ impl OpenCodeGo {
 
     /// Whether the allowance is used up. This is not a model call.
     pub fn window(&mut self, left: &mut dyn FnMut() -> Option<Left>) -> Result<Window, End> {
-        window(self.sender.send(&Ask::Usage, left))
+        let sent = self.sender.send(&Ask::Usage, left);
+        window(sent, self.sender.key())
     }
 
     /// Why nothing more may be sent on this connection.
@@ -276,8 +279,22 @@ fn meaning(sent: Sent, key: &Key, provider_key: Id, now: i64) -> (End, Outcome) 
         (400 | 413 | 422, _) => (Case::BadRequest, uncertain()),
         _ => (Case::Unexpected, uncertain()),
     };
-    let detail = format!("status {status}");
+    let detail = refused(status, &error, key);
     (End { case, detail }, outcome)
+}
+
+/// The status and the kind of the error, if that is a plain name. The text next
+/// to it can quote the request or the account, so nobody ever sees that.
+fn refused(status: u16, error: &Value, key: &Key) -> String {
+    let plain = |name: &&str| {
+        (1..=32).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_')
+            && !key.is_in(name.as_bytes())
+    };
+    match error["error"]["type"].as_str().filter(plain) {
+        Some(name) => format!("status {status}, {name}"),
+        None => format!("status {status}"),
+    }
 }
 
 fn uncertain() -> Outcome {
@@ -301,7 +318,7 @@ pub enum Window {
 }
 
 /// What the usage page says. Anything but a clear answer stops.
-pub(super) fn window(sent: Sent) -> Result<Window, End> {
+pub(super) fn window(sent: Sent, key: &Key) -> Result<Window, End> {
     let (status, body) = match sent {
         Sent::Reply { status, body, .. } => (status, body),
         Sent::Unsent(Reason::Tool | Reason::Start) => return Err(Case::Program.into()),
@@ -316,7 +333,8 @@ pub(super) fn window(sent: Sent) -> Result<Window, End> {
         _ => Some(Case::Unexpected),
     };
     if let Some(case) = case {
-        let detail = format!("status {status}");
+        let error: Value = serde_json::from_slice(&body).unwrap_or_default();
+        let detail = refused(status, &error, key);
         return Err(End { case, detail });
     }
     let unreadable = |field: String| End {

@@ -30,7 +30,7 @@ fn accepted() -> Locked {
 }
 
 /// Everything except the digest of the build.
-fn agent(path: &Path) -> Installed {
+pub(super) fn agent(path: &Path) -> Installed {
     let policy = Policy::new(accepted().expected(), "gpt-5", None).unwrap();
     let start = start(&policy);
     Installed::pinned(tools(path).unwrap(), policy, Some(start))
@@ -43,7 +43,7 @@ fn relay(files: &[&str], body: &str) -> Relay {
         fs::write(scratch.0.join(name), "rules").unwrap();
     }
     let program = format!("#!/usr/bin/python3 -IS\nimport json, os, sys\n{body}");
-    Relay::of(scratch, &program, "", "", agent)
+    Relay::of(scratch, &program, &[], agent)
 }
 
 #[test]

@@ -198,7 +198,13 @@ fn remote_answer_counts_only_with_proof() {
             (Sent::Reply { status: 200, .. }, Case::NoBill) => "usage.cost",
             (Sent::Reply { status: 200, .. }, Case::Unreadable) => "content",
             (Sent::Reply { status: 200, .. }, _) => "",
-            (Sent::Reply { status, .. }, _) => &format!("status {status}"),
+            (Sent::Reply { status, body, .. }, _) => {
+                let error: Value = serde_json::from_slice(body).unwrap_or_default();
+                match error["error"]["type"].as_str() {
+                    Some(kind) => &format!("status {status}, {kind}"),
+                    None => &format!("status {status}"),
+                }
+            }
             (Sent::Unsent(Reason::Curl(Some(code))), _)
             | (Sent::Unknown(Reason::Curl(Some(code)), _), _) => &format!("curl {code}"),
             _ => "",
@@ -210,6 +216,48 @@ fn remote_answer_counts_only_with_proof() {
         let sent = unknown(Reason::Curl(Some(code)));
         let expected = (Case::Closed, format!("curl {code}"), broken.into());
         assert_eq!(judged(sent), expected);
+    }
+}
+
+/// The provider's text can quote the request or name the account.
+#[test]
+fn remote_refusal_shows_only_a_plain_name_of_the_provider() {
+    let key = Key::new("key_of_ann").unwrap();
+    let long = "a".repeat(32);
+    for (error, shown) in [
+        (json!({"type":"invalid_request_error"}), true),
+        (json!({"type":"ModelError"}), true),
+        (json!({"type":long}), true),
+        (json!({"type":format!("{long}a")}), false),
+        (json!({"type":""}), false),
+        (json!({"type":"no such model"}), false),
+        (json!({"type":"ann@example.com"}), false),
+        (json!({"type":"error\n"}), false),
+        (json!({"type":"error\u{e9}"}), false),
+        (json!({"type":"account_5"}), false),
+        (json!({"type":"the_key_of_ann"}), false),
+        (json!({"type":5}), false),
+        (json!({"type":["error"]}), false),
+        (json!({"type":{"error":"error"}}), false),
+        (json!({}), false),
+        (json!("error"), false),
+    ] {
+        let kind = error["type"].as_str().filter(|_| shown);
+        let detail = kind.map_or("status 400".into(), |kind| format!("status 400, {kind}"));
+        let mut body = json!({"type":"error","error":error});
+        if body["error"].is_object() {
+            body["error"]["message"] = json!("private");
+            body["error"]["code"] = json!("private");
+        }
+        let (end, outcome) = judge(answer(400, None, &body), &key, Id::of(b"operation"), NOW);
+        let expected = |case| End {
+            case,
+            detail: detail.clone(),
+        };
+        assert_eq!(end, expected(Case::BadRequest), "{body}");
+        assert_eq!(brief(&outcome), "uncertain None");
+        let page = window(answer(400, None, &body), &key);
+        assert_eq!(page, Err(expected(Case::Unexpected)), "{body}");
     }
 }
 
@@ -305,6 +353,7 @@ fn remote_bill_from_outside_counts_whatever_happened_to_the_reply() {
             for text in [
                 piece.to_string(),
                 serde_json::to_string_pretty(&piece).unwrap(),
+                piece.to_string().replace("\":", "\" : "),
             ] {
                 let text = format!("data: {}\n\n", text.replace('\n', ""));
                 let broken = Sent::Unknown(Reason::Curl(Some(56)), text.into());
@@ -323,6 +372,7 @@ fn remote_bill_from_outside_counts_whatever_happened_to_the_reply() {
 
 #[test]
 fn remote_window_is_open_only_if_the_page_says_so() {
+    let key = Key::new(&planted()).unwrap();
     let page = |limits: [Value; 3]| {
         let [rolling, weekly, monthly] = limits;
         answer(
@@ -387,7 +437,7 @@ fn remote_window_is_open_only_if_the_page_says_so() {
         (unknown(Reason::Key), stop(Case::KeyReturned, "")),
     ] {
         let what = format!("{sent:?}");
-        assert_eq!(window(sent), expected, "{what}");
+        assert_eq!(window(sent, &key), expected, "{what}");
     }
 }
 

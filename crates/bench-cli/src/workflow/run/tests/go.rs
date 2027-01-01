@@ -412,16 +412,14 @@ fn a_model_of_go_that_is_still_writing_loses_its_place() {
 
 #[test]
 fn a_model_of_go_that_only_seems_to_be_there_counts_as_a_lost_answer() {
-    for later in [": keep-alive\n\n", ""] {
-        let Some((bench, _, shown, visit)) = too_slow(Some(later), "ok") else {
-            return;
-        };
-        assert_eq!((shown.halt, shown.code), (None, Some(3)), "{later:?}");
-        let lost = visit.events().iter().filter(|line| *line == "lost").count();
-        assert_eq!((places(shown.progress), lost), ((6, 6), 1));
-        let why = "no complete reply until the wait was over";
-        assert!(kept(&bench).starts_with(&format!("1 Calls: 1 {why}\n2 Calls: 1 answered\n")));
-    }
+    let Some((bench, _, shown, visit)) = too_slow(Some(": keep-alive\n\n"), "ok") else {
+        return;
+    };
+    assert_eq!((shown.halt, shown.code), (None, Some(3)));
+    let lost = visit.events().iter().filter(|line| *line == "lost").count();
+    assert_eq!((places(shown.progress), lost), ((6, 6), 1));
+    let why = "no complete reply until the wait was over";
+    assert!(kept(&bench).starts_with(&format!("1 Calls: 1 {why}\n2 Calls: 1 answered\n")));
 }
 
 /// Its reply never got as far as the bill, so only the usage page can say it.

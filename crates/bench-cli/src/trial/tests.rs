@@ -1072,6 +1072,15 @@ pub(super) fn twice<T>(mut case: impl FnMut() -> Option<T>) -> T {
     case().or_else(&mut case).expect("both trials were stalled")
 }
 
+/// Cases that mostly wait do not have to wait one after the other.
+fn at_once<T: Sync>(cases: &[T], run: impl Fn(&T) -> Option<()> + Sync) {
+    std::thread::scope(|scope| {
+        for case in cases {
+            scope.spawn(|| twice(|| run(case)));
+        }
+    });
+}
+
 #[test]
 fn only_a_measured_stall_can_replace_a_timeout() {
     use End::{Cancelled, Interrupted, OutOfMemory, Timeout};
@@ -1132,7 +1141,7 @@ fn only_a_measured_stall_can_replace_an_exit() {
 #[test]
 fn a_late_worker_is_not_always_to_blame() {
     let plan = hasty();
-    let wait = |exit| {
+    let wait = &|exit| {
         let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
         *fake.0.exit.lock().unwrap() = exit;
         let account = Account::new(1, 1);
@@ -1145,7 +1154,7 @@ fn a_late_worker_is_not_always_to_blame() {
         let inference = account.inference(&turn, &mut slow).unwrap();
         runner.run(turn, Some(inference), &never()).unwrap()
     };
-    for (exit, end) in [
+    let cases = [
         ((None, Some(0)), End::Timeout),
         ((None, Some(1)), End::OutOfMemory),
         ((None, None), End::Interrupted),
@@ -1153,9 +1162,12 @@ fn a_late_worker_is_not_always_to_blame() {
         ((Some(1), Some(0)), End::Timeout),
         ((Some(127), Some(0)), End::Interrupted),
         ((Some(129), Some(0)), End::Interrupted),
-    ] {
-        check_end(end, exit, || wait(exit));
-    }
+    ];
+    std::thread::scope(|scope| {
+        for (exit, end) in cases {
+            scope.spawn(move || check_end(end, exit, || wait(exit)));
+        }
+    });
 }
 
 #[test]
@@ -1510,7 +1522,7 @@ fn nothing_is_sent_while_a_journal_is_busy() {
 #[test]
 fn a_pause_is_not_held_against_a_worker() {
     let plan = locked();
-    for (answers, lasting) in [(false, false), (false, true), (true, false)] {
+    let check = &|answers: bool, lasting: bool| {
         let end = [End::Interrupted, End::Collected][usize::from(answers)];
         let fake = Fake::new(move |inside, _| {
             assert!(inside.ask(1).is_some());
@@ -1534,7 +1546,12 @@ fn a_pause_is_not_held_against_a_worker() {
         assert!((1_000..=report.duration_ms.unwrap()).contains(&report.paused_ms.unwrap()));
         let receipt = &runner.receipts().unwrap()[0];
         assert_eq!(runner.trial(receipt).unwrap().report(), report);
-    }
+    };
+    std::thread::scope(|scope| {
+        for (answers, lasting) in [(false, false), (false, true), (true, false)] {
+            scope.spawn(move || check(answers, lasting));
+        }
+    });
 }
 
 /// Simulate a coordinator that only resumes from its last read at EOF.

@@ -361,6 +361,8 @@ mod tests {
     thread_local! {
         pub(super) static WAITING: Cell<Option<Pooled>> = const { Cell::new(None) };
         static REPORTS: Cell<u32> = const { Cell::new(0) };
+        /// How long others go on reporting, from the first reading on.
+        static UNTIL: Cell<i64> = const { Cell::new(0) };
         static DURING: Cell<i64> = const { Cell::new(0) };
         static ELAPSED: Cell<i64> = const { Cell::new(0) };
     }
@@ -369,10 +371,14 @@ mod tests {
         broker::boot_ms() + ELAPSED.get()
     }
 
+    /// Longer than the whole trial of one second. A number of readings could
+    /// take more than the ten seconds of the handoff on a busy computer.
     fn compete(owner: &Controller) {
         owner.pressure().unwrap();
-        REPORTS.set(REPORTS.get() - 1);
-        if REPORTS.get() != 0 {
+        if UNTIL.get() == 0 {
+            UNTIL.set(boot_ms() + 1_100);
+        }
+        if boot_ms() < UNTIL.get() {
             HOOK.set(Some(compete));
         }
     }
@@ -420,14 +426,12 @@ mod tests {
                 });
                 let mut runner = fake.create(&plan).unwrap();
                 let turn = runner.turn().unwrap().unwrap();
-                // Attach the pool only for the final check. Even the minimum
-                // wait of 27 ticks exceeds the entire one-second trial.
+                // Attach the pool only for the final check.
                 let (_dir, pool) = waiting();
                 WAITING.set(Some(pool));
-                REPORTS.set(27);
                 HOOK.set(Some(compete));
                 let trial = runner.run(turn, None, &AtomicBool::new(false)).unwrap();
-                assert_eq!(REPORTS.get(), 0);
+                assert!(UNTIL.take() != 0 && HOOK.take().is_none());
                 let duration = trial.report().duration_ms.unwrap();
                 let receipt = runner.receipts().unwrap().remove(0);
                 let activity = runner.activity(&receipt).unwrap().unwrap();

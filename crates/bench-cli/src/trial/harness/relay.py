@@ -35,6 +35,7 @@ settled = threading.Event()  # No request waits for its reply.
 settled.set()
 closing = os.pipe()  # Readable as soon as the relay is about to end.
 printed = bytearray()  # The latest output, for a program that fails.
+begun = 0  # Bytes of the last line that the coordinator has already.
 
 
 def encode(value):
@@ -56,17 +57,46 @@ def write(data):
         os._exit(1)  # The coordinator is gone.
 
 
-def last(**fields):
-    data = line(**fields)
+def opening():
+    """How every line begins, whatever it says."""
+    return line()[:-2] + b","
+
+
+def begin():
+    """The program does not wait for its reply any more, so only one line can
+    follow. Say so now: a provider limit may come before the relay knows which."""
+    global begun
+    # If this is taken, that line is on its way. Its writer may wait for this
+    # thread, so never wait for the writer.
+    if output.acquire(blocking=False):
+        write(opening())
+        begun = len(opening())
+        output.release()
+
+
+def last(data):
+    """Nothing can follow this line."""
     output.acquire()
-    write(data)
+    write(data[begun:])
+
+
+def stopped():
+    """The coordinator stops the sandbox. A status would look like the program's."""
+    sys.stdin.buffer.read()
+    os._exit(1)
 
 
 def fail(error):
-    last(error=error)
-    # The coordinator stops the sandbox. A status would look like the program's.
-    sys.stdin.buffer.read()
-    os._exit(1)
+    last(line(error=error))
+    stopped()
+
+
+def too_long(request):
+    """Pass on a line that nobody accepts, as a script would. The coordinator
+    looks for grader markers in all that it reads, which is this much. A
+    conversation grows at its end, so what is missing was in an earlier request."""
+    last(opening() + request[len(opening()) - settings["max_request"]:])
+    stopped()
 
 
 def ended(seconds=0):
@@ -95,7 +125,7 @@ def leave(status):
     settle_activity()
     if (left := unsent() + printed) and output.acquire(timeout=0.1):
         data = line(dropped=left.decode(errors="surrogateescape"))
-        data = data[:most - 1].rstrip(b"\n")
+        data = data[begun:most - 1].rstrip(b"\n")
         try:
             peer = socket.socket(fileno=os.dup(sys.stdout.fileno()))
             # The coordinator can be busy with a call. Never wait for that.
@@ -122,7 +152,7 @@ def finish(answer):
                 data = data[:-1]  # It ends with a part of a character.
     except Exception:
         pass  # None of that is worth the answer.
-    last(**fields)
+    last(line(**fields))
     # The coordinator may still be busy with a request. It gives up on a worker
     # that does not read the reply, and then the answer would be lost.
     settled.wait()
@@ -493,12 +523,6 @@ class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         return super().parse_request() or self.send_error()
 
-    def check(self, size):
-        if size > settings["max_request"]:
-            if not gone(self.connection):
-                fail("request_too_large")
-            raise ValueError("request too large")
-
     def do_POST(self):
         lengths = self.headers.get_all("Content-Length", [])
         if (self.path != "/v1/chat/completions" or len(lengths) != 1
@@ -511,16 +535,20 @@ class Handler(BaseHTTPRequestHandler):
             if not data:
                 raise ConnectionError("request cut off")
             rest -= len(data)
+            kept += data
             # One that is too large is read as well. Only behind it can the relay
             # see whether the program has closed the connection.
-            kept += data[:max(0, start + settings["max_request"] - len(kept))]
+            del kept[start:max(start, len(kept) - settings["max_request"])]
         self.server.reading = False
-        self.check(size)
         self.server.number += 1
         number = self.server.number
-        body = kept[start:].decode()
-        request = line(infer=dict(id=number, input=body))
-        self.check(len(request))
+        # The rest of one that is too large can begin within a character.
+        errors = "strict" if size <= settings["max_request"] else "replace"
+        request = line(infer=dict(id=number, input=kept[start:].decode(errors=errors)))
+        if len(request) > settings["max_request"]:
+            if not gone(self.connection):
+                too_long(request[:-1])
+            raise ValueError("request too large")
         with output:
             # A call must not cost anything if nobody waits for the reply. A
             # program closes its connections just before it is gone.
@@ -535,8 +563,10 @@ class Handler(BaseHTTPRequestHandler):
             watch = select.poll()
             watch.register(sys.stdin, select.POLLIN)
             watch.register(self.connection, select.POLLRDHUP)
-            if sys.stdin.fileno() not in dict(watch.poll()) and not ended(grace):
-                fail("broken_exchange")
+            if sys.stdin.fileno() not in dict(watch.poll()):
+                begin()
+                if not ended(grace):
+                    fail("broken_exchange")
             raw = sys.stdin.buffer.readline(frame + 1)
         finally:
             settled.set()

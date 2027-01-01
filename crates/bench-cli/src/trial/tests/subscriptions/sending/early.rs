@@ -95,61 +95,67 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
         for (edit, after, complete, end, grade) in cases {
             let plan = &plan;
             scope.spawn(move || {
-                let fake = finishing(edit.clone(), after);
-                let (mut runner, _dir, broker, _) = start(&fake, plan);
-                let began = boot_ms();
-                let mut provider = Counting(vec![], |call: &Call<'_>| {
-                    sending_ends(call);
-                    sleep(Duration::from_millis(700));
-                    if end == End::Collected {
-                        // The edit was taken before that.
-                        for entry in fs::read_dir(&fake.0.scratch.0).unwrap() {
-                            let file = entry.unwrap().path().join("work").join(RATES);
-                            if file.exists() {
-                                fs::write(file, "#error too late\n").unwrap();
+                twice(|| {
+                    let fake = finishing(edit.clone(), after);
+                    let (mut runner, _dir, broker, _) = start(&fake, plan);
+                    let began = boot_ms();
+                    let mut provider = Counting(vec![], |call: &Call<'_>| {
+                        sending_ends(call);
+                        sleep(Duration::from_millis(700));
+                        if end == End::Collected {
+                            // The edit was taken before that.
+                            for entry in fs::read_dir(&fake.0.scratch.0).unwrap() {
+                                let file = entry.unwrap().path().join("work").join(RATES);
+                                if file.exists() {
+                                    fs::write(file, "#error too late\n").unwrap();
+                                }
                             }
                         }
+                        match complete {
+                            true => reply(1),
+                            false => Outcome::Late,
+                        }
+                    });
+                    let waits = Waits::default();
+                    let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
+                    let waits = waits.into_inner();
+                    if trial.report().paused_ms >= Some(1_000) {
+                        return None;
                     }
-                    match complete {
-                        true => reply(1),
-                        false => Outcome::Late,
+                    assert!(boot_ms() - began >= 3_700);
+                    let name = format!("{after:?} {complete} {grade}");
+                    assert_eq!(ended(&trial).0, end, "{name}");
+                    assert_eq!(provider.0.len(), 1, "{name}");
+                    let call = if complete { Accepted } else { Uncertain };
+                    assert_eq!(outcomes(&trial), [call], "{name}");
+                    assert!(!runner.lost_a_reply(), "{name}");
+                    // The rest of the call was no time of the worker.
+                    let ms = trial.report().duration_ms.unwrap();
+                    let receipt = runner.receipts().unwrap().remove(0);
+                    let activity = runner.activity(&receipt).unwrap().unwrap();
+                    let observed = activity.observed().get().unwrap();
+                    let busy = &observed.model;
+                    assert_eq!(busy.len(), 1, "{name}");
+                    assert!(busy[0][1] <= ms, "{name}: {busy:?} {ms}");
+                    assert_eq!(
+                        trial.provider().unwrap().allowance_wait_ms,
+                        Measure::known(0)
+                    );
+                    assert_eq!(trial.report().paused_ms, Some(0), "{name}");
+                    if end == End::Collected {
+                        assert!(ms < 3_000, "{name}: {ms}");
+                        let [Wait::Bill(until)] = waits[..] else {
+                            panic!("{name}: {waits:?}")
+                        };
+                        assert!(until > began + 3_000, "{name}");
+                    } else {
+                        assert!(ms >= 3_000, "{name}: {ms}");
+                        assert_eq!(waits, [], "{name}");
                     }
-                });
-                let waits = Waits::default();
-                let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
-                let waits = waits.into_inner();
-                assert!(boot_ms() - began >= 3_700);
-                let name = format!("{after:?} {complete} {grade}");
-                assert_eq!(ended(&trial).0, end, "{name}");
-                assert_eq!(provider.0.len(), 1, "{name}");
-                let call = if complete { Accepted } else { Uncertain };
-                assert_eq!(outcomes(&trial), [call], "{name}");
-                assert!(!runner.lost_a_reply(), "{name}");
-                // The rest of the call was no time of the worker.
-                let ms = trial.report().duration_ms.unwrap();
-                let receipt = runner.receipts().unwrap().remove(0);
-                let activity = runner.activity(&receipt).unwrap().unwrap();
-                let observed = activity.observed().get().unwrap();
-                let busy = &observed.model;
-                assert_eq!(busy.len(), 1, "{name}");
-                assert!(busy[0][1] <= ms, "{name}: {busy:?} {ms}");
-                assert_eq!(
-                    trial.provider().unwrap().allowance_wait_ms,
-                    Measure::known(0)
-                );
-                assert_eq!(trial.report().paused_ms, Some(0), "{name}");
-                if end == End::Collected {
-                    assert!(ms < 3_000, "{name}: {ms}");
-                    let [Wait::Bill(until)] = waits[..] else {
-                        panic!("{name}: {waits:?}")
-                    };
-                    assert!(until > began + 3_000, "{name}");
-                } else {
-                    assert!(ms >= 3_000, "{name}: {ms}");
-                    assert_eq!(waits, [], "{name}");
-                }
-                assert_eq!(runner.turn().unwrap().unwrap().cell, 1, "{name}");
-                check_grade(runner, &fake, plan, grade);
+                    assert_eq!(runner.turn().unwrap().unwrap().cell, 1, "{name}");
+                    check_grade(runner, &fake, plan, grade);
+                    Some(())
+                })
             });
         }
     });

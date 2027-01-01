@@ -842,7 +842,7 @@ impl<'p> Runner<'p> {
         };
         #[cfg(test)]
         {
-            talk.operations = tests::UNSENT_ROWS.take();
+            talk.operations = tests::UNSENT_ROWS.take().map_or(0, |rows| rows());
             talk.offline = tests::OFFLINE.take();
             talk.breaks.all = tests::BROKEN.take();
         }
@@ -1252,7 +1252,6 @@ fn decode(
     let wrong = || (End::Protocol, format!("message {number}"));
     match message.ok_or_else(wrong)? {
         wire::Message::Answer(answer, _) => Ok(ControlFlow::Break(answer)),
-        wire::Message::TooLarge => Err(harness::too_large()),
         wire::Message::BrokenExchange => Err(harness::broken_exchange()),
         wire::Message::Infer { id, .. } if id != number => Err(wrong()),
         wire::Message::Infer { input, .. } => Ok(ControlFlow::Continue(input)),

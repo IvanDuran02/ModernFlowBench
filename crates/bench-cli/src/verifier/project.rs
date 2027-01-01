@@ -454,7 +454,11 @@ fn service(
         .ok()?;
     let questions = job["inputs"].as_array().map_or(0, Vec::len);
     let nonce = u128::from_be_bytes(random);
-    let mut child = command(tools, source, packages, pin, questions, nonce)
+    let mut command = command(tools, source, packages, pin, questions, nonce);
+    // Without this, a lab cannot tell which part of the evidence was lost.
+    #[cfg(test)]
+    command.stderr(std::process::Stdio::inherit());
+    let mut child = command
         .env("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR")?)
         .spawn()
         .ok()?;

@@ -112,8 +112,8 @@ def finish(answer):
     settle_activity()
     fields = dict(answer=answer.decode(errors="surrogateescape"))
     try:
-        room = settings["max_request"] - len(line(dropped="", **fields))
-        data = encode(unsent().decode(errors="replace"))[1:-1][:max(0, min(room, most))]
+        # Even the longest answer leaves enough room for it.
+        data = encode(unsent().decode(errors="replace"))[1:-1][:most]
         while data:
             try:
                 fields["dropped"] = json.loads(b'"%b"' % data)

@@ -102,6 +102,7 @@ Some things stay unknown or can mislead:
 
 - The [requirements for trials](trials.md#requirements) and ripgrep as `/usr/bin/rg`. Without it, OpenCode's `glob` and `grep` fail in the sandbox, because they cannot download it. `Installed::opencode` refuses such a computer.
 - About 22 MB of `/tmp` and 1 to 4 MB of the home folder for OpenCode itself. In the lab 512 MiB of memory, 96 processes and threads and 64 MiB for each of these folders were enough, without a compiler and with up to five commands at once. With eight in one reply, the process that starts all commands of OpenCode stopped every time, and with it their results. With 2 GiB and 1,000 processes it did not.
+- For a request of 8 MiB, which only a very wide window reaches, the relay takes up to 105 MiB more for a moment.
 - About one second until the first request.
 
 ## Reproduce

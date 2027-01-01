@@ -154,6 +154,8 @@ wait("go")
 "#;
 
 const SESSION: &str = "00000000000000000000000000000001";
+/// How much of what it left behind the relay passes on.
+const MOST_LEFT: usize = 1 << 20;
 
 fn answer(text: &str) -> wire::Message {
     wire::Message::Answer(text.into(), String::new())
@@ -519,7 +521,7 @@ fn installed_leftovers_are_checked_for_markers() {
     assert_eq!(half(0, marker), found);
     assert_eq!(half(0, &marker.replace("mfb", r"\u006dfb")), found);
     assert_eq!(half(0, "private text"), good);
-    let limit = (wire::MAX_REQUEST / 2) - marker.len();
+    let limit = MOST_LEFT - marker.len();
     assert_eq!(half(limit, marker), found);
     assert_eq!(half(limit + 1, marker), good);
 
@@ -653,7 +655,7 @@ fn installed_relay_sends_no_request_after_the_end() {
             &format!("{length} + b'x' * {}", large - 1),
             "b'x'",
             wire::Message::TooLarge,
-            &"x".repeat(wire::MAX_REQUEST / 2),
+            &"x".repeat(MOST_LEFT),
         ),
     ] {
         let close = "peer.close()\nopen(\"closed\", \"w\").close()\nwait(\"leave\")";
@@ -686,7 +688,7 @@ fn installed_relay_sends_no_request_after_the_end() {
 
 #[test]
 fn installed_leftovers_never_cost_the_answer() {
-    let most = wire::MAX_REQUEST / 2;
+    let most = MOST_LEFT;
     let program = |answer: &str, body: &str| {
         let head = "head.replace(b'Length: ', b'Length: 1900')";
         ending("body", "done", 0.)
@@ -709,18 +711,13 @@ fn installed_leftovers_never_cost_the_answer() {
         assert!(relay.message() == Some(message), "{body}");
         relay.ends(0);
     }
-    // The coordinator refuses these answers. This must not change the reason.
-    for count in [250_000, 500_000] {
-        let mut relay = Relay::patient(&program(&print(count), "b'x' * 1_200_000"));
-        let line = relay.line().unwrap();
-        let answer = 6 * count;
-        assert!(line.len() > answer);
-        assert_eq!(line.len() < wire::MAX_REQUEST, answer < wire::MAX_REQUEST);
-        let field = br#","dropped":"x"#;
-        let some = line.windows(field.len()).any(|part| part == field);
-        assert_eq!(some, answer < wire::MAX_REQUEST);
-        relay.ends(0);
-    }
+    // Even behind the longest answer there is room for all of it.
+    let longest = print(wire::MAX_FRAME);
+    let mut relay = Relay::patient(&program(&longest, "b'x' * 1_200_000"));
+    let line = String::from_utf8(relay.line().unwrap()).unwrap();
+    assert!(line.contains(&format!(r#","dropped":"{}""#, "x".repeat(most))));
+    assert!((6 * wire::MAX_FRAME + most..wire::MAX_REQUEST).contains(&line.len()));
+    relay.ends(0);
     // Nobody waits for a process that the program has left behind. The relay
     // has a minute here, and this test does not.
     for (first, then, rest) in [

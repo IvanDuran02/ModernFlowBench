@@ -260,10 +260,16 @@ impl<'a> Lab<'a> {
     fn replies(&mut self) {
         // More than curl's own limit for a second look at the size.
         let large = format!("{{\"text\":\"{}\"}}", "\\\"\u{e9}".repeat(MAX_BODY / 4 - 5));
+        // The worst that fits: every character needs a backslash, or a line of
+        // the configuration could start with an @.
+        let fill = |text: &str| format!("{{{}", text.repeat(MAX_BODY))[..MAX_BODY].to_owned();
+        let (quotes, files) = (fill("\\\""), fill("@"));
         let small = "{\"text\":\"a \\\"quote\\\"\",\n\r\t\"x\":\"@\"}";
         for (mode, body, status, retry_after, size) in [
             ("good", small, 200, None, 15),
             ("good", &large, 200, None, 15),
+            ("good", &quotes, 200, None, 15),
+            ("good", &files, 200, None, 15),
             ("redirect", small, 307, None, 0),
             ("417", small, 417, None, 0),
             ("417", &large, 417, None, 0),

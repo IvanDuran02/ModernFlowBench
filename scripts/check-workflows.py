@@ -6,6 +6,8 @@ file too, so this makes a change visible and is no barrier. The barrier is that
 GitHub holds no key and no runner of ours."""
 
 import re
+import subprocess
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -14,6 +16,11 @@ FOLDER = Path(__file__).resolve().parents[1] / ".github/workflows"
 EVENTS = {"push", "pull_request", "schedule", "workflow_dispatch", "workflow_call"}
 READ = {"contents": "read", "actions": "read"}
 LOCAL = "./.github/workflows/"
+# The only workflow that can follow a run of a pull request with the right to write. Its job has to skip such a
+# run, may write nothing but issues, and can neither load code nor put the text of a run into a command.
+ALERT = "alert.yml"
+OWN_RUNS = ("contains(fromJSON('[\"schedule\", \"workflow_dispatch\"]'), github.event.workflow_run.event)"
+            " && github.event.workflow_run.conclusion != 'success'")
 
 
 def problems(sources):
@@ -32,7 +39,7 @@ def problems(sources):
     while more := {called for name in open_to_all for called in uses[name] & flows.keys()} - open_to_all:
         open_to_all |= more
     for name, flow in flows.items():
-        if extra := events[name] - EVENTS:
+        if extra := events[name] - EVENTS - ({"workflow_run"} if name == ALERT else set()):
             found.append(f"{name}: event {', '.join(sorted(extra))}")
         if re.search(r"\bsecrets\b", sources[name], re.I):
             found.append(f"{name}: secrets")
@@ -48,7 +55,37 @@ def problems(sources):
             rights = job.get("permissions", {})
             if name in open_to_all and not (isinstance(rights, dict) and rights.items() <= READ.items()):
                 found.append(f"{name}: {title} can write")
+            if name == ALERT:
+                if job.get("if") != OWN_RUNS:
+                    found.append(f"{name}: {title} does not skip pull requests")
+                if rights != {"issues": "write"}:
+                    found.append(f"{name}: {title} needs issues only")
+                if "uses" in job or any("uses" in step or "${{" in step["run"] for step in job["steps"]):
+                    found.append(f"{name}: {title} uses more than the name and the link of the run")
     return found
+
+
+def check_alert(sources):
+    """Run the commands of the alert with a stand-in for gh."""
+    flow = yaml.safe_load(sources[ALERT])
+    watched = [yaml.safe_load(sources[name])["name"] for name in ("ci.yml", "labs.yml")]
+    assert flow[True] == {"workflow_run": {"workflows": watched, "types": ["completed"], "branches": ["main"]}}, (
+        "follow the full list and the labs on main"
+    )
+    [job] = flow["jobs"].values()
+    [step] = job["steps"]
+    with tempfile.TemporaryDirectory() as folder:
+        gh = Path(folder, "gh")
+        gh.write_text('#!/bin/sh\ncase "$*" in *--jq*) echo "$OPEN" ;; *) printf "%s\\n" "$@" ;; esac\n')
+        gh.chmod(0o700)
+        for number, called in [("", ["repos/some/project/issues", "-f", "title=CI failed on main"]),
+                               ("7", ["repos/some/project/issues/7/comments"])]:
+            env = {"PATH": f"{folder}:/usr/bin:/bin", "OPEN": number, "NAME": "CI", "RUN": "https://github.com/run/1",
+                   "GITHUB_REPOSITORY": "some/project", "GITHUB_SERVER_URL": "https://github.com"}
+            shown = subprocess.run(["bash", "-e", "-c", step["run"]], env=env, stdout=subprocess.PIPE, text=True,
+                                   check=True, timeout=10).stdout.split("\n")
+            want = ["api", "--silent", *called, "-f", "body=https://github.com/run/1 did not pass. Its page names what failed."]
+            assert shown[:len(want)] == want, shown
 
 
 def check():
@@ -80,10 +117,17 @@ def check():
         ("setup.yml", "permissions:\n  contents: read\n", "", "permissions of the whole workflow"),
         ("release.yml", "permissions:\n  contents: read\n\n", "permissions: write-all\n\n",
          "permissions of the whole workflow"),
+        ("alert.yml", '["schedule", "workflow_dispatch"]', '["schedule", "pull_request"]', "does not skip pull requests"),
+        ("alert.yml", "      issues: write\n", "      issues: write\n      contents: write\n", "needs issues only"),
+        ("alert.yml", "    permissions:\n      issues: write\n", "", "needs issues only"),
+        ("alert.yml", "    steps:\n", "    steps:\n      - uses: actions/checkout@v7\n", "uses more than the name"),
+        ("alert.yml", 'title="$NAME', 'title="${{ github.event.workflow_run.display_title }}', "uses more than the name"),
+        ("alert.yml", "  workflow_run:\n", "  issue_comment:\n  workflow_run:\n", "event issue_comment"),
     ]:
         assert old in sources[name], f"Update the example for {name}: {answer}"
         found = problems(sources | {name: sources[name].replace(old, new, 1)})
         assert len(found) == 1 and answer in found[0], f"{answer}: {found}"
+    check_alert(sources)
     print(f"No pull request can reach a secret, write access or a runner of ours in {len(sources)} workflows.")
 
 

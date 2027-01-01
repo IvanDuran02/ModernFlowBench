@@ -11,6 +11,7 @@ import sys
 import tempfile
 from collections import Counter
 from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -77,10 +78,14 @@ raise SystemExit(101)
         result = run(work, "core", "parent")
     assert runner["caught_failure"](result, "parent"), "child output inside the summary"
     assert not runner["caught_failure"](result, "other"), "a failure of a different test"
+    # One that escapes or hangs must not hide the next ones.
     passed = subprocess.CompletedProcess([], 0, "from libtest", "from a child")
-    with patch.dict(names, {"run": lambda *_: passed}):
-        error = rejected(replay, work, [case], [0])
-    assert "from libtest" in error and "from a child" in error, "show both when a mistake escapes"
+    runs = Mock(side_effect=[passed, subprocess.TimeoutExpired("cargo", 180), result])
+    with patch.dict(names, {"run": runs}), redirect_stdout(StringIO()) as shown:
+        assert replay(work, [case] * 3, [0, 1, 2]) == [2], "only the last one was caught"
+    shown = shown.getvalue()
+    assert "from libtest\nfrom a child\n" in shown and "Stopped after 180 seconds" in shown, "show why a mistake escapes"
+    assert shown.count("::error title=Known mistakes::Mutation escaped parent: right\n") == 2, "name each on the page"
     assert (work / "sample").read_text() == "right", "take each mistake out again"
 
 
@@ -180,6 +185,157 @@ with tempfile.TemporaryDirectory() as directory:
     check_limits(Path(directory))
 
 
+def check_items():
+    """Find what differs between two versions, and count what could reach further as the whole file."""
+    everything = "everything"
+
+    def differing(path, old, new):
+        places = runner["changed"](path, old, new)
+        if places == [(0, len(new), False)]:
+            return everything
+        return [(new[start:end].split("\n")[0].strip(), test) for start, end, test in places]
+
+    sources = {"a.rs": """use std::io;
+const LIMIT: u8 = 1;
+/// Words
+fn first() { let quote = '"'; }
+#[cfg(unix)]
+fn second() { /* } /* */ */ }
+impl Thing {
+    fn third(&self) -> [u8; 2] { r#"  } "# }
+    fn fourth(&self) {} // "
+}
+struct Thing { field: u8 }
+mod inner {
+    use super::Thing;
+    #[test]
+    fn fifth() {}
+    fn helper() {}
+}
+mod elsewhere;
+""", "a.py": """import os
+LIMIT = 1
+class Thing:
+    def third(self): return 1
+    def fourth(self): return 2
+@cached
+def first():
+    pass  # Words
+"""}
+    for path, old, new, want in [
+        ("a.rs", "/// Words", "/// Other } words", []),
+        ("a.rs", "fn first() { let", "fn first()\n{\n    let", []),
+        ("a.rs", "/* } /* */ */", "/* /* */ { \" */", []),
+        ("a.rs", "fn first() {", "fn first() { check();", [("fn first() { check(); let quote = '\"'; }", False)]),
+        ("a.rs", "#[cfg(unix)]\n", "", [("fn second() { /* } /* */ */ }", False)]),
+        ("a.rs", '"  } "', '" }  "', [('fn third(&self) -> [u8; 2] { r#" }  "# }', False)]),
+        ("a.rs", "field: u8", "field: u16", [("struct Thing { field: u16 }", False)]),
+        # What is gone counts for the item that it was in.
+        ("a.rs", '    fn third(&self) -> [u8; 2] { r#"  } "# }\n', "", [("impl Thing {", False)]),
+        ("a.rs", "#[cfg(unix)]\nfn second() { /* } /* */ */ }\n", "", everything),
+        ("a.rs", "fn fifth() {}", "fn fifth() { check(); }", [("#[test]", True)]),
+        ("a.rs", "    #[test]\n", "", [("fn fifth() {}", False)]),
+        ("a.rs", "fn helper() {}", "fn helper() { check(); }", [("fn helper() { check(); }", False)]),
+        ("a.rs", "mod inner {", "#[cfg(test)]\nmod inner {", [("#[cfg(test)]", False)]),
+        # Anything in the file can depend on these.
+        ("a.rs", "use std::io;", "use std::fs;", everything),
+        ("a.rs", "use super::Thing;", "use super::*;", everything),
+        ("a.rs", "LIMIT: u8 = 1", "LIMIT: u8 = 2", everything),
+        ("a.rs", "const LIMIT: u8 = 1;", "static LIMIT: u8 = 1;", everything),
+        ("a.rs", "struct Thing {", "type Other = u8;\nstruct Thing {", everything),
+        ("a.rs", "struct Thing {", "macro_rules! check { () => {} }\nstruct Thing {", everything),
+        ("a.rs", "struct Thing {", "thread_local! { static A: u8 = 1; }\nstruct Thing {", everything),
+        ("a.rs", "use std::io;", "#![allow(unused)]\nuse std::io;", everything),
+        ("a.rs", "mod elsewhere;\n", "", everything),
+        # So does a file that this cannot read.
+        ("a.rs", "struct Thing {", "struct Thing", everything),
+        ("a.rs", "/* */ */", "/* */", everything),
+        ("a.rs", "struct Thing", "strange Thing", everything),
+        ("a.py", "# Words", "# Other words", []),
+        ("a.py", "return 2", "return 3", [("def fourth(self): return 3", False)]),
+        ("a.py", "    def third(self): return 1\n", "", [("class Thing:", False)]),
+        ("a.py", "class Thing:", "class Thing(Other):", [("class Thing(Other):", False)]),
+        ("a.py", "@cached\n", "@cached\n@other\n", [("@cached", False)]),
+        ("a.py", "@cached\ndef first():\n    pass  # Words\n", "", everything),
+        ("a.py", "import os", "import sys", everything),
+        ("a.py", "LIMIT = 1", "LIMIT = 2", everything),
+        ("a.py", "def first():", "def first(:", everything),
+    ]:
+        text = sources[path]
+        assert text.count(old) == 1, old
+        found = differing(path, text, text.replace(old, new))
+        assert found == want, (old, new, found)
+    assert differing("a.rs", None, sources["a.rs"]) == everything, "a new file"
+    assert differing("setup", "a", "b") == everything, "neither Rust nor Python"
+
+
+check_items()
+
+
+def check_connections(root):
+    """Pick the mistakes whose own place or test changed, and name each test file that can be blinded."""
+    source = "crates/bench-core/src/"
+    text = """fn one() { 1; 11 }
+fn two() { 2 }
+mod tests {
+    #[test]
+    fn checks_one() {}
+    #[test]
+    fn checks_two() {}
+    fn helper() {}
+}
+"""
+    near = "#[test]\nfn checks_near() {}\n"
+    far = "#[test]\nfn checks_far() {}\n"
+    for path, written in [("a.rs", text), ("near.rs", near), ("other/far.rs", far)]:
+        (root / source / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / source / path).write_text(written)
+    entries = [("core", "a.rs", "1; 11", "0", "checks_one"), ("core", "a.rs", "{ 2 }", "{ 0 }", "checks_two"),
+               ("core", "near.rs", "checks_near", "", "checks_near"), ("core", "other/far.rs", "checks_far", "", "checks_far")]
+    files = runner["test_files"](root, entries)
+    none = [None] * 4
+    for now, old, want, blinded in [
+        ("1; 11", "1; 11; 111", ["source", *none[1:]], "a.rs other/far.rs"),  # Something is gone.
+        ("fn two", "fn more() {}\nfn two", ["source", "source", None, None], "a.rs other/far.rs"),
+        ("{ 2 }", "{ 3 }", [None, "source", None, None], "a.rs other/far.rs"),
+        ("fn two", "#[cfg(unix)]\nfn two", [None, "source", None, None], "a.rs other/far.rs"),
+        ("checks_two() {}", "checks_two() { check(); }", [None, "test", None, None], "a.rs"),
+        ("fn checks_two", "#[ignore]\n    fn checks_two", [None, "test", None, None], "a.rs"),
+        ("helper() {}", "helper() { check(); }", none, "a.rs other/far.rs"),
+        ("{ 2 }", "{ 2 } // Words", none, "a.rs"),
+    ]:
+        before = {source + "a.rs": text.replace(now, old)}
+        why, found, _ = runner["connections"](root, {source + "a.rs"}, entries, files, (), before.get)
+        assert why == want, (old, why)
+        assert found == {source + name for name in blinded.split()}, (old, found)
+    why, found, _ = runner["connections"](root, {source + "a.rs"}, entries, files, {entries[3]}, {source + "a.rs": text}.get)
+    assert why == [None, None, None, "entry"], "a new entry"
+
+
+with tempfile.TemporaryDirectory() as directory:
+    with patch.dict(runner["TEST_USERS"], {"crates/bench-core/src/a.rs": ("crates/bench-core/src/other/",)}):
+        check_connections(Path(directory))
+
+
+def check_draw():
+    """Draw from what the change does not reach. The same seed gives the same entries."""
+    drawn = runner["drawn"]
+    rows = [("core", "a.rs", str(i), "", "test") for i in range(400)]
+    files = [{"large"}] * 390 + [{"small"}] * 5 + [{"last"}] * 5
+    why = ["entry"] * 50 + [None] * 350
+    draws = [drawn(rows, files, why, {"small"}, seed) for seed in range(20)]
+    for seed, draw in enumerate(draws):
+        assert draw == drawn(rows, files, why, {"small"}, seed), "repeat the draw with its seed"
+        assert len(draw) == len(set(draw)) and min(draw) >= 50, "draw each entry once, and only from the rest"
+        assert any(files[i] == {"small"} for i in draw), "reach each test file that can be blinded"
+        assert len(draw) in {64, 65} and len(set(draw[:64])) == 64, f"no more than needed: {len(draw)}"
+    assert len(set().union(*draws)) > 300, "another seed draws others"
+    assert drawn(rows, files, ["entry"] * 400, {"small"}, 1) == [], "nothing is left"
+
+
+check_draw()
+
+
 def check_selection(root):
     # Real commits, including a base-only change to the second source. No remote.
     def git(*args):
@@ -214,7 +370,7 @@ def check_selection(root):
                 "TEST_USERS = {'helper': ('user',)}\n")
 
     def expect(want, reason=""):
-        got, why = runner["selection"]("pull_request", False, root, rows)
+        got, why = runner["selection"]("pull_request", False, root, rows, seed="7")
         assert got == want and reason in why, (got, want, reason, why)
 
     def change(filename, text, want, reason=""):
@@ -243,31 +399,31 @@ def check_selection(root):
     base = commit(head)
     all_rows = list(range(len(rows)))
     expect(all_rows, "merge base or selection unavailable")
-    change("README.md", "docs", [], "0 sample; 4 left to the full list on main, including 0 for")
+    change("README.md", "docs", [], "0 at random with seed 7; 4 left to the full list on main")
     change("setup", "sample!", [2])
     for event in ("push", "workflow_dispatch"):
         assert runner["selection"](event, False, root, rows)[0] == all_rows, "main, tags and manual need all"
-    change(source + "a.rs", "a!", [0], "0 new or changed entries, 1 source, 0 test, 0 sample;")
+    change(source + "a.rs", "a!", [0], "0 new or changed entries, 1 source, 0 test, 0 for a")
     change(source + "check_b.rs", "#[test] fn tests_b() { check(); }", [1],
-           "0 new or changed entries, 0 source, 1 test, 0 sample;")
+           "0 new or changed entries, 0 source, 1 test, 0 for a")
     change(source + "check_b.rs", "fn tests_b() {}", all_rows, "could not locate every test")
-    change("scripts/example.py", "assert 1", [2])
+    change("scripts/example.py", "assert 1", [2], "1 test")
     change("crates/bench-core/tests/memory.rs", "#[test] fn measures() { changed(); }", [3])
-    # The sample reaches the only entry of each test file here.
+    # Three of each test file are all entries here.
     for shared in ("Cargo.toml", "crates/bench-core/Cargo.toml", "Cargo.lock", "build.rs",
                    "requirements-dev.txt", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml",
                    ".github/workflows/labs.yml", ".github/actions/build/action.yml", "plan/m0/answer.json",
                    "fixtures/shared.txt", "tests/check.sh"):
-        change(shared, "global", all_rows, "4 sample; 0 left to the full list")
+        change(shared, "global", all_rows, "4 for a change that can reach everything, 0 at random")
     for shared in ("test_support.rs", "suite/fixture.rs"):
-        change(source + shared, "global", all_rows, "4 sample; 0 left to the full list")
+        change(source + shared, "global", all_rows, "4 for a change that can reach everything, 0 at random")
     # Only a change to the check itself needs the full list.
-    for check in (".github/workflows/ci.yml", "scripts/check-mutation-shards.py"):
+    for check in (".github/workflows/ci.yml", "scripts/check-mutation-shards.py", "scripts/changed_items.py"):
         change(check, "changed", all_rows, "check of the mutation runner changed")
     code = "mutation runner changed"
     change(path, program(rows) + "def replay(): pass\n", all_rows, code)
     change(path, program(rows).replace("CASES += GRADING", "CASES += []"), all_rows, code)
-    change(path, program(rows).replace("('user',)", "('user', 'src/' + 'other')"), all_rows, "4 sample")
+    change(path, program(rows).replace("('user',)", "('user', 'src/' + 'other')"), all_rows, "4 for a change that")
     change(path, program(rows).replace("('user',)", "tuple('user')"), all_rows, code)
     (root / "fixtures/shared.txt").rename(root / "moved.txt")
     commit(base, head)
@@ -281,19 +437,29 @@ def check_selection(root):
     rows.append(c)
     change(path, program(rows[:-1]) + f"CASES += {[c]!r}\n", [4])
     rows.pop()
+    # Both sides count. A function of a.rs lost a line, and the entry is in another one.
+    write(source + "a.rs", "fn a() {}\nfn other() {\n    line();\n}\n")
+    base = commit(head)
+    change(source + "a.rs", "fn a() {}\nfn other() {}\n", [], "0 source")
+    change(source + "a.rs", "fn a() {}\n", [0], "1 source")
+    write(source + "a.rs", "a")
+    base = commit(head)
     # Insertion shifts the indices of unchanged entries. Change one old entry too.
     rows.insert(0, c)
     rows[2] = (*b[:3], "changed", b[-1])
-    change(path, program(rows), [0, 2], "2 new or changed entries, 0 source, 0 test, 0 sample;")
+    change(path, program(rows), [0, 2], "2 new or changed entries, 0 source, 0 test, 0 for a")
     rows.pop(0)
     rows[1] = b
     # Exercise planning and the independent gate on a small merge with no
     # replay work, then on one with a single assigned test. Neither command
     # should need Cargo or job outputs from the selector to derive the indices.
     prefix, _, rest = (ROOT / path).read_text().partition("\nCASES = [")
-    def install(entries):
-        write(path, prefix + "\n" + program(entries) + rest.split("CASES += GRADING\n", 1)[1])
+    assert rest.count("SAMPLE = 64\n") == 1, "draw 64 entries at random"
+    def install(entries, sample=0):
+        code = rest.split("CASES += GRADING\n", 1)[1].replace("SAMPLE = 64\n", f"SAMPLE = {sample}\n")
+        write(path, prefix + "\n" + program(entries) + code)
 
+    shutil.copy(ROOT / "scripts/changed_items.py", root / "scripts")
     install(rows)
     base = commit(head)
     output = root / ".git/output"
@@ -315,6 +481,22 @@ def check_selection(root):
             assert result.returncode == 0 and f"Selected {len(expected)} of 4" in result.stdout, result
             if not expected:
                 assert "No known mistakes selected" in result.stdout, "explain a skipped matrix"
+        # All jobs of a run draw the same entry, from the number of the run.
+        install(rows, 1)
+        base = commit(head)
+        write("README.md", "drawn")
+        commit(base, head)
+        drawn = set()
+        for number in "123456":
+            with patch.dict(runner["selection"].__globals__, SAMPLE=1):
+                [index], _ = runner["selection"]("pull_request", False, root, rows, seed=number)
+            drawn.add(index)
+            jobs = {"result": "success", "outputs": {"shard_1": str(index)}}
+            env |= {"GITHUB_RUN_ID": number, "MUTATION_JOBS": json.dumps(jobs)}
+            result = subprocess.run([*cmd, "--verify-shards"], cwd=root, env=env, capture_output=True,
+                                    text=True, timeout=10)
+            assert result.returncode == 0 and f"1 at random with seed {number};" in result.stdout, result
+        assert len(drawn) > 1, "another run draws another entry"
         # Turn one mutation into a no-op and drop another. The final job
         # still has to identify both old entries when a helper changed too.
         install([(*a[:3], a[2], a[-1]), script, integration])
@@ -359,7 +541,7 @@ def check_selection(root):
 
 
 def check_related(root):
-    """Find exactly the entries that depend on a file which none of them names, and replay only a sample."""
+    """Find every test file that can depend on a file which no entry names, and run one entry for each."""
     cli, core = "crates/bench-cli/src/", "crates/bench-core/src/"
     entries = []
     for crate, source, test, name in [
@@ -385,50 +567,59 @@ def check_related(root):
         file.write('const _: &[u8] = include_bytes!("../../../bench-core/src/suite/activity/examples.bin");\n')
 
     plans = [5, 6, 7, 8, 9, 10, 11]
-    sample = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10]  # Three of the five entries that plan.rs tests.
+    sample = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10}  # Three of the five entries that plan.rs tests.
     files = runner["test_files"](root, entries)
-    for path, connected, want in [
-        (cli + "broker/tests.rs", [0, 1, 2, 3], sample),
-        (cli + "broker/tests/concurrent.rs", [0, 1, 2], sample),
-        (cli + "broker/tests/adapters.rs", [0, 1], sample),  # Tests in the same module.
-        (cli + "broker/tests/wire/tests.rs", [0, 1], sample),
-        (cli + "trial/tests.rs", [2], [2]),  # Its only test. No other file uses its helpers.
-        (cli + "trial/tests/limits.rs", [2], sample),
-        (cli + "admission/tests.rs", [2], sample),
-        (cli + "admission/worker.rs", [2], sample),
-        (cli + "suite/tests.rs", [2], sample),
-        (cli + "trial/lab.py", [2], []),
-        (cli + "trial/pilot/data/worker.py", [2], []),  # The closest folder above.
-        (core + "suite/activity/rules.json", [4], []),
-        (core + "suite/activity/examples.json", [3, 4], []),  # The report includes it.
-        (core + "suite/activity/examples.bin", [3, 4], []),
-        (core + "suite/schema.json", plans, []),
-        (core + "suite/fixture.rs", plans, sample),
-        (core + "suite/tests.rs", plans, sample),
-        ("crates/bench-core/tests/data/rules.json", [7], []),
-        ("crates/bench-core/examples/lock_suite.rs", [6], sample),
+    for path, connected, everywhere in [
+        (cli + "broker/tests.rs", [0, 1, 2, 3], False),
+        (cli + "broker/tests/concurrent.rs", [0, 1, 2], False),
+        (cli + "broker/tests/adapters.rs", [0, 1], False),  # Tests in the same module.
+        (cli + "broker/tests/wire/tests.rs", [0, 1], False),
+        (cli + "trial/tests.rs", [2], False),  # Its only test. No other file uses its helpers.
+        (cli + "trial/tests/limits.rs", [2], False),
+        (cli + "admission/tests.rs", [2], False),
+        (cli + "admission/worker.rs", [2], False),
+        (cli + "suite/tests.rs", [2], False),
+        (cli + "trial/lab.py", [2], False),
+        (cli + "trial/pilot/data/worker.py", [2], False),  # The closest folder above.
+        (core + "suite/activity/rules.json", [4], False),
+        (core + "suite/activity/examples.json", [3, 4], False),  # The report includes it.
+        (core + "suite/activity/examples.bin", [3, 4], False),
+        (core + "suite/schema.json", plans, False),
+        (core + "suite/fixture.rs", plans, True),
+        (core + "suite/tests.rs", plans, False),
+        ("crates/bench-core/tests/data/rules.json", [7], False),
+        ("crates/bench-core/examples/lock_suite.rs", [6], False),
         # Nothing in the list is known to depend on these.
-        ("crates/bench-core/examples/other.rs", [], sample),
-        ("crates/bench-cli/tests/http/api/app.py", [], sample),
-        ("crates/bench-environment/src/lib.rs", [], sample),
-        ("crates/bench-environment/src/tests.rs", [], sample),
-        ("crates/bench-cli/Cargo.toml", [], sample),
-        ("scripts/lab/storage.py", [], []),
+        ("crates/bench-core/examples/other.rs", [], True),
+        ("crates/bench-cli/tests/http/api/app.py", [], True),
+        ("crates/bench-environment/src/lib.rs", [], True),
+        ("crates/bench-environment/src/tests.rs", [], True),
+        ("crates/bench-cli/Cargo.toml", [], True),
+        ("scripts/lab/storage.py", [], False),
     ]:
-        why, _ = runner["connections"](root, {path}, entries, files)
-        found = [i for i, reason in enumerate(why) if reason]
+        why, blinded, _ = runner["connections"](root, {path}, entries, files, (), lambda _: None)
+        found = [i for i, reason in enumerate(why) if reason or files[i] & blinded]
         assert found == connected, (path, found, connected, why)
-        with patch.object(subprocess, "check_output", side_effect=[b"", path.encode() + b"\0"]):
+
+        def git(command, **_):
+            if "show" in command:
+                raise subprocess.CalledProcessError(128, command)  # A new file.
+            return path.encode() + b"\0" if "diff" in command else b""
+
+        with patch.object(subprocess, "check_output", git):
             got, why = runner["selection"]("pull_request", False, root, entries)
-        assert got == want, (path, got, want, why)
+        if everywhere:
+            assert sample <= set(got) <= sample | set(connected), (path, got, why)
+        else:  # One entry for each test file, however many it tests.
+            assert set(got) <= set(connected), (path, got, why)
+            reached = sorted(min(files[i]) for i in got)
+            assert reached == sorted({min(files[i]) for i in connected}), (path, got, why)
         # Name what did not run, and do not count an entry twice.
         for name, report in [
-            ("broker/tests.rs", "1 test, 9 sample; 2 left to the full list on main, "
-                                "including 0 for a changed test helper and 0 nearby"),
-            ("suite/activity/examples.json", "0 test, 0 sample; 12 left to the full list on main, "
-                                             "including 0 for a changed test helper and 2 nearby"),
-            ("core/src/suite/tests.rs", "0 test, 10 sample; 2 left to the full list on main, "
-                                        "including 2 for a changed test helper and 0 nearby"),
+            ("broker/tests.rs", "0 source, 1 test, 0 for a change that can reach everything, 3 at random with seed ; "
+                                "8 left to the full list on main"),
+            ("core/src/suite/fixture.rs", "0 source, 0 test, 10 for a change that can reach everything, "
+                                          "1 at random with seed ; 1 left to the full list on main"),
         ]:
             assert not path.endswith(name) or report in why, (path, why)
 
@@ -549,12 +740,14 @@ def check_references(root):
         write(path, saved)
 
 
-with tempfile.TemporaryDirectory() as directory:
-    check_selection(Path(directory))
-with tempfile.TemporaryDirectory() as directory:
-    source = "crates/bench-core/src/suite/"
-    with patch.dict(runner["TEST_USERS"], {source + "tests.rs": (source + "plan.rs",)}):
-        check_related(Path(directory))
+# Show what belongs to a change, without what is drawn at random as well.
+with patch.dict(runner["selection"].__globals__, SAMPLE=0):
+    with tempfile.TemporaryDirectory() as directory:
+        check_selection(Path(directory))
+    with tempfile.TemporaryDirectory() as directory:
+        source = "crates/bench-core/src/suite/"
+        with patch.dict(runner["TEST_USERS"], {source + "tests.rs": (source + "plan.rs",)}):
+            check_related(Path(directory))
 check_sample()
 with tempfile.TemporaryDirectory() as directory:
     source = "crates/bench-cli/src/"

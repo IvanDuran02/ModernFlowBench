@@ -437,7 +437,7 @@ CASES = [
     ("cli", "trial/harness/relay.py", ".rstrip(b\"\\n\")", "",
      "installed_leftovers_are_checked_for_markers"),
     ("cli", "trial/harness/relay.py", "peer.send(data, socket.MSG_DONTWAIT)", "peer.sendall(data) or len(data)",
-     "installed_leftovers_are_checked_for_markers"),
+     "installed_relay_waits_for_nobody_at_its_end"),
     ("cli", "trial/harness/relay.py", "while data:\n            try:", "while False:\n            try:",
      "installed_relay_ends_like_its_program"),
     ("cli", "trial/harness/relay.py", "            watch.register(self.connection, select.POLLRDHUP)\n", "",

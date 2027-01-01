@@ -598,7 +598,10 @@ fn queued_messages(stop: Stop) {
     use Sent::*;
     /// Found only after the stop, so nobody knows when it came.
     fn unseen(sent: Sent) -> bool {
-        matches!(sent, LateAnswer | LateBad | LateExtra | LastAnswer | Memory)
+        matches!(
+            sent,
+            LateAnswer | LateBad | LateExtra | LastAnswer | ThenExit | Memory
+        )
     }
     let plan = fixture::subscription_plan();
     let solution = Fixture::load().case(&plan.schedule()[0].task_id, "solutions")
@@ -717,7 +720,7 @@ fn queued_messages(stop: Stop) {
                 while worker.stream.write(&[]).is_ok() {
                     sleep(Duration::from_millis(5));
                 }
-            } else if sent != ThenExit {
+            } else {
                 assert_eq!(worker.line(), None);
             }
         });

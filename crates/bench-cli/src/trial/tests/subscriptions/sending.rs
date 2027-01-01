@@ -3,6 +3,7 @@
 mod broken;
 mod early;
 mod lines;
+mod waiting;
 use super::*;
 use broker::{Call, Outcome};
 use tests::installed::{pinned_for, start as start_installed};
@@ -414,7 +415,7 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
             waited: true,
             end: End::Timeout,
             detail: "At the deadline the model was still answering.",
-            reason: "infra",
+            reason: "task_timeout",
             ..usual("a busy model after a pause of the provider")
         },
         Case {
@@ -655,11 +656,12 @@ fn a_missing_connection_is_tried_again_as_another_call() {
     );
 }
 
+/// Only a plan of an earlier version excuses a timeout after any wait. There the
+/// deadline comes in the pause after a try, or ends the first try.
 #[test]
-fn a_missing_connection_never_makes_an_attempt_lose() {
-    // The deadline comes in the pause after a try, or ends the first try.
+fn a_missing_connection_never_makes_an_attempt_of_an_earlier_plan_lose() {
     let run = |lasting| {
-        let plan = plan(2, 3);
+        let plan = timed(2, true);
         let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
         let (mut runner, _dir, broker, _) = start(&fake, &plan);
         let mut tried = 0;

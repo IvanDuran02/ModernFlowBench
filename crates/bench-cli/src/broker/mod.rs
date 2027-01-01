@@ -596,7 +596,7 @@ impl Broker {
                 current?;
                 Err(error)
             }
-            Outcome::Unsent => {
+            Outcome::Unsent | Outcome::NoTime => {
                 s.store.record(unsent)?;
                 Err(Error::Unreachable)
             }

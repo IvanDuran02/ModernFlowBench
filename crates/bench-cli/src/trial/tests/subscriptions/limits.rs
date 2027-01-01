@@ -30,13 +30,13 @@ fn a_late_coordinator_cannot_extend_a_short_provider_wait() {
     assert!(trial.report().paused_ms.unwrap() >= 2000);
     let provider = trial.provider().unwrap();
     assert_eq!(provider.provider_limit, None);
-    let wait = *provider.allowance_wait_ms.value().unwrap();
-    assert!((1..=1000).contains(&wait));
+    // Nobody was there, so nobody knows that anybody waited.
+    assert_eq!(provider.allowance_wait_ms, Measure::known(0));
     let receipt = runner.receipts().unwrap().remove(0);
     let activity = runner.activity(&receipt).unwrap().unwrap();
     let spans = &activity.observed().get().unwrap().provider_limit;
     assert_eq!(spans.len(), 1);
-    assert_eq!(spans[0][1] - spans[0][0], wait);
+    assert!((1..=1000).contains(&(spans[0][1] - spans[0][0])));
     assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
     assert_eq!(broker.calls(), Ok(1));
     check_grade(runner, &fake, &plan, "uncertain");
@@ -93,8 +93,12 @@ fn assert_no_repeat(runner: Runner<'_>, trial: Trial, fake: &Fake, plan: &Locked
             .iter()
             .all(|c| c.outcome == CallOutcome::Refused)
     );
-    let wait = *provider.allowance_wait_ms.value().unwrap();
-    assert!(wait > 0);
+    // Only a wait that somebody has seen counts as one.
+    let (wait, absent) = (
+        *provider.allowance_wait_ms.value().unwrap(),
+        trial.report().paused_ms >= Some(1000),
+    );
+    assert_eq!(wait == 0, absent);
     let receipts = runner.receipts().unwrap();
     assert_eq!(receipts.len(), 1);
     assert_eq!(
@@ -104,7 +108,7 @@ fn assert_no_repeat(runner: Runner<'_>, trial: Trial, fake: &Fake, plan: &Locked
     let activity = runner.activity(&receipts[0]).unwrap().unwrap();
     let spans = &activity.observed().get().unwrap().provider_limit;
     assert_eq!(spans.len(), 1);
-    assert_eq!(spans[0][1] - spans[0][0], wait);
+    assert!(absent || spans[0][1] - spans[0][0] == wait);
     assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
     check_grade(runner, fake, plan, grade);
 }
@@ -272,8 +276,10 @@ fn a_retry_too_late_for_this_attempt_allows_a_repeat_in_the_same_window() {
         }
     });
     let (mut runner, _dir, broker, _) = start(&fake, &plan);
-    // The retry is just beyond this attempt's deadline. By the time
-    // the refusal arrives, the remaining wait fits in a fresh attempt.
+    // This attempt already got back all it can, and the retry is just beyond
+    // its deadline. By the time the refusal arrives, the remaining wait fits
+    // in a fresh attempt.
+    WAITED.set(600_000);
     broker::tests::concurrent::before_reply(&broker, || sleep(Duration::from_millis(250)));
     let mut retry = 0;
     let first = next(&mut runner, &broker, |_| {
@@ -301,7 +307,7 @@ fn a_retry_too_late_for_this_attempt_allows_a_repeat_in_the_same_window() {
     );
     assert_eq!(
         first.provider().unwrap().allowance_wait_ms,
-        Measure::known(0)
+        Measure::known(600_000)
     );
     let turn = runner.turn().unwrap().unwrap();
     assert_eq!(turn.retry_of.as_ref(), Some(&first.report().attempt));
@@ -468,12 +474,14 @@ fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
         session: "one",
         heard: Default::default(),
         halt: &|_| true,
-        deadline,
-        last_reply: deadline,
+        after: 0,
         offline: None,
         breaks: Default::default(),
         cancel: &never(),
-        watch: Watch::scripted(&[(now, now), (now, now), (deadline, deadline)]),
+        watch: Watch::scripted(
+            &[(now, now), (now, now), (deadline, deadline)],
+            TimeLimit::at(deadline),
+        ),
         timing: Default::default(),
         on_wait: RefCell::new(&mut quiet),
         remaining: 1,
@@ -538,7 +546,7 @@ impl Stop {
             Self::Allowance => return limited(),
             Self::Rate => now + timeout + 1000,
             Self::Deadline => {
-                // Fits a fresh attempt but misses this deadline.
+                // Fits a fresh attempt but misses the last possible deadline.
                 broker::tests::set_time(broker, now + 1000);
                 now + timeout
             }
@@ -750,7 +758,10 @@ fn queued_messages(stop: Stop) {
                 _ => (),
             }
         })));
-        let trial = next(&mut runner, &broker, |_| stop.reply(&broker, seconds)).unwrap();
+        let trial = next(&mut runner, &broker, |_| {
+            stop.reply(&broker, plan.longest_seconds())
+        })
+        .unwrap();
         let p = trial.provider().unwrap();
         assert_eq!(trial.report().end, end, "{stop:?} {sent:?}");
         // An answer that is here already need not wait for the worker.

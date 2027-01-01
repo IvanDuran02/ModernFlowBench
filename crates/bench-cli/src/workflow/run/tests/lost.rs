@@ -64,6 +64,19 @@ fn a_model_that_was_provably_too_slow_does_not_stop_the_run() {
     assert_eq!((places(shown.progress), visit.events()), ((2, 2), until(2)));
 }
 
+/// Its place is lost as well, and the next one would probably be too.
+#[test]
+fn a_connection_that_did_not_come_in_time_stops_the_run() {
+    let Some(bench) = Bench::within(2) else {
+        return;
+    };
+    let mut visit = Visit::saying(true);
+    visit.model.unconnected = Some(1);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!((shown.halt, visit.model.calls), (Some(Halt::Lost), 1));
+    assert_eq!((places(shown.progress), visit.events()), ((1, 1), until(1)));
+}
+
 #[test]
 fn a_connection_that_has_stopped_says_why() {
     let Some(bench) = Bench::new() else { return };

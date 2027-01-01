@@ -271,7 +271,7 @@ fn without_time_for_another_request_a_broken_reply_is_no_loss() {
     });
 }
 
-/// The wait before it was not the worker's fault, as after a refusal.
+/// It got the time back that the broken reply and the pause after it took.
 #[test]
 fn a_model_can_still_be_too_slow_after_a_broken_reply() {
     tests::check_end(End::Timeout, "too slow", || {
@@ -290,7 +290,7 @@ fn a_model_can_still_be_too_slow_after_a_broken_reply() {
         let trial = try_next(&mut runner, &broker, &mut provider, &never());
         assert_eq!(outcomes(&trial), [Broken, Uncertain]);
         if trial.report().end == End::Timeout {
-            check_grade(runner, &fake, &plan, "infra");
+            check_grade(runner, &fake, &plan, "task_timeout");
         }
         trial
     });

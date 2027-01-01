@@ -1494,6 +1494,11 @@ mod subscriptions {
         );
     }
 
+    fn earlier_plan() -> Locked {
+        let request = crate::suite::fixture::subscription_request();
+        crate::suite::fixture::earlier_subscription_plan(request)
+    }
+
     #[test]
     fn only_an_observed_limit_can_end_a_trial_for_a_repeat() {
         let plan = subscription_plan();
@@ -1520,9 +1525,13 @@ mod subscriptions {
                 "infra",
             ),
             (End::Interrupted, None, 0, "invalid", "uncertain"),
-            (End::Timeout, None, 1, "invalid", "infra"),
             (End::Timeout, None, 0, "fail", "task_timeout"),
+            // It got this time back, up to ten minutes.
+            (End::Timeout, None, 1, "fail", "task_timeout"),
+            (End::Timeout, None, 600_000, "fail", "task_timeout"),
+            (End::Timeout, None, 600_001, "invalid", "infra"),
             (End::Refused, None, 1, "fail", "abandoned"),
+            (End::Refused, None, 600_001, "fail", "abandoned"),
         ] {
             let (mut row, mut provider) = attempted();
             // Nobody knows what the last call used. The model was still too slow.
@@ -1534,7 +1543,7 @@ mod subscriptions {
                 provider.calls = vec![ProviderCall::unreported(id, CallOutcome::Uncertain, lost)];
             }
             row.end = end;
-            row.duration_ms = Some(plan.timeout_seconds() * 1000);
+            row.duration_ms = Some(plan.timeout_seconds() * 1000 + wait.min(600_000));
             provider.provider_limit = limit;
             provider.allowance_wait_ms = Measure::known(wait);
             let trial = run
@@ -1551,6 +1560,47 @@ mod subscriptions {
             assert_eq!(outcome["reason"], reason);
             assert_eq!(outcome["status"], status);
             assert_eq!(outcome["strict_pass"].is_null(), status == "invalid");
+        }
+    }
+
+    #[test]
+    fn a_wait_moves_the_deadline_only_if_the_plan_says_so() {
+        let (new, old) = (subscription_plan(), earlier_plan());
+        assert_eq!(new.timeout_seconds(), old.timeout_seconds());
+        assert_eq!(new.longest_seconds(), new.timeout_seconds() + 600);
+        assert_eq!(old.longest_seconds(), old.timeout_seconds());
+        let given = 1000 * new.timeout_seconds();
+        let left = after(&new, 0, &[(RATES, Some("UPTO(5, \"4\")\n"))]);
+        for (plan, waited, moved) in [
+            (&new, 0, 0),
+            (&new, 1, 1),
+            (&new, 600_000, 600_000),
+            (&new, 600_001, 600_000),
+            (&old, 0, 0),
+            (&old, 1, 0),
+            (&old, 600_001, 0),
+        ] {
+            let run = Run::new(plan, setup_for_plan()).unwrap();
+            let record = |end, ms| {
+                let (mut row, mut provider) = attempted();
+                (row.end, row.duration_ms) = (end, Some(ms));
+                provider.provider_limit = None;
+                provider.calls[0].outcome = CallOutcome::Accepted;
+                provider.allowance_wait_ms = Measure::known(waited);
+                let collected = end == End::Collected;
+                row.answer = collected.then(|| "done".into());
+                row.omitted = collected.then(Omitted::default);
+                let files = collected.then(|| left.files());
+                run.record_subscription(plan, row, files, provider).is_ok()
+            };
+            // In plans of earlier versions, any wait excuses a timeout.
+            assert_eq!(plan.excuses(waited), waited > moved, "{waited}");
+            let deadline = given + moved;
+            // Nobody is too slow before it, and no answer counts after it.
+            assert!(!record(End::Timeout, deadline - 1), "{waited}");
+            assert!(record(End::Timeout, deadline), "{waited}");
+            assert!(record(End::Collected, deadline - 1), "{waited}");
+            assert!(!record(End::Collected, deadline), "{waited}");
         }
     }
 
@@ -1713,8 +1763,8 @@ mod subscriptions {
         }
     }
 
-    /// These digests are from before a plan had the exact name of its model, and
-    /// from before the second activity rules.
+    /// These digests are from before a plan had the exact name of its model,
+    /// before the second activity rules, and before a wait moved a deadline.
     #[test]
     fn old_plans_and_grades_keep_their_bytes() {
         let plan = crate::suite::plan::first_subscription();
@@ -1737,6 +1787,45 @@ mod subscriptions {
                 "26e0880bf785be39c0cf7a8e766b4a0266ecde694c33e2c3f86cb3dd3a59f0aa",
             ]
         );
+        // Any wait excuses a timeout there, and the deadline stays where it was.
+        for (waited_ms, reason, digests) in [
+            (
+                0,
+                "task_timeout",
+                [
+                    "522733179b0aa4e61cd949204a12cd575d2dd284459a2ddfd9d75af8c9b7cf4e",
+                    "a9891ca533db3da049c5057701856ac119bce1010e6eab78b3c0ad2ecf044da8",
+                ],
+            ),
+            (
+                1,
+                "infra",
+                [
+                    "ddbc6e6ffaa1e401556fbe5e7d208c9c1570ab63291305efa8d62978b77b1085",
+                    "914e6df28d15aabfb5a709edda6d99e7e91bb414efe461e075e87479f9ea6e86",
+                ],
+            ),
+            (
+                600_001,
+                "infra",
+                [
+                    "1722bc1a6e7f7da07f676e129c3af62a42f52bd96abad9796bdd0f467cd600a1",
+                    "a12a5655cf76b82d6d561c8af931d190ed3a3136dac0b89a18852c4890f6ac3d",
+                ],
+            ),
+        ] {
+            let calls = [CallOutcome::Accepted];
+            let trial = with_calls(&plan, &run, &calls, End::Timeout, None, waited_ms);
+            let trial = trial.unwrap();
+            let grade = grader.grade(&trial).unwrap().unwrap();
+            assert_eq!(grade.record()["outcome"]["reason"], reason);
+            assert_eq!([trial.attempt(), grade.digest()], digests, "{waited_ms}");
+            let read = |id: &str| {
+                let own = grade.objects().get(id).or(trial.objects().get(id));
+                Some(own?.to_vec())
+            };
+            Grade::reopen(&plan, &run, &trial, grade.digest(), read).unwrap();
+        }
     }
 
     #[test]
@@ -1839,7 +1928,7 @@ mod subscriptions {
     ) -> (Report, ProviderReport) {
         let (mut r, mut p) = attempted();
         r.end = end;
-        r.duration_ms = Some(plan.timeout_seconds() * 1000);
+        r.duration_ms = Some(plan.timeout_seconds() * 1000 + plan.given_back_ms(waited_ms));
         r.exit_code = (end == End::Exited).then_some(1);
         r.oom_kills = Some(u64::from(end == End::OutOfMemory));
         p.provider_limit = limit;
@@ -2226,7 +2315,7 @@ mod subscriptions {
         assert!(close(vec![first, again, grade(repeat, second)]).is_err());
 
         provider.provider_limit = None;
-        row.duration_ms = Some(plan.timeout_seconds() * 1000);
+        row.duration_ms = Some(plan.timeout_seconds() * 1000 + 1000);
         for end in [End::Refused, End::Cancelled, End::Interrupted, End::Timeout] {
             row.end = end;
             assert!(close(vec![grade(row.clone(), provider.clone()), last.clone()]).is_err());

@@ -1,0 +1,260 @@
+//! An attempt gets back the time in which it had to wait for its provider, up to
+//! ten minutes. A plan of an earlier version gives nothing back.
+use super::*;
+use CallOutcome::{Accepted, Broken, Refused, Unsent};
+
+const BACK_MS: i64 = 600_000;
+
+fn busy(ms: i64) -> Outcome {
+    Outcome::Refused(Declined::Rate {
+        retry_at_boot_ms: Some(boot_ms() + ms),
+    })
+}
+
+/// It asks once. Then it answers, or it does nothing at all.
+fn worker(idle: bool) -> Fake {
+    Fake::new(move |worker, _| {
+        if worker.ask(1).is_some() {
+            match idle {
+                true => assert_eq!(worker.line(), None),
+                false => worker.answer(),
+            }
+        }
+    })
+}
+
+/// Sends until the provider has nothing more to say. Returns how long it waited.
+fn send(
+    runner: &mut Runner<'_>,
+    broker: &Broker,
+    provider: impl FnMut(&Call<'_>) -> Outcome,
+) -> (Trial, i64) {
+    let mut provider = Counting(vec![], provider);
+    let turn = runner.turn().unwrap().unwrap();
+    let trial = runner
+        .run_subscription(turn, broker, principal(), &mut provider, &never(), |_| ())
+        .unwrap();
+    assert_eq!(provider.0.len(), outcomes(&trial).len());
+    let waited = &trial.provider().unwrap().allowance_wait_ms;
+    let waited = *waited.value().unwrap() as i64;
+    (trial, waited)
+}
+
+fn at_once<T: Sync>(cases: &[T], run: impl Fn(&T) + Sync) {
+    std::thread::scope(|scope| {
+        for case in cases {
+            scope.spawn(|| run(case));
+        }
+    });
+}
+
+#[test]
+fn a_timeout_counts_if_all_of_the_wait_came_back() {
+    // How long it has waited already, and for how long it waits now.
+    let cases = [
+        (BACK_MS, 0, "task_timeout"),
+        (BACK_MS + 1, 0, "infra"),
+        (BACK_MS - 2500, 1000, "task_timeout"),
+        (BACK_MS - 300, 1000, "infra"),
+    ];
+    at_once(&cases, |&(before, pause, reason)| {
+        let plan = plan(3, 3);
+        let fake = worker(true);
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        WAITED.set(before);
+        let mut pauses = (pause > 0).then_some(pause);
+        let (trial, waited) = send(&mut runner, &broker, |_| {
+            pauses.take().map_or_else(|| reply(1), busy)
+        });
+        let report = trial.report();
+        assert_eq!(report.end, End::Timeout, "{before} {pause} {report:?}");
+        // A pause begins when its refusal is written down.
+        assert!((before..=before + pause).contains(&waited), "{waited}");
+        assert!(pause == 0 || waited > before, "{waited}");
+        let duration = report.duration_ms.unwrap() as i64;
+        let deadline = 3000 + waited.min(BACK_MS);
+        assert!(duration >= deadline, "{duration} {deadline}");
+        assert!(duration < deadline + 1000, "{duration} {deadline}");
+        assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+        check_grade(runner, &fake, &plan, reason);
+    });
+}
+
+/// Two seconds are left to wait, and five to work.
+#[test]
+fn a_pause_has_to_leave_time_before_the_last_possible_deadline() {
+    let cases = [(false, true), (false, false), (true, true), (true, false)];
+    at_once(&cases, |&(broken, fits)| {
+        let plan = plan(5, 3);
+        let fake = worker(false);
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        WAITED.set(BACK_MS - 2000);
+        let (mut calls, mut last) = (0, None);
+        let (trial, waited) = send(&mut runner, &broker, |call| {
+            calls += 1;
+            let pause = if fits { 4500 } else { 7000 };
+            match calls {
+                1 if broken => broke(Some(boot_ms() + pause)),
+                1 => busy(pause),
+                _ => {
+                    last = call.left();
+                    reply(1)
+                }
+            }
+        });
+        let report = trial.report();
+        let case = format!("{broken} {fits} {report:?}");
+        let first = if broken { Broken } else { Refused };
+        let limit = trial.provider().unwrap().provider_limit;
+        if fits {
+            // It waited longer than it got back, so less than five are left.
+            assert_eq!(report.end, End::Collected, "{case}");
+            assert_eq!(outcomes(&trial), [first, Accepted], "{case}");
+            assert!(waited >= BACK_MS + 2000, "{case} {waited}");
+            let left = last.unwrap().send;
+            assert!(left <= Duration::from_millis(2500), "{case} {left:?}");
+            check_grade(runner, &fake, &plan, "requirement");
+            return;
+        }
+        assert_eq!(outcomes(&trial), [first], "{case}");
+        // Nobody begins such a pause.
+        assert!(waited < BACK_MS - 1000, "{case} {waited}");
+        let turn = runner.turn().unwrap().unwrap();
+        if broken {
+            assert_eq!((report.end, limit), (End::Unsettled, None), "{case}");
+            assert_eq!((turn.cell, turn.retry_of), (1, None), "{case}");
+            check_grade(runner, &fake, &plan, "uncertain");
+        } else {
+            let ended = (End::Interrupted, Some(ProviderLimit::Rate));
+            assert_eq!((report.end, limit), ended, "{case}");
+            assert_eq!(turn.retry_of.as_ref(), Some(&report.attempt), "{case}");
+            check_grade(runner, &fake, &plan, "infra");
+        }
+    });
+}
+
+#[test]
+fn a_reply_that_breaks_off_in_time_gives_all_of_it_back() {
+    let cases = [(true, false), (false, false), (true, true)];
+    at_once(&cases, |&(before, earlier)| {
+        let plan = timed(3, earlier);
+        let fake = worker(false);
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        let mut left = Vec::new();
+        let (trial, waited) = send(&mut runner, &broker, |call| {
+            left.push(call.left().unwrap());
+            if left.len() == 2 {
+                return reply(1);
+            }
+            let end = Duration::from_millis(if before { 700 } else { 0 });
+            while call.left().unwrap().send > end {
+                sleep(Duration::from_millis(5));
+            }
+            broke(None)
+        });
+        let report = trial.report();
+        let case = format!("{before} {earlier} {report:?}");
+        if before && !earlier {
+            assert_eq!(report.end, End::Collected, "{case}");
+            assert_eq!(outcomes(&trial), [Broken, Accepted], "{case}");
+            let [first, second] = left[..] else { panic!() };
+            // The call took all but the last 700 ms, and the pause a second.
+            let lost = first.send.as_millis() as i64 - 700 + 1000;
+            assert!(waited >= lost - 10, "{case} {waited} {lost}");
+            assert!(report.duration_ms > Some(3000), "{case}");
+            let lost = first.send.saturating_sub(second.send);
+            assert!(lost < Duration::from_millis(700), "{case} {lost:?}");
+            // A late reply has the same time as before.
+            for left in [first, second] {
+                let after = (left.reply - left.send).as_secs_f64();
+                assert!((18.0..=20.0).contains(&after), "{case} {after}");
+            }
+            check_grade(runner, &fake, &plan, "requirement");
+        } else {
+            assert_eq!(report.end, End::Unsettled, "{case}");
+            assert_eq!(outcomes(&trial), [Broken], "{case}");
+            assert_eq!(waited > 0, earlier, "{case} {waited}");
+            check_grade(runner, &fake, &plan, "uncertain");
+        }
+    });
+}
+
+/// Nobody can tell a missing connection from one that was about to be there.
+#[test]
+fn a_first_try_that_lasts_until_the_deadline_is_no_excuse() {
+    let cases = [
+        // The sender had less time than usual, or it did not notice that.
+        (true, false, "task_timeout"),
+        (false, false, "task_timeout"),
+        (true, true, "infra"),
+    ];
+    at_once(&cases, |&(noticed, earlier, reason)| {
+        let plan = timed(2, earlier);
+        let fake = worker(false);
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        let (trial, waited) = send(&mut runner, &broker, |call| {
+            if noticed {
+                // It has to stop connecting a moment before the deadline.
+                while call.left().unwrap().send > Duration::from_millis(200) {
+                    sleep(Duration::from_millis(5));
+                }
+                return Outcome::NoTime;
+            }
+            sending_ends(call);
+            Outcome::Unsent
+        });
+        let report = trial.report();
+        assert_eq!(report.end, End::Timeout, "{report:?}");
+        let detail = "The time ran out before there was a connection to the provider.";
+        assert_eq!(report.detail.as_deref(), Some(detail));
+        assert_eq!(outcomes(&trial), [Unsent]);
+        assert_eq!(waited > 0, earlier, "{waited}");
+        assert!(report.duration_ms >= Some(2000), "{report:?}");
+        // The sandbox has to outlive every wait, with a minute for the end.
+        let longest = 62 + if earlier { 0 } else { 600 };
+        assert_eq!(fake.0.seconds.load(Ordering::Relaxed), longest);
+        // Nobody should lose one place after the other like this.
+        assert!(runner.lost_a_reply());
+        assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+        check_grade(runner, &fake, &plan, reason);
+    });
+}
+
+/// The deadline cuts off a later try of the same outage.
+#[test]
+fn an_outage_that_began_earlier_is_never_a_loss() {
+    for spent in [false, true] {
+        let plan = plan(3, 3);
+        let fake = worker(false);
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        WAITED.set(if spent { BACK_MS - 500 } else { 0 });
+        let mut left = Vec::new();
+        let (trial, waited) = send(&mut runner, &broker, |call| {
+            left.push(call.left().unwrap().send);
+            match left.len() {
+                1 => Outcome::Unsent,
+                2 => {
+                    sending_ends(call);
+                    Outcome::NoTime
+                }
+                _ => reply(1),
+            }
+        });
+        let report = trial.report();
+        if spent {
+            // It has nothing left to give back.
+            assert_eq!(report.end, End::Timeout, "{report:?}");
+            assert_eq!(outcomes(&trial), [Unsent, Unsent]);
+            assert!(waited > BACK_MS, "{waited}");
+            assert!(runner.lost_a_reply());
+            check_grade(runner, &fake, &plan, "infra");
+        } else {
+            assert_eq!(report.end, End::Collected, "{report:?}");
+            assert_eq!(outcomes(&trial), [Unsent, Unsent, Accepted]);
+            assert!(waited >= 1000 + 2500, "{waited}");
+            assert!(left[2] >= Duration::from_secs(2), "{left:?}");
+            assert!(!runner.lost_a_reply());
+            check_grade(runner, &fake, &plan, "requirement");
+        }
+    }
+}

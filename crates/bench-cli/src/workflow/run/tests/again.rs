@@ -1,7 +1,7 @@
 //! Other programs can get in the way of a grade. Then it is made again once
 //! nothing more is launched.
 use super::{
-    report::{copy, counted, read},
+    report::{copy, counted, keep_plan, read},
     *,
 };
 use crate::report::Report;
@@ -407,8 +407,7 @@ fn a_report_compares_how_far_other_programs_got_in_the_way() {
     assert!(!text.contains("not final"), "{text}");
     export("secondary", Some("bare"));
 
-    let record = plan.objects().get(plan.draft().digest()).unwrap().to_vec();
-    fs::write(root.join("plan.json"), record).unwrap();
+    keep_plan(&plan, &root);
     copy(bench.state(), &root.join("state"));
 
     // A regrade of all this says nothing about the grades of the run.

@@ -283,7 +283,11 @@ mod tests {
         let duration = trial.report().duration_ms.unwrap();
         // The model cannot have been busy past the end of this trial.
         recorder.model.borrow_mut().push([0, duration + 1]);
-        let evidence = recorder.finish(trial.report(), &Watch::scripted(&[]), None);
+        let evidence = recorder.finish(
+            trial.report(),
+            &Watch::scripted(&[], crate::trial::TimeLimit::at(i64::MAX)),
+            None,
+        );
         let activity = document(&trial, &rules_digest(), Some(evidence)).unwrap();
         assert_eq!(activity.observed().get(), Err(Reason::Unavailable));
         assert_eq!(activity.commands().unwrap_err(), Reason::Unavailable);
@@ -319,7 +323,7 @@ mod tests {
             (2200, 1200),
             (3000, 2000),
         ];
-        let watch = Watch::scripted(&ticks);
+        let watch = Watch::scripted(&ticks, crate::trial::TimeLimit::at(i64::MAX));
         for _ in ticks {
             watch.look();
         }

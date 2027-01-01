@@ -41,6 +41,16 @@ pub(super) fn read(bench: &Bench, arm: Option<&str>) -> Report {
     Report::read_subscription(&grades, &launch.agent, None, arm).unwrap()
 }
 
+/// The plan and its settings, which only its digest leads to.
+pub(super) fn keep_plan(plan: &Locked, root: &Path) {
+    let objects = plan.objects();
+    let record = objects.get(plan.draft().digest()).unwrap();
+    fs::write(root.join("plan.json"), record).unwrap();
+    let record: Value = serde_json::from_slice(record).unwrap();
+    let policy = objects.get(record["policy_digest"].as_str().unwrap());
+    fs::write(root.join("policy.json"), policy.unwrap()).unwrap();
+}
+
 pub(super) fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
@@ -123,6 +133,7 @@ fn a_report_counts_both_attempts_and_names_both_models() {
         "Every request asks for the model example/Model-1.5, effort high. The agent is opencode, version unknown.",
         "Provider Example Provider, account personal, as you named them. Nobody has checked the account.",
         "The model can hold 200000 tokens. Close to that OpenCode asks for a summary of the conversation and goes on with it.",
+        "If an attempt has to wait for the provider, it gets up to 10 min back. A timeout after a longer wait is excused, so it has no verdict.",
         "  Trial ended interrupted. The allowance was used up.",
         "The allowance is in the provider's own units.",
         "  Calls to the model   1 accepted, 1 refused   model in the answers Model-1.5-20261102 (1 call)",
@@ -229,7 +240,6 @@ fn a_report_counts_both_attempts_and_names_both_models() {
     assert_eq!(count(&format!("{tokens}   {rest}")), 2, "{text}");
     assert!(!text.contains("Synthetic run"));
 
-    let record = plan.objects().get(plan.draft().digest()).unwrap().to_vec();
-    fs::write(root.join("plan.json"), record).unwrap();
+    keep_plan(&plan, &root);
     copy(bench.state(), &root.join("state"));
 }

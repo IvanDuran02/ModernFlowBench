@@ -114,12 +114,21 @@ def answers(calls):
                 models=[dict(name=k, calls=names[k]) for k in sorted(names)], unnamed_calls=unnamed)
 
 
-def used(rows):
+def returned(evidence, back):
+    # Waiting moved the deadline this far. Only a timeout after a longer wait is excused.
+    wait = evidence["allowance_wait_ms"]
+    given = wait if wait["value"] is None else dict(value=min(wait["value"], back), reason=None)
+    return given, evidence["end"] == "timeout" and wait != given
+
+
+def used(rows, back):
     # Everything that one arm asked for, from the raw records of its attempts.
     raw = [record for row in rows for record in row["raw"]]
+    given = [returned(record, back) for record in raw]
     calls = [call for record in raw for call in record["calls"]]
     return dict(second_attempts=sum(record["retry_of"] is not None for record in raw),
                 waiting_ms=total([record["allowance_wait_ms"] for record in raw]), quota_units=allowance(calls),
+                returned_ms=total([ms for ms, _ in given]), excused_timeouts=sum(excused for _, excused in given),
                 summary_calls=summaries(calls), **tokens(calls), **answers(calls))
 
 
@@ -144,7 +153,7 @@ def disturbed(rows):
                             without_verdict=sum(g["disturbed_by"] is not None for g in grading))} if grading else {}
 
 
-def schedule(plan, run, grades, sealed, key, agent=None):
+def schedule(plan, run, grades, sealed, key, agent=None, back=0):
     # Start from the plan, not the selected cells in the grade journal.
     subscription = plan["schema_version"] == "subscription-1"
     tasks = {t["task_id"]: (i, t["weight"]) for i, t in enumerate(plan["tasks"], 1)}
@@ -186,7 +195,11 @@ def schedule(plan, run, grades, sealed, key, agent=None):
                 named = answers(evidence["calls"])["models"]
                 found = {drift(agent["model"], model["name"]) for model in named}
                 assert grade["outcome"]["drift"] == min(found, default="unknown"), found
+                given, excused = returned(evidence, back)
+                if evidence["end"] == "timeout":
+                    assert (grade["outcome"]["reason"] == "infra") == excused
                 shown["provider"] = dict(elapsed=elapsed_time([evidence]), gap_ms=evidence["gap_ms"],
+                                         returned_ms=given, excused_timeout=excused,
                                          waiting_ms=evidence["allowance_wait_ms"], limit=evidence["provider_limit"],
                                          quota_units=allowance(evidence["calls"]),
                                          summary_calls=summaries(evidence["calls"]), **answers(evidence["calls"]))
@@ -273,10 +286,12 @@ def arm(name, rows, paired, reported):
                 p50=percentile(50), p95=percentile(95), paired=timing, final_checks=final)
 
 
-def expected(plan, run, grades, mode, agent):
+def expected(plan, run, grades, mode, agent, wait):
+    # Milliseconds that an attempt gets back at most for waiting.
+    back = 1000 * (wait or 0)
     setup = get(run, run.execute("SELECT setup FROM run").fetchone()[0])
     sealed = mode != "open"
-    original = schedule(plan, run, grades, sealed, None, agent)
+    original = schedule(plan, run, grades, sealed, None, agent, back)
     verdicts = all(r["status"] in ("pass", "fail") for r in original)
     regressions = {r["regression"] for r in original} if plan["fail_on_new_regression"] else set()
     code = 0 if sealed and verdicts and "unknown" not in regressions else 3
@@ -285,7 +300,7 @@ def expected(plan, run, grades, mode, agent):
     key = None
     if mode == "regrade":
         (key,), = grades.execute("SELECT DISTINCT driver FROM grade WHERE original IS NOT NULL")
-    rows = schedule(plan, run, grades, sealed, key, agent) if key else original
+    rows = schedule(plan, run, grades, sealed, key, agent, back) if key else original
     names = [plan["primary"]["baseline"], "bare" if mode == "secondary" else plan["primary"]["treatment"]]
     places = [r for r in rows if r["arm"] in names]
     by_arm = [[r for r in places if r["arm"] == name] for name in names]
@@ -296,7 +311,7 @@ def expected(plan, run, grades, mode, agent):
     arms = [arm(name, values, select(values, pairs), select(values, shared)) for name, values in zip(names, by_arm)]
     if agent:
         for shown, values in zip(arms, by_arm):
-            shown.update(provider=used(values), **disturbed(values))
+            shown.update(provider=used(values, back), **disturbed(values))
     for row in rows:
         del row["raw"]
     # The program of these examples is no approved build, and nobody knows how its provider counts.
@@ -304,7 +319,8 @@ def expected(plan, run, grades, mode, agent):
                 agent=dict(harness_id=agent["harness"], harness_version=None, harness_version_source=None,
                            model=agent["model"], effort=agent["effort"],
                            context_tokens=agent["context_tokens"], provider=agent["subscription"]["provider"],
-                           account=agent["subscription"]["account"], quota_unit=None)) if agent else {}
+                           account=agent["subscription"]["account"], quota_unit=None,
+                           provider_wait_seconds=wait)) if agent else {}
     return dict(more, format="private-report-2" if agent else "private-report-1", reducer=plan["reducer"], run_id="run_"+setup["setup"]["stamp"]["namespace"],
                 plan_digest=setup["plan_digest"], sealed=sealed, secondary=mode == "secondary", regrade=key,
                 basis="subscription" if agent else "synthetic", evaluation_exit_code=code, arms=arms, places=places, delta_ppm=None,
@@ -323,12 +339,12 @@ def elapsed_property(elapsed):
     return value
 
 
-def check(folder, run, grades, plan, agent=None):
+def check(folder, run, grades, plan, agent=None, wait=None):
     report = json.loads((folder / "report.json").read_text())
     reader, other = (validate_subscription, validate) if agent else (validate, validate_subscription)
     reader.validate(report)
     assert not other.is_valid(report), "each format has its own reader"
-    wanted, rows = expected(plan, run, grades, folder.name, agent)
+    wanted, rows = expected(plan, run, grades, folder.name, agent, wait)
     for key, value in wanted.items():
         assert report[key] == value, (folder.name, key, report[key], value)
     assert report == wanted
@@ -369,7 +385,9 @@ def check(folder, run, grades, plan, agent=None):
                        lambda p: p["attempts"].extend(attempts * 2), lambda p: p["tokens"].update(cost=1),
                        lambda p: p["tokens"]["input_tokens"].update(value=1, reason="partial"),
                        lambda p: p["attempts"][0]["provider"].pop("quota_units"),
-                       lambda p: p["attempts"][0]["provider"].pop("summary_calls")]:
+                       lambda p: p["attempts"][0]["provider"].pop("summary_calls"),
+                       lambda p: p["attempts"][0]["provider"].pop("returned_ms"),
+                       lambda p: p["attempts"][0]["provider"].pop("excused_timeout")]:
             wrong = deepcopy(report)
             change(wrong["places"][0])
             assert not reader.is_valid(wrong)
@@ -405,6 +423,9 @@ with tempfile.TemporaryDirectory() as tmp:
     for root, before, last in [(subscription, ["open"], ["closed", "secondary"]), (subscription / "other", [], ["open"]),
                                (subscription / "again", ["open"], ["closed", "secondary"])]:
         plan = json.loads((root / "plan.json").read_bytes())
+        policy = (root / "policy.json").read_bytes()
+        assert sha256(policy).hexdigest() == plan["policy_digest"]
+        wait = json.loads(policy)["config"]["subscription"].get("provider_wait_seconds")
         launch, = (root / "state").glob("stage_launch_*.json")
         agent = json.loads(launch.read_bytes())["record"]["agent"]
         closed, = (root / "state/runs").iterdir()
@@ -414,7 +435,7 @@ with tempfile.TemporaryDirectory() as tmp:
             with (sqlite3.connect(directory / "run.sqlite3") as run,
                   sqlite3.connect(directory / "grades.sqlite3") as grades):
                 for mode in modes:
-                    check(root / mode, run, grades, plan, agent)
+                    check(root / mode, run, grades, plan, agent, wait)
     places = json.loads((subscription / "other/open/report.json").read_text())["places"]
     used = [p["drift"] for p in places if p["attempts"]]
     assert used.count("mismatch") == 1 and used[-1] == "mismatch", used

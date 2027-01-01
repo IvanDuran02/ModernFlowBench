@@ -227,11 +227,15 @@ fn meaning(sent: Sent, key: &Key, provider_key: Id, now: i64) -> (End, Outcome) 
             let case = match reason {
                 Reason::Request => Case::BadRequest,
                 Reason::Tool | Reason::Start => Case::Program,
-                Reason::Stopped => Case::TooLate,
+                Reason::Stopped | Reason::NoTime => Case::TooLate,
                 _ => Case::Unconnected,
             };
+            let outcome = match reason {
+                Reason::NoTime => Outcome::NoTime,
+                _ => Outcome::Unsent,
+            };
             let detail = code(reason);
-            return (End { case, detail }, Outcome::Unsent);
+            return (End { case, detail }, outcome);
         }
         Sent::Unknown(reason, _) => {
             let (case, outcome) = match reason {

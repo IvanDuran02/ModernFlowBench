@@ -253,6 +253,26 @@ impl Usage {
     }
 }
 
+/// What waiting for the provider has changed in the results.
+fn returned<'a>(
+    back: Option<u64>,
+    arms: impl Iterator<Item = (&'a String, &'a Usage)>,
+) -> Vec<String> {
+    let rule = match back {
+        Some(seconds) => format!("If an attempt has to wait for the provider, it gets up to {} back. A timeout after a longer wait is excused, so it has no verdict.", duration(1000 * seconds)),
+        None => "If an attempt has to wait for the provider, its deadline stays the same. A timeout after any wait is excused, so it has no verdict.".into(),
+    };
+    let arm = |(arm, usage): (&String, &Usage)| {
+        format!(
+            "{}   waiting time given back {}   excused timeouts {}",
+            plain(arm),
+            measure(usage.returned_ms, duration),
+            usage.excused_timeouts
+        )
+    };
+    std::iter::once(rule).chain(arms.map(arm)).collect()
+}
+
 /// Whether two arms got answers under different names. An arm without any
 /// name says nothing.
 fn differ<'a>(arms: impl Iterator<Item = &'a Usage>) -> bool {
@@ -277,6 +297,9 @@ impl Provider {
             Some(ProviderLimit::Allowance) => " The allowance was used up.",
             None => "",
         });
+        if self.excused_timeout {
+            head.push_str(" It had to wait for the provider too long, so this is excused.");
+        }
         if n < of {
             head.push_str(" The next attempt decides the result.");
         }
@@ -527,6 +550,15 @@ impl Report {
         }
         lines.push(format!("The difference ({} minus {}) lies between {} and {} percentage points given missing or unverified results.",
             plain(&b.name), plain(&a.name), percent(self.lower_ppm), percent(self.upper_ppm)));
+        let used = self.arms.iter().map(|arm| (&arm.name, &arm.provider));
+        let other = self.others.first().map(|p| (&p.arm, &self.other));
+        let used: Vec<_> = used.chain(other).collect();
+        if let Some(agent) = &self.agent {
+            let used = used
+                .iter()
+                .filter_map(|(arm, usage)| Some((*arm, usage.as_ref()?)));
+            lines.extend(returned(agent.provider_wait_seconds, used));
+        }
         if self.delta_ppm.is_none() {
             lines.push(
                 "A matched comparison needs verified worker settings and complete verdicts.".into(),
@@ -562,13 +594,10 @@ impl Report {
             count(self.paired_rounds, "round"), count(self.paired_tasks, "task"), count(self.reported_rounds, "round")));
         lines.extend(self.arms.iter().map(Arm::time));
         if let Some(agent) = &self.agent {
-            lines.push("Each time includes the time lost to limits, missing connections and broken replies. A place with a second attempt counts the time and tokens of both.".into());
+            lines.push("Each time includes the time lost to limits, missing connections and broken replies, also what an attempt got back. A place with a second attempt counts the time and tokens of both.".into());
             lines.extend(agent.lines());
             lines.push("The answers carry the name that the provider gives its model. It does not show which release worked.".into());
         }
-        let used = self.arms.iter().map(|arm| (&arm.name, &arm.provider));
-        let other = self.others.first().map(|p| (&p.arm, &self.other));
-        let used: Vec<_> = used.chain(other).collect();
         if differ(used.iter().filter_map(|(_, usage)| usage.as_ref())) {
             lines.push("The answers do not name the same models in every arm. A difference between the arms can come from that.".into());
         }
@@ -798,12 +827,13 @@ mod tests {
         };
         let mut first = attempt(calls, known(1200));
         first.provider.as_mut().unwrap().limit = Some(ProviderLimit::Rate);
+        first.provider.as_mut().unwrap().excused_timeout = true;
         let mut second = attempt(Calls::default(), unknown);
         second.provider.as_mut().unwrap().gap_ms = known(61_000);
         second.provider.as_mut().unwrap().summary_calls = known(2);
         let lines = place(known(4), vec![first, second]).detail(&Missing::new());
         let expected = [
-            "Attempt 1 of 2 ended collected. A rate limit of the provider ended it. The next attempt decides the result.",
+            "Attempt 1 of 2 ended collected. A rate limit of the provider ended it. It had to wait for the provider too long, so this is excused. The next attempt decides the result.",
             "Elapsed   1.5 s, time lost to limits, missing connections and broken replies 1.2 s",
             "Calls to the model   2 refused, 1 not sent, 3 with a reply that broke off, 1 with an unknown end   no model named in the answers (4 calls)",
             "Allowance used   unknown (missing)",
@@ -830,6 +860,7 @@ mod tests {
             provider: "Go".into(),
             account: "work".into(),
             quota_unit: None,
+            provider_wait_seconds: None,
         };
         let effort = "Vendor/Model-1, effort not set, the provider decides.";
         assert!(agent.lines()[0].contains(effort));
@@ -908,6 +939,25 @@ mod tests {
             assert_eq!(first.starts_with(&format!("<p>{warning}</p>")), warned);
             assert_eq!(html.matches(warning).count(), usize::from(warned));
         }
+    }
+
+    #[test]
+    fn each_arm_says_what_waiting_has_changed() {
+        let mut waited = attempt(Calls::default(), known(700_000));
+        let provider = waited.provider.as_mut().unwrap();
+        (provider.returned_ms, provider.excused_timeout) = (known(600_000), true);
+        let usage = |attempts| Usage::new([place(known(0), attempts)].iter()).unwrap();
+        let (one, other) = ("ordinary".to_owned(), "current".to_owned());
+        let (used, idle) = (usage(vec![waited]), usage(vec![]));
+        let lines = |back| returned(back, [(&one, &used), (&other, &idle)].into_iter());
+        let expected = [
+            "If an attempt has to wait for the provider, it gets up to 10 min back. A timeout after a longer wait is excused, so it has no verdict.",
+            "ordinary   waiting time given back 10 min   excused timeouts 1",
+            "current   waiting time given back 0 ms   excused timeouts 0",
+        ];
+        assert_eq!(lines(Some(600)), expected);
+        assert!(lines(None)[0].contains("its deadline stays the same. A timeout after any wait"));
+        assert_eq!(lines(None)[1..], expected[1..]);
     }
 
     #[test]

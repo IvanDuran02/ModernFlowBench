@@ -15,6 +15,7 @@ fn plan() -> Subscription {
         broken_per_attempt: 0,
         plan_calls: 4,
         timeout_seconds: 10,
+        provider_wait_seconds: None,
     }
 }
 
@@ -1282,6 +1283,88 @@ fn a_short_pause_near_the_deadline_only_ends_this_attempt() {
             Ok(Charge::Included(4))
         );
     }
+}
+
+#[test]
+fn a_pause_has_to_end_before_the_last_possible_deadline() {
+    // Ten seconds for the attempt, which began at 100, and ten minutes on top.
+    let p = Subscription {
+        provider_wait_seconds: Some(600),
+        ..plan()
+    };
+    let retry_at = |now, retry| {
+        let (dir, b, lease) = start_plan(p);
+        at(&b, now);
+        let found = b.infer(&lease, call(&lease, 1), rate(Some(retry)));
+        (found.unwrap_err(), dir, b, lease)
+    };
+    for (now, retry, expected) in [
+        (100, 610_099, Error::Throttled(610_099)),
+        (9_000, 610_100, Error::RetryTooLate(610_100)),
+        (9_000, 618_999, Error::RetryTooLate(618_999)),
+        // No attempt of this plan has time for that.
+        (9_000, 619_000, Error::RateLimit),
+        (100, 610_100, Error::RateLimit),
+    ] {
+        assert_eq!(retry_at(now, retry).0, expected, "{now} {retry}");
+    }
+    // The same for the next request and for a peer.
+    let (_, _dir, b, mut lease) = retry_at(100, 610_099);
+    assert_eq!(lease.terms().deadline_boot_ms, 670_100);
+    let other = b.reserve_subscription(p, id(22));
+    assert_eq!(other.err(), Some(Error::Throttled(610_099)));
+    at(&b, 9_000);
+    assert_eq!(b.subscription_ready(&lease), Err(Error::Throttled(610_099)));
+    at(&b, 610_099);
+    assert_eq!(b.subscription_ready(&lease), Ok(()));
+    // Nothing leaves until somebody has moved the deadline, and then only
+    // before the last possible one.
+    let late = call(&lease, 2);
+    assert_eq!(b.infer(&lease, late, LOST), Err(Error::Expired));
+    lease.move_deadline(700_000);
+    at(&b, 610_100);
+    assert_eq!(b.infer(&lease, late, LOST), Err(Error::Expired));
+    at(&b, 610_099);
+    assert_eq!(
+        b.infer(&lease, late, demand(31, 1)),
+        Ok(Charge::Included(1))
+    );
+}
+
+/// An approval binds all of these. One for a plan of an earlier version has to
+/// stay what it was.
+#[test]
+fn only_a_plan_that_gives_time_back_has_that_in_its_approval() {
+    let p = plan();
+    let back = Subscription {
+        provider_wait_seconds: Some(600),
+        ..p
+    };
+    let field = |p: &Subscription| {
+        serde_json::to_value(p)
+            .unwrap()
+            .get("provider_wait_seconds")
+            .cloned()
+    };
+    assert_eq!(field(&p), None);
+    assert_eq!(field(&back), Some(600.into()));
+    let (_dir, b, _) = start_plan(p);
+    assert_eq!(
+        b.reserve_subscription(back, id(22)).err(),
+        Some(Error::Denied)
+    );
+    let seconds = |timeout_seconds, provider_wait_seconds| {
+        let p = Subscription {
+            timeout_seconds,
+            provider_wait_seconds,
+            ..p
+        };
+        b.reserve_subscription(p, id(22)).err() != Some(Error::Unenforceable)
+    };
+    // With the usual minute, each fits into the longest lease.
+    assert!(seconds(86_340, None) && !seconds(86_341, None));
+    assert!(seconds(85_740, Some(600)) && !seconds(85_741, Some(600)));
+    assert!(!seconds(10, Some(601)));
 }
 
 #[test]

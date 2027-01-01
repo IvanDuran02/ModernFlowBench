@@ -92,6 +92,10 @@ pub enum Outcome {
     /// up connecting after some seconds. The caller tries again, and it counts
     /// how long there has been no connection only between two tries.
     Unsent,
+    /// The same, but only because [`Left::send`] was over. Nobody knows whether
+    /// the connection was missing or about to be there. A try that failed on its
+    /// own before that belongs above.
+    NoTime,
     /// The model was provably still writing when `Left::send` became zero: a
     /// part of its own output arrived shortly before that and again some time
     /// after it. The connection never broke. Only the complete reply is

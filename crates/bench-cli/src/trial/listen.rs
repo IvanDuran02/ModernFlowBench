@@ -147,7 +147,6 @@ pub(super) struct Ear<'a> {
     stream: &'a UnixStream,
     /// Most requests, or `None` while the worker has no open one.
     cap: Option<u64>,
-    deadline: i64,
     watch: &'a Watch,
     cancel: &'a AtomicBool,
     approval: Option<Approval<'a>>,
@@ -179,9 +178,9 @@ impl Ear<'_> {
         let mut part = [0; 1 << 14];
         loop {
             // Nobody can say that a later line came in time.
-            let in_time = self.watch.look() < self.deadline;
+            let too_late = self.watch.over();
             let mut heard = self.heard();
-            if !in_time || heard.end.is_some() || heard.full {
+            if too_late || heard.end.is_some() || heard.full {
                 return false;
             }
             let next = |cap| heard.next(self.program, self.plan, self.session, cap);
@@ -250,7 +249,6 @@ impl Talk<'_> {
             session: self.session,
             stream: self.stream,
             cap: self.pending.map(|(_, cap)| cap),
-            deadline: self.deadline,
             watch: &self.watch,
             cancel: self.cancel,
             approval,
@@ -324,7 +322,7 @@ impl CallMonitor for Calling<'_, '_> {
             let mut heard = self.talk.heard.lock().unwrap();
             let done = heard.halted && heard.end.as_ref().is_some_and(Result::is_ok);
             if done && !std::mem::replace(&mut heard.told, true) {
-                (self.talk.on_wait.borrow_mut())(Wait::Bill(self.talk.last_reply));
+                (self.talk.on_wait.borrow_mut())(Wait::Bill(self.talk.last_reply()));
             }
         }
         left

@@ -86,6 +86,9 @@ pub enum Reason {
     Start,
     /// Nobody waits any more.
     Stopped,
+    /// The deadline came before the connection, which had less than the usual
+    /// time for that.
+    NoTime,
     /// The deadline passed while the computer slept, and curl may still have
     /// been connecting.
     Slept,
@@ -185,7 +188,7 @@ impl Sender {
         // True as soon as curl can have the address. From then on it connects
         // until `connects` at most, and only then a request can still start.
         let mut handed = false;
-        let mut connects = Instant::now();
+        let (mut connects, mut shortened) = (Instant::now(), false);
         let (mut came, mut deadline, mut passed) = (Vec::new(), i64::MIN, false);
         loop {
             let before = reply.bytes.len();
@@ -205,7 +208,12 @@ impl Sender {
                 if !handed {
                     return Sent::Unsent(Reason::Start);
                 }
-                return self.judge(status, &report.bytes, reply.bytes);
+                return match self.judge(status, &report.bytes, reply.bytes) {
+                    Sent::Unsent(Reason::Curl(Some(28))) if shortened => {
+                        Sent::Unsent(Reason::NoTime)
+                    }
+                    sent => sent,
+                };
             }
             let (asked, asked_ms) = (Instant::now(), boot_ms());
             let Some(now) = left().filter(|now| !now.reply.is_zero()) else {
@@ -235,7 +243,7 @@ impl Sender {
                 let connect = now.send.saturating_sub(EARLY).min(CONNECT);
                 // curl reads a time of zero as its own default.
                 if connect.as_millis() == 0 {
-                    return Sent::Unsent(Reason::Stopped);
+                    return Sent::Unsent(Reason::NoTime);
                 }
                 if !head.is_empty() {
                     match pipe.write(head) {
@@ -250,7 +258,7 @@ impl Sender {
                     match pipe.write(self.tail(path, connect, now.reply).as_bytes()) {
                         Ok(_) => {
                             handed = true;
-                            connects = asked + connect;
+                            (connects, shortened) = (asked + connect, connect < CONNECT);
                             config = None;
                         }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {}

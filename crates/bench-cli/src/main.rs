@@ -283,6 +283,7 @@ fn main() -> ExitCode {
             "unsupported",
             "This operation is unavailable. Use bench --help.",
         ),
+        Err(commands::plan::TIME) => (2, "usage", commands::plan::TIME),
         Err(_) => (2, "usage", "Invalid arguments. Use bench --help."),
         Ok(Action::Preflight(request)) => match preflight::execute(request, &mut result) {
             Ok(text) => {

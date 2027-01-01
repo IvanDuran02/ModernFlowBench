@@ -543,3 +543,36 @@ fn an_answer_ends_a_pause_that_another_plan_has_caused() {
     assert_eq!(trial.provider().unwrap().provider_limit, None);
     check_grade(runner, &fake, &plan, "verified");
 }
+
+/// A worker that reads nothing more can still write. Its answer may come while
+/// the coordinator waits for its end.
+#[test]
+fn an_answer_counts_while_the_coordinator_waits_for_the_end() {
+    let plan = plan(60, 3);
+    let edit = solution(&plan);
+    let (go, ready) = mpsc::channel::<()>();
+    let ready = Mutex::new(ready);
+    let fake = Fake::new(move |worker, _| {
+        fs::write(worker.project.join(RATES), &edit).unwrap();
+        worker.send("infer", &json!({"id":1,"input":"question"}));
+        worker.stream.shutdown(Shutdown::Read).unwrap();
+        let _ = ready.lock().unwrap().recv();
+        worker.answer();
+        while worker.stream.write(&[]).is_ok() {
+            sleep(Duration::from_millis(5));
+        }
+    });
+    fake.0.lasting.store(true, Ordering::Relaxed);
+    let (mut runner, _dir, broker, _) = start(&fake, &plan);
+    let shared = fake.clone();
+    ON_LINGER.set(Some(Box::new(move || {
+        go.send(()).unwrap();
+        until_stopped(&shared);
+    })));
+    let mut provider = Counting(vec![], |_: &Call<'_>| reply(1));
+    let waits = Waits::default();
+    let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
+    assert_eq!(ended(&trial), (End::Collected, ""));
+    assert_eq!(outcomes(&trial), [Accepted]);
+    check_grade(runner, &fake, &plan, "verified");
+}

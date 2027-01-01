@@ -290,16 +290,14 @@ impl Talk<'_> {
     }
 
     /// The conversation has ended without an answer, but what was written
-    /// before that still counts. Returns whether the worker just goes on.
+    /// before that still counts. Returns whether the worker just goes on, which
+    /// matters only if no line says more.
     pub(super) fn goes_on(
         &self,
         approval: Option<Approval<'_>>,
         ended: impl FnOnce(&Watch) -> bool,
     ) -> bool {
-        let ear = self.ear(approval);
-        ear.hear();
-        let silent = || ear.heard().end.is_none();
-        silent() && !ear.during(|| ended(&self.watch)) && silent()
+        !self.ear(approval).during(|| ended(&self.watch))
     }
 }
 

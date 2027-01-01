@@ -225,7 +225,7 @@ mod tests {
                 shown(None, Some(Halt::Lost)),
                 3,
                 json!(["resume"]),
-                "The last run",
+                "An answer of the provider",
             ),
             (
                 shown(None, Some(stuck)),

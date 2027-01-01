@@ -732,6 +732,8 @@ fn queued_messages(stop: Stop) {
                 stopped.unread.extend(&*long.lock().unwrap());
             }
             match sent {
+                // Nothing after the answer is interpreted.
+                LastAnswer => stopped.unread.extend(canary().as_bytes()),
                 TooLong => stopped.unread.resize(wire::MAX_FRAME, b' '),
                 Marker => stopped.unread.extend(&canary().as_bytes()[4..]),
                 LateAnswer | LateBad | LateExtra => stopped.at = start + 1000 * seconds as i64,

@@ -1093,12 +1093,12 @@ invalid = {
         lambda d: d.update(exit_code=0), lambda d: d.update(oom_kills=1), lambda d: d.update(oom_kills=None),
         lambda d: d.update(provider_limit="timeout"), lambda d: d["gap_ms"].update(reason="missing"),
         lambda d: d["observed"].pop("model_release"), lambda d: d["observed"]["settings_digest"].pop("reason"),
-        lambda d: d["calls"][0].update(outcome="uncertain"), lambda d: d["calls"][0].pop("quota_units"),
+        lambda d: d["calls"][-1].update(outcome="uncertain"), lambda d: d["calls"][0].pop("quota_units"),
         lambda d: d["calls"][0]["model"].update(reason="unavailable"),
         lambda d: d["calls"][0]["input_tokens"].update(value=0),
         # Only an answer, or a proof of a busy model, lets an attempt with an open call count.
         *(lambda d, change=change: (d.update(dict(provider_limit=None, **change)),
-                                    d["calls"][0].update(outcome="uncertain")) for change in [
+                                    d["calls"][-1].update(outcome="uncertain")) for change in [
             dict(end="exited", exit_code=1), dict(end="out_of_memory", oom_kills=1),
             dict(end="protocol"), dict(end="refused")]),
         lambda d: d["calls"][1]["model"].update(value="bad model"),

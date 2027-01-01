@@ -233,7 +233,7 @@ fn nobody_reads_more_than_can_be_checked() {
 }
 
 /// The deadline wins over that wait. A connection that has ended needs none, and
-/// neither does more than anybody can check.
+/// neither does more than anybody can check, or no line at all.
 #[test]
 fn nobody_waits_for_the_rest_of_a_line_that_cannot_count() {
     let plan = plan(60, 3);
@@ -241,17 +241,20 @@ fn nobody_waits_for_the_rest_of_a_line_that_cannot_count() {
         ("late", 0, false),
         ("closed", 60, true),
         ("full", 60, false),
+        ("nothing", 60, false),
     ] {
         let (stream, mut worker) = UnixStream::pair().unwrap();
-        worker.write_all(b"{\"version\":2,").unwrap();
+        let mut heard = Heard::default();
+        if case != "nothing" {
+            heard.received.extend(b"{");
+            worker.write_all(b"\"version\":2,").unwrap();
+        }
+        heard.full = case == "full";
         // A worker that is still there, unless this drops it.
         let kept = (case != "closed").then_some(worker);
         let begun = boot_ms();
         let deadline = begun + 50 + 1000 * seconds;
         let mut quiet = |_| {};
-        let mut heard = Heard::default();
-        heard.full = case == "full";
-        heard.received.extend(b"{");
         let mut talk = Talk {
             program: None,
             pool: None,

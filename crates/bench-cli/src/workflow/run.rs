@@ -206,10 +206,11 @@ pub enum Event {
     Paid,
     /// The last answer to this agent did not arrive, and the next one starts.
     Lost,
-    /// An agent has ended, and its grade comes next. `None` is not known.
+    /// An agent has ended, and its grade comes next. The calls are those that
+    /// the provider worked on, or may have. `None` is not known.
     Ended {
         seconds: Option<u64>,
-        calls: Option<u64>,
+        calls: Option<usize>,
     },
     /// How much of the allowance is used.
     Used(Vec<String>),
@@ -1210,7 +1211,6 @@ impl<'a> Course<'a> {
             again: turn.repeats(),
         });
         let began = self.machine.now();
-        let before = self.broker.calls().ok();
         let (provider, tell) = (&mut *self.provider, &mut *self.tell);
         let trial = runner.run_subscription(
             turn,
@@ -1252,10 +1252,9 @@ impl<'a> Course<'a> {
             _ => self.failed = 0,
         }
         if report.end != End::NotStarted && self.calm().is_ok() {
-            let calls = self.broker.calls().ok().zip(before);
             (self.tell)(Event::Ended {
                 seconds: report.duration_ms.map(|ms| ms / 1000),
-                calls: calls.map(|(now, before)| now - before),
+                calls: trial.provider().map(|seen| seen.work().count()),
             });
         }
         Ok(true)

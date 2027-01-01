@@ -8445,8 +8445,8 @@ CASES += [
     ("cli", "commands/run.rs", "            _ => true,\n        };\n        if twice", "            _ => false,\n        };\n        if twice",
      "check-suite-command.py"),
     # What a person hears between a launch and its grade.
-    ("cli", "workflow/run.rs", "calls.map(|(now, before)| now - before)", "calls.map(|(now, _)| now)",
-     "one_yes_grades_each_result_before_the_next_launch"),
+    ("cli", "workflow/run.rs", "seen.work().count()", "seen.calls.len()",
+     "a_report_shows_what_went_wrong_on_the_way"),
     ("cli", "workflow/run/answer.rs", "1 => \"1 call\".into(),", "1 => \"1 calls\".into(),",
      "progress_shows_counts_and_harmless_lines"),
     ("core", "suite/plan.rs", "self.schedule.first()", "self.schedule.last()",

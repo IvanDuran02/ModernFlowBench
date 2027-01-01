@@ -658,12 +658,13 @@ place](#stop-after-a-chosen-place). `--config`, `--out`, `--max-workers`,
    says how long it took.
 6. The agents get their tasks one after another, in the order of the plan. When
    one has ended, the screen says how long it took and how many calls it made,
-   but not whether its work is good. Each finished run is graded before the next
-   one starts, so that a changed tool or a full disk shows early. Before each
-   grade the tools are compared with those of `bench prepare`, and afterwards
-   once more before it is saved. If one is different, nothing is graded or
-   launched, and the command names it. Put the tool back, and `resume` grades
-   the place.
+   but not whether its work is good. Calls that the provider refused, or that
+   never left because there was no connection, do not count. Each finished run
+   is graded before the next one starts, so that a changed tool or a full disk
+   shows early. Before each grade the tools are compared with those of
+   `bench prepare`, and afterwards once more before it is saved. If one is
+   different, nothing is graded or launched, and the command names it. Put the
+   tool back, and `resume` grades the place.
 7. After the last run of an agent, some results can be
    [graded again](grading.md#grading-again-after-other-programs), because other
    programs got in the way. The screen only says that it happens. Before each

@@ -262,6 +262,8 @@ impl Talk<'_> {
     /// it could not even read a reply.
     pub(super) fn is_over(&self, approval: Option<Approval<'_>>) -> bool {
         self.ear(approval).hear();
+        #[cfg(test)]
+        super::tests::looked();
         self.heard.lock().unwrap().over()
     }
 
@@ -281,25 +283,24 @@ impl Talk<'_> {
     /// have gone on after this call, so it gets no other try.
     pub(super) fn rest_of_line(&mut self, approval: Option<Approval<'_>>) -> Option<Ended<String>> {
         let until = boot_ms() + REST_MS;
-        let unfinished = |talk: &Self| {
-            let heard = talk.heard.lock().unwrap();
-            heard.received.len() > heard.line && !heard.full
-        };
-        while !self.is_over(approval)
-            && unfinished(self)
-            && boot_ms() < until
-            && self.valid().is_ok()
-        {
+        loop {
+            let waited = boot_ms() >= until;
+            // Decide by this look alone. What comes after it is found at the stop.
+            let end = self.over(approval);
+            let heard = self.heard.get_mut().unwrap();
+            if end.is_some() || heard.received.len() == heard.line || heard.full {
+                return end;
+            }
+            // After the deadline the time decides, as without a limit.
+            let valid = self.valid();
+            if valid.is_err() || waited {
+                let broken = || valid.and(Err(harness::broken_exchange()));
+                return self.program.is_some().then(broken);
+            }
             #[cfg(test)]
             super::tests::waiting();
             either(self.stream, None);
         }
-        let end = self.over(approval);
-        end.or_else(|| {
-            let broken = self.program.is_some() && unfinished(self);
-            // After the deadline the time decides, as without a limit.
-            broken.then(|| self.valid().and(Err(harness::broken_exchange())))
-        })
     }
 
     /// The conversation has ended without an answer, but what was written

@@ -105,8 +105,14 @@ def ended(seconds=0):
     return bool(select.select([server.program, closing[0]], [], [], seconds)[0])
 
 
+def inside(data, errors):
+    """This text as it is within a line."""
+    return encode(data.decode(errors=errors))[1:-1]
+
+
 def unsent():
-    """The beginning of the requests that will never be passed on."""
+    """The end of the requests that will never be passed on, as within a line. A
+    conversation grows there. It can begin with a part of a character."""
     # The one in progress, and as many as Linux lets wait. Whatever the program
     # has sent is among them. Others can go on connecting for ever.
     enough = server.done + 1 + server.request_queue_size + 1
@@ -116,16 +122,19 @@ def unsent():
     end = time.monotonic() + grace
     while server.busy() and server.done < enough and time.monotonic() < end:
         time.sleep(0.001)
-    return bytes(server.kept[:most])
+    return inside(server.kept[-most:], "replace")[-most:]
 
 
 def leave(status):
     """End like the program. What it left unfinished goes to the coordinator as
     an unfinished line, which it checks for grader markers and never keeps."""
     settle_activity()
-    if (left := unsent() + printed) and output.acquire(timeout=0.1):
-        data = line(dropped=left.decode(errors="surrogateescape"))
-        data = data[begun:most - 1].rstrip(b"\n")
+    left = unsent()
+    if (left or printed) and output.acquire(timeout=0.1):
+        start = opening() + b'"dropped":"'
+        # The end of the requests, and the beginning of the output if it fits.
+        data = start + left[len(start) + 1 - most:] + inside(printed, "surrogateescape")
+        data = data[begun:most - 1]
         try:
             peer = socket.socket(fileno=os.dup(sys.stdout.fileno()))
             # The coordinator can be busy with a call. Never wait for that.
@@ -143,13 +152,16 @@ def finish(answer):
     fields = dict(answer=answer.decode(errors="surrogateescape"))
     try:
         # Even the longest answer leaves enough room for it.
-        data = encode(unsent().decode(errors="replace"))[1:-1][:most]
+        data = unsent()
         while data:
             try:
-                fields["dropped"] = json.loads(b'"%b"' % data)
+                text = json.loads(b'"%b"' % data)
+                # Half of an emoji as JSON writes it, which no line can hold.
+                text.encode()
+                fields["dropped"] = text
                 break
             except ValueError:
-                data = data[:-1]  # It ends with a part of a character.
+                data = data[1:]
     except Exception:
         pass  # None of that is worth the answer.
     last(line(**fields))
@@ -282,7 +294,7 @@ class Activity:
     def __init__(self, path):
         self.path, self.todo = path, queue.SimpleQueue()
         self.calls, self.waiting = [], []  # All, and those without an event.
-        self.watched, self.text = {}, None  # Open pidfds, each with its thread.
+        self.watched, self.text = {}, None  # Open pidfds. Each event: its end is noted.
         self.look, self.pause = None, 0
         self.known = set()  # The processes whose call is known.
         self.over, self.lock = threading.Event(), threading.Lock()
@@ -429,6 +441,7 @@ class Activity:
             os.close(watched)
             return  # Nobody saw when.
         call.status = "running"
+        noted = threading.Event()
 
         def wait():
             exited(watched)
@@ -438,10 +451,11 @@ class Activity:
             with self.lock:
                 del self.watched[watched]
                 os.close(watched)
+            noted.set()
         thread = threading.Thread(target=self.guard, args=(wait,), daemon=True)
         # The end needs the lock too, so nothing that may take long can hold it.
         with self.lock:
-            self.watched[watched] = thread
+            self.watched[watched] = noted
         thread.start()
 
     def gone(self, _, call, over, code):
@@ -458,8 +472,8 @@ class Activity:
         end = time.monotonic() + grace
         with self.lock:  # A number that is closed can soon mean another file.
             over = [self.watched[watched] for watched in self.watched if exited(watched, 0)]
-        for thread in filter(threading.Thread.is_alive, over):
-            thread.join(max(0, end - time.monotonic()))
+        for noted in over:  # Its thread may not even have started.
+            noted.wait(max(0, end - time.monotonic()))
         self.note(None)
         if not self.over.wait(grace):
             self.drop()

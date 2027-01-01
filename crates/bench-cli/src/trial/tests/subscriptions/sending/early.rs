@@ -78,18 +78,18 @@ pub(super) fn ended(trial: &Trial) -> (End, &str) {
 /// before that, or a moment too late.
 #[test]
 fn an_answer_in_time_is_graded_however_long_the_call_takes() {
-    let plan = plan(3, 3);
+    let plan = plan(5, 3);
     let pass = solution(&plan);
     let wrong = pass.replacen("refused", "4", 1);
     assert_ne!(pass, wrong);
-    let (soon, late) = (Duration::from_millis(200), Duration::from_millis(3300));
+    let (soon, late) = (Duration::from_millis(200), Duration::from_millis(5300));
     let moved = Duration::from_millis(500);
     let cases = [
         (&pass, 0, soon, true, End::Collected, "verified"),
         (&wrong, 0, soon, true, End::Collected, "requirement"),
         (&pass, 0, soon, false, End::Collected, "verified"),
         // In time only because of an earlier wait for the provider.
-        (&pass, 2800, moved, true, End::Collected, "verified"),
+        (&pass, 4800, moved, true, End::Collected, "verified"),
         // Nobody reads it, because it may have come too late.
         (&pass, 0, late, true, End::Timeout, "task_timeout"),
         (&pass, 0, late, false, End::Timeout, "task_timeout"),
@@ -98,7 +98,7 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
         for (edit, waited, after, complete, end, grade) in cases {
             let plan = &plan;
             scope.spawn(move || {
-                twice(|| {
+                let run = || {
                     let fake = finishing(edit.clone(), after);
                     let (mut runner, _dir, broker, _) = start(&fake, plan);
                     let began = boot_ms();
@@ -126,7 +126,7 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
                     if trial.report().paused_ms >= Some(1_000) {
                         return None;
                     }
-                    assert!(boot_ms() - began >= 3_700);
+                    assert!(boot_ms() - began >= 5_700);
                     let name = format!("{after:?} {complete} {grade}");
                     assert_eq!(ended(&trial).0, end, "{name}: {:?}", trial.report());
                     assert_eq!(provider.0.len(), 1, "{name}");
@@ -148,21 +148,24 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
                     );
                     assert_eq!(trial.report().paused_ms, Some(0), "{name}");
                     if end == End::Collected {
-                        assert!(ms < 3_000 + waited, "{name}: {ms}");
+                        assert!(ms < 5_000 + waited, "{name}: {ms}");
                         // Without the wait this would be too late.
-                        assert!(waited == 0 || ms >= 3_000, "{name}: {ms}");
+                        assert!(waited == 0 || ms >= 5_000, "{name}: {ms}");
                         let [Wait::Bill(until)] = waits[..] else {
                             panic!("{name}: {waits:?}")
                         };
-                        assert!(until > began + 3_000, "{name}");
+                        assert!(until > began + 5_000, "{name}");
                     } else {
-                        assert!(ms >= 3_000, "{name}: {ms}");
+                        assert!(ms >= 5_000, "{name}: {ms}");
                         assert_eq!(waits, [], "{name}");
                     }
                     assert_eq!(runner.turn().unwrap().unwrap().cell, 1, "{name}");
                     check_grade(runner, &fake, plan, grade);
                     Some(())
-                })
+                };
+                // A busy computer can stall more than one of them.
+                let run = (0..5).find_map(|_| run());
+                run.expect("every trial was stalled");
             });
         }
     });
@@ -506,9 +509,7 @@ fn an_answer_ends_every_wait_before_another_request() {
         assert_eq!(evidence.provider_limit, None, "{name} {shuts}");
         let ms = trial.report().duration_ms.unwrap();
         let waits = recorded_waits(&runner, &trial);
-        // An outage from before the attempt already counts before the request.
-        let before = usize::from(*name == "offline for a minute");
-        let fits = matches!(waits[before..], [[from, to]] if from < to && to <= ms);
+        let fits = matches!(waits[..], [[from, to]] if from < to && to <= ms);
         assert!(fits, "{name} {shuts}: {waits:?} {ms}");
         check_grade(runner, &fake, &plan, grade);
     };

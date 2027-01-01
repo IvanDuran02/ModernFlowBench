@@ -230,8 +230,13 @@ impl Talk<'_> {
         if !self.watch.fits(until) {
             return Err(self.limited(Limit::RetryTooLate(until)));
         }
+        // Somebody else's pause does not end an outage. Its wait goes on, also
+        // from the end of this pause until the next look.
+        let outage = self.offline.get().is_some();
         let now = self.watch.mark();
-        self.watch.wait(now, until, false);
+        if !outage {
+            self.watch.wait(now, until, false);
+        }
         if now.at < until {
             (self.on_wait.get_mut())(Wait::Pause(until));
             while !self.is_over(Some(to.approval())) {
@@ -249,12 +254,14 @@ impl Talk<'_> {
                 }
             }
         }
-        self.go_on();
+        if !outage {
+            self.go_on();
+        }
         Ok(())
     }
 
     /// Nothing of the last try has left, so another one cannot repeat work. The
-    /// time of the worker stands still until a request leaves.
+    /// time of the worker stands still until the try that gets through.
     fn reconnect(&mut self, to: &Inference<'_>) -> Ended<()> {
         let Some(since) = self.offline.get() else {
             // The provider gives up a moment before the deadline. The worker
@@ -305,10 +312,6 @@ impl Talk<'_> {
     /// Returns whether the worker still needs the next request.
     fn provider_ready(&mut self, to: &mut Inference<'_>) -> Ended<bool> {
         loop {
-            // A pause can have ended while there was still no connection.
-            if self.offline.get().is_some() {
-                self.watch.wait(self.watch.mark(), i64::MAX, true);
-            }
             self.check(Some(to))?;
             match to.broker.subscription_ready(&to.lease) {
                 Ok(()) => return Ok(true),

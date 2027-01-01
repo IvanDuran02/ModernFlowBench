@@ -1992,7 +1992,7 @@ CASES = [
      '        self.talk.watch.look();\n'
      '        Some(self',
      '        Some(self',
-     'a_slow_disk_moves_nothing_behind_the_deadline'),
+     'the_broker_hears_the_deadline_of_this_moment'),
     ('cli', 'trial/listen.rs', '        Some(self.talk.watch.deadline())\n', '        None\n',
      'a_pause_has_to_leave_time_before_the_last_possible_deadline'),
     ('cli', 'broker/subscription.rs',
@@ -5821,9 +5821,16 @@ CASES = [
      '',
      'a_slow_disk_moves_nothing_behind_the_deadline'),
     ('cli', 'trial/subscription.rs',
-     '            // A pause can have ended while there was still no connection.\n'
-     '            if self.offline.get().is_some() {',
-     '            if false {',
+     '        if !outage {\n'
+     '            self.watch.wait(now, until, false);\n'
+     '        }\n',
+     '        self.watch.wait(now, until, false);\n',
+     'no_time_runs_out_between_the_tries_of_an_outage'),
+    ('cli', 'trial/subscription.rs',
+     '        if !outage {\n'
+     '            self.go_on();\n'
+     '        }\n',
+     '        self.go_on();\n',
      'no_time_runs_out_between_the_tries_of_an_outage'),
     ('cli', 'trial/watch.rs', '            wait.until = until;\n', '',
      'a_wait_that_goes_on_only_gets_another_end'),

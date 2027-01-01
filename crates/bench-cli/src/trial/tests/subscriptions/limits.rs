@@ -491,6 +491,26 @@ fn talking(test: impl FnOnce(&mut Talk<'_>, &mut Inference<'_>, Subscription)) {
     test(&mut talk, &mut to, terms);
 }
 
+/// The broker asks just before the request leaves. In an outage the deadline has
+/// moved since the last look.
+#[test]
+fn the_broker_hears_the_deadline_of_this_moment() {
+    talking(|talk, _, _| {
+        let limit = TimeLimit {
+            first: 1000,
+            back: Some(5000),
+        };
+        let looks = [0, 0, 900, 1800].map(|at| (at, at));
+        talk.watch = Watch::scripted(&looks, limit);
+        talk.watch.wait(talk.watch.mark(), i64::MAX, false);
+        let call = Calling {
+            talk,
+            approval: None,
+        };
+        assert_eq!([(); 2].map(|()| call.deadline()), [Some(1900), Some(2800)]);
+    });
+}
+
 #[test]
 fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
     // Check the decision before the final stop also rules out a repeat

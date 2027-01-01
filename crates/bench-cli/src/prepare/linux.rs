@@ -157,16 +157,29 @@ pub(crate) fn service<'a>(
         "--ro-bind",
         "/dev/null",
         "/proc/keys",
-        "--dev-bind",
-        "/dev/null",
-        "/dev/null",
-        "--size",
-    ])
-    .arg(limits.scratch_bytes.to_string())
-    .args(["--tmpfs", "/tmp"])
-    .arg("--ro-bind")
-    .arg(source)
-    .arg("/work");
+    ]);
+    // As in a trial, or an edit that works there could fail here. But there are
+    // no terminals. What they hold counts towards no limit of this service.
+    for device in ["null", "zero", "full", "random", "urandom"] {
+        let device = format!("/dev/{device}");
+        run.args(["--dev-bind", &device, &device]);
+    }
+    for (link, place) in [
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+        // Shared memory has no room of its own.
+        ("shm", "/tmp"),
+    ] {
+        run.args(["--symlink", place, &format!("/dev/{link}")]);
+    }
+    run.arg("--size")
+        .arg(limits.scratch_bytes.to_string())
+        .args(["--tmpfs", "/tmp"])
+        .arg("--ro-bind")
+        .arg(source)
+        .arg("/work");
     for (target, path) in mounts.into_iter().chain(tools.mounts()) {
         run.arg("--ro-bind").arg(path).arg(target);
     }

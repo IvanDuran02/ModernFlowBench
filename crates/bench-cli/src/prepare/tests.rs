@@ -7,6 +7,9 @@ use crate::broker::tests::Scratch;
 use modernflowbench_core::suite::{File, prepared::Tool};
 use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
 
+/// Works in the sandbox of an agent and in every one of the verifier.
+pub(crate) const DEVICES: &str = include_str!("tests/devices.py");
+
 /// These files stand in for the tools that a record lists.
 pub(crate) fn installation<'a>(
     files: impl IntoIterator<Item = (&'a str, std::path::PathBuf)>,
@@ -866,6 +869,15 @@ fn launch_only_uses_the_confined_helper() {
             "--symlink", "usr/lib64", "/lib64",
             "--proc", "/proc", "--ro-bind", "/dev/null", "/proc/keys",
             "--dev-bind", "/dev/null", "/dev/null",
+            "--dev-bind", "/dev/zero", "/dev/zero",
+            "--dev-bind", "/dev/full", "/dev/full",
+            "--dev-bind", "/dev/random", "/dev/random",
+            "--dev-bind", "/dev/urandom", "/dev/urandom",
+            "--symlink", "/proc/self/fd", "/dev/fd",
+            "--symlink", "/proc/self/fd/0", "/dev/stdin",
+            "--symlink", "/proc/self/fd/1", "/dev/stdout",
+            "--symlink", "/proc/self/fd/2", "/dev/stderr",
+            "--symlink", "/tmp", "/dev/shm",
             "--size", "1048576", "--tmpfs", "/tmp",
             "--ro-bind", "/fixture", "/work",
         ];

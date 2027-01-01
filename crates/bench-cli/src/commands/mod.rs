@@ -15,11 +15,11 @@ use serde_json::{Value, json};
 use std::{fs::File, io::Read, path::Path};
 
 /// The files that a problem with registry packages is about. Only the person
-/// at the terminal gets their names.
-fn archives(problem: &packages::Problem, attended: bool) {
+/// at the terminal gets their names. Each command has its own width of a label.
+fn archives(problem: &packages::Problem, attended: bool, width: usize) {
     for (n, line) in packages::listed(problem, attended).iter().enumerate() {
         let head = if n == 0 { "Packages" } else { "" };
-        eprintln!("{head:<12}{line}");
+        eprintln!("{head:<width$}{line}");
     }
 }
 

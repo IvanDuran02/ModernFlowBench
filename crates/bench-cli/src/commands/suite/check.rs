@@ -140,7 +140,7 @@ fn problem(stop: &Stop, request: &Request, result: &mut Value) -> Problem {
             let part = name.strip_prefix("/tools/");
             eprintln!("Changed     {}\n", shown(part.unwrap_or(name)));
         }
-        Stop::Archives(packages) => crate::commands::archives(packages, request.attended),
+        Stop::Archives(packages) => crate::commands::archives(packages, request.attended, 12),
         _ => {}
     }
     super::lost(stop, request.attended, request.json);

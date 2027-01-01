@@ -263,7 +263,7 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
         match &stop {
             Stop::Open(list) if *attended => eprintln!("{}\n", choices(list)),
             Stop::Build(error) if *attended => eprintln!("Details   {error:?}"),
-            Stop::Packages(problem) => super::archives(problem, *attended),
+            Stop::Packages(problem) => super::archives(problem, *attended, 10),
             _ => {}
         }
         if !matches!(stop, Stop::Stage(_)) {

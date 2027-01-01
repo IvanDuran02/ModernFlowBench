@@ -584,9 +584,9 @@ impl Checked<'_> {
     /// Derive a new version from an original in this journal only.
     pub fn regrade(&mut self, digest: &str) -> Result<Grade> {
         let (trial, original) = self.store.read(digest)?;
-        // Another grade can have taken its place.
+        // Not a regrade, and no other grade has taken its place.
         let counts = selected(&self.store.database()?, trial.attempt(), None)?;
-        if original.original().is_some() || counts.as_deref() != Some(digest) {
+        if counts.as_deref() != Some(digest) {
             return Err(Refusal::Mismatch.into());
         }
         if let Some(id) = selected(

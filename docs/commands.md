@@ -121,18 +121,20 @@ and private state on a local disk.
 | `--entry FILE` | `Cargo.toml` or `app.py` inside the project, if there are several. |
 | `--target KIND:NAME` | `lib:NAME` or `bin:NAME` of that crate, if there are several. Also names the program to build without a library that is not supported. |
 | `--toolchain DIR` | Installed Rust toolchain outside the project, if there are several. |
+| `--packages DIR` | Folder with the archives of the project's [registry packages](#projects-with-registry-packages). |
 | `--memory-mib N` | Memory of each build, 64 to 65,536, default 512. Half of it can hold new files. |
 | `--timeout-seconds N` | Time of each build, 1 to 3,600, default 30. |
 
 The screen shows the project folder and commit, how much was left out, build
-scripts and Cargo settings that also take part, the tools, the exact command
-and its folder, the service settings of an API and the limits. It also says
+scripts and Cargo settings that also take part, the tools, the registry
+packages, the exact command and its folder, the service settings of an API and
+the limits. It also says
 if the toolchain lacks `cargo clippy` or `cargo fmt`, because agents get no
 others later. All open choices are listed at once with what was found. Without
 a terminal the result names only the reasons, because the details contain
 private paths.
 
-A yes counts for the same source, entry, target, tools and limits. A repeat
+A yes counts for the same source, entry, target, tools, packages and limits. A repeat
 builds again, but asks nothing and also works without a terminal. A new
 discovery asks again, even for the same files, because it is a new record.
 
@@ -140,7 +142,7 @@ discovery asks again, even for the same files, because it is a new record.
 | --- | --- | --- |
 | 0 | `ok` | The environment is saved. |
 | 2 | `approval_required` | Nobody could answer, or the answer was no. Nothing ran. |
-| 2 | `config` | A choice is open, the project changed or it does not build. |
+| 2 | `config` | A choice is open, a registry package is missing, the project changed or it does not build. |
 | 2 | `usage`, `busy`, `invalid_artifact`, `missing_dependency`, `unsupported` | The message names the next step. |
 | 3 | `incomplete` | Too little free memory, disk space or processes. Nothing ran. A yes is kept. |
 | 4 | `internal` | Private state is damaged or cannot be written. |
@@ -150,15 +152,58 @@ copies only and can be deleted while nothing runs. Ctrl+C saves nothing. A
 build that already runs ends at its own time limit. 1 GiB of memory, 2 GiB of
 disk space, 256 processes and 10,000 files stay free for everything else.
 
-Projects with registry packages are refused for now. A Python API can be
-prepared, but this version cannot freeze tasks for one, and the result says
-so. JSON output follows the
+A Python API can be prepared, but this version cannot freeze tasks for one, and
+the result says so. JSON output follows the
 [result schema 2.0](../crates/bench-cli/src/commands/prepare-result.schema.json)
 ([example](../crates/bench-cli/src/commands/prepare-result.example.json)).
-`open` lists the reasons of open choices. `discover` keeps its 1.0 result.
+`open` lists the reasons of open choices, and `packages` if archives are needed.
+`discover` keeps its 1.0 result.
 [`check-prepare-command.py`](../scripts/check-prepare-command.py) types the
 answers in a real terminal. Without Bubblewrap it checks only the refusals.
 With `--lab` it also says yes and builds a synthetic API and a Rust library.
+`--lab --packages` does the same with registry packages.
+
+### Projects with registry packages
+
+If `Cargo.lock` lists packages from crates.io, name a folder with their
+archives:
+
+```sh
+bench prepare --inventory inventory_0123456789abcdef0123456789abcdef --packages DIR --memory-mib 4096 --timeout-seconds 600
+```
+
+`DIR` holds one file `name-version.crate` for each package. It can hold more, and
+a file can be a link. Cargo usually keeps these files in a folder of
+`~/.cargo/registry/cache/`, and `cargo fetch` in the project gets the missing
+ones. **`bench` never looks there by itself and downloads nothing.** Without
+`--packages` it stops before the question and lists the files that it needs. It
+also lists every file in `DIR` that is missing or unusable.
+
+- **One question covers all of it.** Before the answer the command only reads
+  the names and sizes of these files. The screen shows how many there are, how
+  large they are together and where they come from. Afterwards it reads each file
+  once and compares it with the checksum in `Cargo.lock`. Only the bytes that
+  were compared are stored and used.
+- **A private copy is kept for the next commands**, in the folder `packages` of
+  private state. It holds at most 1 GiB and is deleted after 30 days without use.
+  `prepare` with the same tools and options, `suite build` and `suite validate`
+  work without `DIR` for as long as it is there. If it is gone or changed, they
+  say so. Run `prepare` again with `--packages DIR`, and the earlier IDs work
+  again. If `prepare` finds a folder and a copy, it uses the folder and says so.
+- **A suite brings its packages along.** `suite freeze`, `plan`, `run` and
+  `resume` never read the private copy or `DIR`.
+- **The default limits are often too low.** They fit a project without
+  packages. The tests of a workspace with 58 packages took 3.1 GiB together with
+  the files that they made. While the limits are low, the screen therefore
+  suggests `--memory-mib 4096 --timeout-seconds 600`. Agents need
+  [more than that](#the-agent-file-agent-preset-1).
+- **Unpacking needs space as well**, up to 174 MiB on the disk with private state
+  and 96 MiB of memory. For the agents it is the disk with `/var/tmp`.
+
+Packages from Git or another registry are not supported. All archives together
+can have 96 MiB, one alone 16 MiB. `bench` accepts only archives in
+[the form that Cargo writes](prepare.md#which-archives-are-accepted). Their names
+appear only in your own terminal and in private state.
 
 ## Save cases for a prepared project
 
@@ -170,8 +215,9 @@ bench suite build --environment environment_0123456789abcdef0123456789abcdef --c
 tasks, their checks and example edits. The command reads the project again,
 compares it with the discovery and checks every case. It then saves the file
 and prints a candidate ID for each case. It runs nothing of the project, so
-it asks nothing and needs no sandbox. It also means that nothing shows yet
-that the cases work. [`bench suite validate`](#try-the-cases) tries them.
+it asks nothing and needs no sandbox. A project with registry packages needs its
+[private copy](#projects-with-registry-packages) of them. It also means that
+nothing shows yet that the cases work. [`bench suite validate`](#try-the-cases) tries them.
 
 Keep the file outside the project, because it contains the answers. The
 command refuses a file inside the project folder, also through a link, and a
@@ -241,7 +287,7 @@ saved until every case is accepted.
 | Code | Reason | What happened |
 | --- | --- | --- |
 | 0 | `ok` | The cases are saved. Each run saves a new set, also for the same file. |
-| 2 | `config` | The cases, their place or the project need a change. |
+| 2 | `config` | The cases, their place or the project need a change, or the private copy of its packages is gone. |
 | 2 | `unsupported` | This version cannot grade the environment, for example a Python API. |
 | 2 | `usage`, `busy`, `invalid_artifact`, `missing_dependency` | The message names the next step. |
 | 4 | `internal` | Private state is damaged or cannot be written. |
@@ -334,7 +380,7 @@ in the JSON result says who looks for broken old behavior:
 | --- | --- | --- |
 | 0 | `ok` | At least one case is eligible. The evidence is saved. |
 | 2 | `approval_required` | Nobody could answer, or the answer was no. Nothing ran. |
-| 2 | `config` | No case is eligible, a selected case needs another one, or the project or the saved cases changed. |
+| 2 | `config` | No case is eligible, a selected case needs another one, the project or the saved cases changed, or the private copy of its packages is gone. |
 | 2 | `missing_dependency` | A tool is missing or not the one of the preparation. |
 | 2 | `usage`, `busy`, `invalid_artifact`, `unsupported` | The message names the next step. |
 | 3 | `incomplete` | Too little free memory, disk space or processes, or a case without a usable result. |
@@ -450,6 +496,12 @@ This file has no place for a key and allows no request. This version supports
 | `max_retries` | 0, or 1 to repeat a run once after a limit of the provider ended it. |
 | `limits` | `memory_mib` for everything in one run, including files. `project_mib`, `home_mib` and `scratch_mib` for new files. Each 1 to 65,536. `cpu_percent`, where 100 is one core, and `processes`. |
 
+**With registry packages an agent needs much more space,** because it compiles
+them in its own folder. For a workspace with 58 packages, `project_mib` 4096,
+`memory_mib` 8192 and `processes` 512 were enough, see the
+[measurements](trials.md#registry-packages). `bench run` waits until that much
+memory is free.
+
 You declare that the account is a subscription. ModernFlowBench cannot check it.
 It can still cost extra, for example when the included usage is used up. See the
 [schema](../crates/bench-cli/src/preset.schema.json) and
@@ -527,7 +579,8 @@ builds.
 
 While a run is open, both commands show counts and never a grade. Otherwise
 somebody could stop because of a result. Before each launch and each grade they
-wait until enough memory, processes and disk space are free.
+wait until enough memory, processes and disk space are free. With registry
+packages this includes the disk with `/var/tmp`.
 
 **Ctrl+C** ends the agent and stops the command. The place of that agent counts
 as used and gets no verdict, because only the edits of an agent that has
@@ -608,6 +661,7 @@ a call paid outside the subscription. Progress goes to the error output.
 
 ```sh
 .venv/bin/python scripts/check-prepare-command.py --lab
+.venv/bin/python scripts/check-prepare-command.py --lab --packages
 ```
 
 On a dedicated Linux host with the [requirements of a trial](trials.md#requirements),
@@ -617,7 +671,9 @@ sandbox, OpenCode 2.6.7 and the real verifier. Only the provider is a script.
 The test stops the third agent, resumes and expects the other places to be used
 and graded exactly once. After the stop, the requests go through the
 [connection to OpenCode Go](remote.md) with another script in place of curl. Set `BENCH_TEST_OPENCODE` if the program is not
-`/usr/bin/opencode`. No model is called.
+`/usr/bin/opencode`. No model is called. The second command does the same for a
+library with two registry packages, which Cargo packs from a few made up lines.
+It also deletes the private copy of the archives as soon as the suite is tried.
 
 ## Permissions
 

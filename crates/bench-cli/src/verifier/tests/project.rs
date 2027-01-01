@@ -1001,9 +1001,7 @@ fn graded_from_its_prepared_suite(mut f: Fixture, archives: Option<&Tree>) {
             idle_seconds: 60,
         };
         let mut cache = Cache::open(&dir.0.join("cache"), Id::of(b"suite"), budget).unwrap();
-        let fetch = cache.local(&mut proposal, &origin).unwrap();
-        let confirmed = fetch.digest();
-        fetch.populate(&confirmed).unwrap();
+        packages::put(&mut cache, &mut proposal, &origin);
         drop(cache);
         for folder in ["registry", "cache"] {
             fs::remove_dir_all(dir.0.join(folder)).unwrap();

@@ -1,0 +1,121 @@
+//! Too little space is never a changed tool or a damaged run.
+use super::*;
+use crate::trial::Error::Tools;
+use answer::{detail, halted, reason, refused};
+use prepare::Error;
+
+const MIB: u64 = 1 << 20;
+
+/// Everything that keeps the tools and packages from an agent, what is said,
+/// and whether that goes away without help.
+fn short() -> Vec<(Error, Halt, &'static str, bool)> {
+    let pool = Short::Insufficient(Pool::RamBytes, 7);
+    vec![
+        (
+            Error::Capacity(pool),
+            Halt::Room(Some(Pool::RamBytes)),
+            "Too little memory is free.",
+            true,
+        ),
+        (
+            Error::Space(3 * MIB + 1),
+            Halt::Space(Some(3 * MIB + 1)),
+            "At least 4 MiB more have to be free on the disk with /var/tmp.",
+            true,
+        ),
+        (
+            Error::Copies("nobody may write there"),
+            Halt::Supply("nobody may write there"),
+            "The reason: nobody may write there.",
+            false,
+        ),
+        (
+            Error::Storage,
+            Halt::Supply("the folder for them cannot be read or written"),
+            "The reason: the folder for them cannot be read or written.",
+            false,
+        ),
+        (
+            Error::Sandbox,
+            Halt::Supply("the packages cannot be unpacked"),
+            "The reason: the packages cannot be unpacked.",
+            false,
+        ),
+    ]
+}
+
+#[test]
+fn a_run_that_cannot_get_its_packages_says_what_is_missing() {
+    let Some(bench) = Bench::new() else { return };
+    let grants = bench.desk.lab.grants();
+    for (error, halt, text, passes) in short() {
+        bench.missing.replace(Some(Tools(error)));
+        let mut visit = Visit::saying(true);
+        let stop = bench.go(How::First, &mut visit).err().unwrap();
+        assert!(
+            matches!(&stop, Stop::Early(early) if *early == halt),
+            "{stop:?}"
+        );
+        assert_eq!(reason(&stop).as_deref(), Some(text));
+        let (code, reason, said) = refused(&stop);
+        let expected = if passes {
+            (3, "incomplete")
+        } else {
+            (2, "missing_dependency")
+        };
+        assert_eq!((code, reason), expected, "{said}");
+        assert!(missing(&bench.dir()) && visit.model.connected == 0);
+    }
+    assert_eq!(bench.desk.lab.grants(), grants + 1);
+
+    let Some(bench) = Bench::new() else { return };
+    let mut visit = Visit::saying(true);
+    bench.stop_before_grade(1, &visit);
+    bench.go(How::First, &mut visit).unwrap();
+    for (error, halt, text, passes) in short() {
+        bench.missing.replace(Some(Tools(error)));
+        let mut visit = Visit::alone();
+        let shown = bench.go(How::Again, &mut visit).unwrap();
+        assert_eq!(shown.halt.as_ref(), Some(&halt));
+        assert_eq!((places(shown.progress), visit.log.len()), ((1, 0), 0));
+        assert_eq!(detail(&halt).as_deref(), Some(text));
+        let (code, reason, said) = halted(&halt);
+        let expected = if passes {
+            "incomplete"
+        } else {
+            "missing_dependency"
+        };
+        assert_eq!((code, reason), (3, expected), "{said}");
+    }
+    let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+}
+
+#[test]
+fn a_verifier_without_room_is_neither_a_failed_measurement_nor_damage() {
+    let Some(bench) = Bench::new() else { return };
+    let mut visit = Visit::saying(true);
+    bench.stop_before_grade(1, &visit);
+    bench.go(How::First, &mut visit).unwrap();
+    for (stop, halt, word) in [
+        (suite::Stop::Room, Halt::Room(None), "disk space to go on"),
+        (suite::Stop::Lost(vec![]), Halt::Verifier, "did not start"),
+        (suite::Stop::Unmeasured, Halt::Unmeasured, "Cannot measure"),
+    ] {
+        bench.unjudged.replace(Some(stop));
+        let mut visit = Visit::alone();
+        let shown = bench.go(How::Again, &mut visit).unwrap();
+        assert_eq!(shown.halt.as_ref(), Some(&halt));
+        assert_eq!((places(shown.progress), visit.log.len()), ((1, 0), 0));
+        let (code, reason, said) = halted(&halt);
+        assert_eq!((code, reason), (3, "incomplete"));
+        assert!(said.contains(word), "{said}");
+    }
+
+    // The verifier only starts once there is room for it.
+    bench.room(&[MUCH, LITTLE, LITTLE]);
+    let mut visit = Visit::alone();
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!(visit.events()[..2], ["RamBytes", "controls"]);
+}

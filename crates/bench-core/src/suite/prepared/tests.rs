@@ -164,6 +164,9 @@ fn lock_requires_complete_registry_checksums() {
     let found = parse(&text).unwrap();
     let names: Vec<_> = found.iter().map(lock::Locked::filename).collect();
     assert_eq!(names, ["rate-1.0.0.crate", "zone-0.2.1.crate"]);
+    // Known before anybody has read an archive.
+    let tree = Tree::new(archives()).unwrap();
+    assert_eq!(&*lock::digest(&found), tree.digest());
     for row in found {
         assert_eq!(&*row.sha256, archives()[&row.filename()].digest());
     }

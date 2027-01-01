@@ -1,4 +1,5 @@
 //! From a saved inventory to an approved and repeated offline build.
+use super::packages::{self, Held, Origin, Problem};
 use crate::{
     admission,
     permission::{self, Allowed, Ask, Operation, Refused, Subject},
@@ -29,6 +30,8 @@ pub struct Selection {
     pub entry: Option<String>,
     pub target: Option<String>,
     pub toolchain: Option<PathBuf>,
+    /// The folder with the archives of registry packages.
+    pub packages: Option<PathBuf>,
     pub limits: Limits,
 }
 
@@ -37,7 +40,7 @@ pub struct Selection {
 pub enum Stop {
     Stage(stages::Error),
     Open(Vec<Decision>),
-    Packages(usize),
+    Packages(Problem),
     Unattended,
     Declined,
     Changed,
@@ -51,6 +54,11 @@ pub enum Stop {
 impl From<stages::Error> for Stop {
     fn from(error: stages::Error) -> Self {
         Self::Stage(error)
+    }
+}
+impl From<Problem> for Stop {
+    fn from(problem: Problem) -> Self {
+        Self::Packages(problem)
     }
 }
 impl From<Refused<Stop>> for Stop {
@@ -70,6 +78,7 @@ pub struct Plan {
     inventory: String,
     toolchain: Option<PathBuf>,
     proposal: Proposal,
+    packages: Option<Origin>,
 }
 
 impl Plan {
@@ -77,6 +86,13 @@ impl Plan {
     #[must_use]
     pub fn is_api(&self) -> bool {
         self.proposal.service().is_some()
+    }
+
+    /// Where the registry packages come from, for a person who was not asked
+    /// again.
+    #[must_use]
+    pub fn packages(&self) -> Option<String> {
+        self.packages.as_ref().map(Origin::told)
     }
 }
 
@@ -96,7 +112,8 @@ fn review_with(
     ask: Option<Ask>,
     place: &dyn Fn(Installation) -> Installation,
 ) -> Result<Allowed<Plan>, Stop> {
-    let derive = || subject(state, selection, place);
+    let mut held = Held::default();
+    let derive = || subject(state, selection, place, &mut held);
     Ok(permission::obtain(state, Operation::Build, ask, derive)?)
 }
 
@@ -104,6 +121,7 @@ fn subject(
     state: &Path,
     selection: &Selection,
     place: &dyn Fn(Installation) -> Installation,
+    held: &mut Held,
 ) -> Result<Subject<Plan>, Stop> {
     let source = stages::inventory(state, &selection.inventory)?;
     let inventory = preflight::Inventory {
@@ -119,9 +137,9 @@ fn subject(
         service: None,
     };
     let review = propose_with(&inventory, choices, place).map_err(Stop::Open)?;
-    if !review.packages.is_empty() {
-        return Err(Stop::Packages(review.packages.len()));
-    }
+    let packages = held.origin(state, &review.proposal, selection.packages.as_deref())?;
+    // Cargo.lock names the checksum of every archive, so this digest covers
+    // their contents wherever they come from.
     Ok(Subject {
         digest: review
             .proposal
@@ -129,11 +147,12 @@ fn subject(
             .digest()
             .try_into()
             .expect("sha256"),
-        screen: screen(&inventory.root, &review),
+        screen: screen(&inventory.root, &review, packages.as_ref()),
         value: Plan {
             inventory: inventory.id,
             toolchain: review.toolchain,
             proposal: review.proposal,
+            packages,
         },
     })
 }
@@ -167,12 +186,16 @@ fn build_with(
     let Plan {
         inventory,
         toolchain,
-        proposal,
+        mut proposal,
+        packages,
     } = plan.value;
     let store = work(state).map_err(|error| match error {
         suite::Error::Busy => Stop::Busy,
         _ => Stop::Work,
     })?;
+    if let Some(origin) = packages {
+        origin.supply(state, &mut proposal)?;
+    }
     let prepared = run(proposal, &digest, &store)?;
     let environment = Environment {
         inventory_id: inventory,
@@ -258,7 +281,7 @@ pub fn shown(text: &str) -> String {
     }
 }
 
-fn path(path: &Path) -> String {
+pub(super) fn path(path: &Path) -> String {
     path.to_str().map_or_else(|| format!("{path:?}"), shown)
 }
 
@@ -298,7 +321,7 @@ pub(super) fn limits(limits: &Limits) -> String {
 pub(super) const SANDBOX: &str =
     "Sandbox    No network, no access to your home folder. The source is read-only.";
 
-fn screen(root: &Path, review: &Review) -> String {
+fn screen(root: &Path, review: &Review, packages: Option<&Origin>) -> String {
     let record = review.proposal.review();
     let recipe = &record.recipe;
     let mut lines = vec![origin(root, &review.selection)];
@@ -320,6 +343,16 @@ fn screen(root: &Path, review: &Review) -> String {
     if !missing.is_empty() {
         let missing = missing.join(", ");
         lines.push(format!("           Not supplied to agents: {missing}"));
+    }
+    const INDENT: &str = "           ";
+    let entry = |lines: &mut Vec<String>, head: &str, text: Vec<String>| {
+        for (n, text) in text.into_iter().enumerate() {
+            let head = if n == 0 { head } else { INDENT };
+            lines.push(format!("{head}{text}"));
+        }
+    };
+    if let Some(origin) = packages {
+        entry(&mut lines, "Packages   ", origin.entry());
     }
     let folder = shown(&format!("/work/{}", recipe.root));
     let argv: Vec<_> = recipe.argv.iter().map(|arg| shown(arg)).collect();
@@ -349,6 +382,9 @@ fn screen(root: &Path, review: &Review) -> String {
         ));
     }
     lines.push(limits(&record.limits));
+    if packages.is_some() {
+        entry(&mut lines, INDENT, packages::tight(&record.limits));
+    }
     lines.push(SANDBOX.into());
     lines.push(
         "Keeps      The checksum of the result and this permission, no files of the build.".into(),

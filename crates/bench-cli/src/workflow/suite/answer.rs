@@ -47,7 +47,7 @@ pub fn failed(stop: &Stop) -> Option<(u8, &'static str, &'static str)> {
         Stop::Work => (
             4,
             "internal",
-            "Cannot use the folder named work in private state. It holds build copies only. Delete it and try again.",
+            "Cannot use the folder named work in private state. It holds build copies only. Check the free space, or delete it and try again.",
         ),
         Stop::Unmeasured => (
             2,
@@ -99,6 +99,7 @@ pub fn failed(stop: &Stop) -> Option<(u8, &'static str, &'static str)> {
         | Stop::Unreadable
         | Stop::Inside
         | Stop::Ungradable
+        | Stop::Packages(..)
         | Stop::Environment(_) => return None,
     })
 }

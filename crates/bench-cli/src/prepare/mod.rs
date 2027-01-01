@@ -19,7 +19,7 @@ use modernflowbench_core::suite::{
     Refusal, Sha, Start, Tree,
     prepared::{LIMITS, Preparation, Record},
 };
-pub use packages::{Fetch, Package};
+pub use packages::{Found, Package, Unusable};
 pub(crate) use rust::offline::Offline;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -33,12 +33,16 @@ pub enum Error {
     Unsupported(&'static str),
     Limit(&'static str),
     Tool(String),
+    /// The folder with the archives cannot be used, or nobody has named one.
     PackageSource,
-    Package(String),
+    /// Archives that are missing or not the right ones.
+    Packages(Vec<Unusable>),
     Root(String),
     Approval,
     Capacity(supervisor::Error),
     Storage,
+    /// Another command uses the private copies of archives.
+    Busy,
     CacheOwner,
     Sandbox,
     Build,
@@ -103,7 +107,6 @@ impl Installation {
 
 /// Review the record before allowing these exact inputs to run.
 pub struct Proposal {
-    needs_packages: bool,
     record: Record,
     tools: Tools,
     start: Start,
@@ -137,7 +140,7 @@ impl Proposal {
         service: Option<python::Service>,
     ) -> Result<Self> {
         if recipe.packages_digest.is_some() {
-            return Err(Error::Unsupported("attach packages through the cache"));
+            return Err(Error::Unsupported("packages come from Cargo.lock"));
         }
         if recipe.services_digest.is_some() && !python::installed(&installation) {
             return Err(Error::Unsupported("Python with SQLite"));
@@ -171,7 +174,6 @@ impl Proposal {
         )
         .map_err(Error::Invalid)?;
         Ok(Self {
-            needs_packages: false,
             record,
             tools,
             service,
@@ -182,11 +184,8 @@ impl Proposal {
         })
     }
 
-    /// Set the limits before looking up a package set, whose key includes them.
+    /// The stored archives of a build belong to its limits as well.
     pub fn with_limits(mut self, limits: Limits) -> Result<Self> {
-        if !self.start.home.files().is_empty() {
-            return Err(Error::Invalid(Refusal::Config("build limits")));
-        }
         self.record = self.record.with_limits(limits).map_err(Error::Invalid)?;
         Ok(self)
     }
@@ -225,7 +224,8 @@ impl Proposal {
         unpack: impl FnOnce(&Self) -> Result<Offline<'a>>,
         mut run: impl FnMut(&Tools, &Path, &Offline<'_>, &Recipe) -> Result<Sha>,
     ) -> Result<Prepared> {
-        if self.needs_packages && self.record.recipe.packages_digest.is_none() {
+        let expected = self.record.recipe.packages_digest.is_some();
+        if expected && self.start.home.files().is_empty() {
             return Err(Error::PackageSource);
         }
         if confirmed != self.record.digest() {

@@ -94,9 +94,11 @@ exit "$status"
                                      "COUNT": count, "STATUS": status, "PYTHON": prepare}, timeout=15)
         passed = (count, status, prepare) == ("1", "0", "0")
         assert (result.returncode == 0) == passed, "empty or failed labs must fail"
-        *commands, build, terminal = calls.read_text().splitlines()
-        assert build == "build --locked --release -p modernflowbench --bin bench", "build the command for its lab"
-        assert terminal == "python3 -I scripts/check-prepare-command.py --lab target/release/bench", "ask in a terminal"
+        commands = calls.read_text().splitlines()
+        build = commands.index("build --locked --release -p modernflowbench --bin bench")
+        commands, terminal = commands[:build], commands[build + 1:]
+        both = [f"python3 -I scripts/check-prepare-command.py --lab{kind} target/release/bench" for kind in ["", " --packages"]]
+        assert terminal == both[:2 - int(prepare)], "ask in a terminal, with and without registry packages"
         required = {"--ignored", "--locked", "--release", "--test-threads=1"}
         assert all(required.issubset(cmd.split()) for cmd in commands), "run locked release labs one at a time"
         assert [cmd.split("--test-threads=1 ")[1] for cmd in commands] == LABS, "run exactly the documented labs"

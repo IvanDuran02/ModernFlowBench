@@ -606,9 +606,7 @@ fn timeout_after_a_short_wait_carries_no_permission_to_retry() {
         check_grade(runner, &fake, &plan, reason);
         Some(())
     };
-    for earlier in [false, true] {
-        twice(|| run(earlier));
-    }
+    at_once(&[false, true], |&earlier| run(earlier));
 }
 
 /// A plan with this much time for each attempt. Plans of earlier versions do

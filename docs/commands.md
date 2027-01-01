@@ -122,7 +122,7 @@ and private state on a local disk.
 
 | Option | Meaning |
 | --- | --- |
-| `--entry FILE` | `Cargo.toml` or `app.py` inside the project, if there are several. |
+| `--entry FILE` | `Cargo.toml` or `app.py` inside the project, if there are several. In a Cargo workspace it is the `Cargo.toml` of [one crate](prepare.md#a-crate-of-a-workspace). |
 | `--target KIND:NAME` | `lib:NAME` or `bin:NAME` of that crate, if there are several. In the name of a library `-` and `_` are the same. Also names the program to build without a library that is not supported. |
 | `--toolchain DIR` | Installed Rust toolchain outside the project, if there are several. |
 | `--packages DIR` | Folder with the archives of the project's [registry packages](#projects-with-registry-packages). |
@@ -137,6 +137,10 @@ if the toolchain lacks `cargo clippy` or `cargo fmt`, because agents get no
 others later. All open choices are listed at once with what was found. Without
 a terminal the result names only the reasons, because the details contain
 private paths.
+
+If files look like they hold a secret, `prepare` names them and stops. Under
+"Sensitive files", [this page](preflight.md#optional-private-settings) explains
+how to confirm that a file is harmless.
 
 A yes counts for the same source, entry, target, tools, packages and limits. A repeat
 builds again, but asks nothing and also works without a terminal. A new
@@ -245,6 +249,29 @@ Keep the file outside the project, because it contains the answers. The
 command refuses a file inside the project folder, also through a link, and a
 project that contains the marker of a case. Copies elsewhere are up to you.
 
+### Choose tasks that fit into one suite
+
+All tasks of a suite start from the same commit, build the same crate and are
+asked with the same probe. So decide these three first:
+
+- **One commit.** It has to be older than the solution of every task, and every
+  solution has to work on it. If you take tasks from past changes, start before
+  the oldest of them. A later change can need code that came in between. Then
+  write its solution again for this commit, or leave the task out. Two changes to
+  the same lines are fine, because every task starts from the commit alone.
+- **One crate.** In a workspace, a task can change any member, but the checks only
+  see what the prepared crate shows. Its own tests can be
+  [named tests](grading.md#add-the-projects-tests), those of other members not.
+- **One probe.** It has to compile with the crate of that commit and with every
+  solution. A call of a function that only one solution adds leaves all other
+  tasks without answers. If the tasks need different functions, write one
+  `rust_source` that reads the kind of question from its input and calls the
+  function for it. All these functions have to exist already.
+
+A solution that needs a registry package which was not prepared cannot be built.
+And nothing in a task may need [a sandbox of its own](trials.md#what-a-worker-has).
+Tasks that do not fit together can go into several suites.
+
 ### The file `authored-cases-1`
 
 Start with the [example](../crates/bench-core/src/suite/authored.example.json).
@@ -337,7 +364,10 @@ command prints a validation ID for each eligible case and the
 Because this runs code of the project, the command first shows what it will do
 and asks one question. The screen lists the project, the cases, the tools, the
 build command, how the checks reach the project, the limits, what is kept, and
-the most builds and the longest time. There is no option that answers for you.
+the most builds and the longest time. An example edit with an
+[outdated lock file](grading.md#an-outdated-lock-file) starts one build more,
+which Cargo refuses before it compiles anything. There is no option that answers
+for you.
 A yes counts for the same source, tools, `verifier` settings, cases and grading
 code of ModernFlowBench. A yes to `prepare` is not enough. After the yes
 everything is read again, and any difference stops the command.
@@ -611,7 +641,10 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
    command then stops. These names are compared before each launch as well.
    **`run` asks whenever it has to make the run**, also if you have already
    allowed this plan. Otherwise an old yes could send all calls a second time
-   after the run was moved away or deleted. The screen then says this first.
+   after the run was moved away or deleted. The screen then says this first, but
+   only if the rest of it is still the same text. After an update of the kernel,
+   of ModernFlowBench or a new name of a disk it asks without this hint, and a
+   yes sends all calls again as well.
 3. A finished run of an earlier command that has no grade yet gets it now. This
    needs the same checks as step 5, but no key. If every place was used and no
    second attempt is due, no key is needed at all.
@@ -771,7 +804,9 @@ a look at the usage page, `run` and `resume` compare them:
 | The run has started an attempt that the record does not know. | The record is an older copy and misses calls. |
 
 Then the command ends with `invalid_artifact`, says which of the two is too old,
-and asks, sends, grades and changes nothing. Restore that one from a newer copy.
+and asks, sends and grades nothing. The run stays the same byte for byte. In the
+record only a counter goes up that counts how often it was opened. Restore the
+older one from a newer copy.
 Without one, only a new plan goes on. It starts from nothing and has limits of
 its own. `bench report` still shows a run that is there. Other plans in the same
 record do not matter, and neither does a command that ended early or a
@@ -783,7 +818,11 @@ record do not matter, and neither does a command that ended early or a
   the calls after that copy again. It asks no question as long as the yes to this
   plan is there, and that one is older than the first call.
 - A copy made while an agent was at work can miss its later calls. Its place
-  counts as used in both, so none of them is sent again.
+  counts as used in both, so none of them is sent again. If only `runs` comes
+  back from such a copy, a result that was finished later is lost: `resume` sends
+  nothing for this place and treats it as interrupted.
+- An attempt made no call, and `runs` comes back from a copy before it. Its place
+  counts as free again and gets a new agent, because only calls count.
 - Other things that only the record knows, such as an approval that somebody took
   back or a limit of the provider, can be missing in an older copy of it in which
   no attempt is missing.

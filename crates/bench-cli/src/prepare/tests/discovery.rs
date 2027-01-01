@@ -2,6 +2,7 @@ use super::*;
 use crate::preflight::{Inventory, discover, parse};
 use crate::prepare::discovery::{Choices, propose, propose_with};
 use modernflowbench_core::suite::verification::Probe;
+use serde_json::json;
 use std::{env, os::unix::fs::symlink, process::Command};
 
 // Set private roots in a fresh process, without changing other tests' environment.
@@ -119,7 +120,20 @@ fn inventory_must_reproduce_every_file() {
         (".gitmodules", "external_input"),
     ] {
         fs::write(root.join(name), "placeholder").unwrap();
-        assert_eq!(inventory(&root, true).recapture().err().unwrap().0, reason);
+        let mut open = Vec::new();
+        let saved = inventory(&root, true);
+        let refused = saved.recapture_naming(&mut open).err().unwrap();
+        assert_eq!(refused.0, reason);
+        // The person who has to look at a file learns its name.
+        let secret = reason == "sensitive_review";
+        assert_eq!(open, [name][..usize::from(secret)]);
+        let decision = propose(&saved, Choices::default()).err().unwrap();
+        let found = if secret {
+            json!([name])
+        } else {
+            json!(saved.id)
+        };
+        assert_eq!((&*decision[0].reason, &decision[0].found), (reason, &found));
         fs::remove_file(root.join(name)).unwrap();
     }
     // Only content, names and the executable bit count, not timestamps.
@@ -216,8 +230,25 @@ fn decisions_are_specific_and_collected() {
         entry: Some("crate/Cargo.toml".into()),
         ..Default::default()
     };
+    fs::write(cargo.join("Cargo.lock"), "version = 4\n").unwrap();
     let errors = propose(&inventory(&root, true), choice).err().unwrap();
-    assert_eq!(errors[0].reason, "workspace");
+    // Cargo does not read the lock file of a member. Name the missing one, but
+    // not as something that was found.
+    let [lock] = errors.as_slice() else {
+        panic!("{errors:?}");
+    };
+    assert_eq!(
+        (&*lock.reason, &lock.found, &*lock.missing),
+        ("missing_lock", &json!([]), "Cargo.lock")
+    );
+    fs::write(root.join("Cargo.toml"), "[workspace]\nexclude = ['crate']").unwrap();
+    let choice = Choices {
+        entry: Some("crate/Cargo.toml".into()),
+        ..Default::default()
+    };
+    let errors = propose(&inventory(&root, true), choice).err().unwrap();
+    let list: Vec<_> = errors.iter().map(|error| &*error.reason).collect();
+    assert_eq!(list, ["workspace"], "no question about its lock file");
     fs::remove_file(root.join("Cargo.toml")).unwrap();
     for source in ["git+path", "registry+other"] {
         fs::write(
@@ -351,6 +382,33 @@ fn a_complete_project_becomes_one_proposal() {
     for other in ["bin:tool_x", "lib:tool-x", "lib:other"] {
         let reason = ask(target(other)).err().unwrap();
         assert_eq!(reason[0].0, "rust_target", "{other}");
+    }
+
+    // A member of a workspace has the same recipe, but the lock file above it.
+    assert_eq!(same.ignored, None);
+    put("Cargo.toml", "[workspace]\nmembers = ['crate']\n");
+    put("Cargo.lock", &dependency);
+    let choose = || {
+        ask(Choices {
+            entry: Some("crate/Cargo.toml".into()),
+            ..target("lib:my-unit")
+        })
+        .unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    let member = choose();
+    let record = member.proposal.review();
+    assert!(graded(record));
+    assert_eq!(record.recipe.root, "crate");
+    assert_eq!(record.recipe.argv, recipe.argv);
+    let pinned: Vec<_> = record.lockfiles.keys().collect();
+    assert_eq!(pinned, ["Cargo.lock"]);
+    assert_eq!(member.packages[0].filename(), "dep-1.0.0.crate");
+    assert_eq!(member.ignored.as_deref(), Some("crate/Cargo.lock"));
+    fs::remove_file(crate_dir.join("Cargo.lock")).unwrap();
+    assert_eq!(choose().ignored, None);
+    put("crate/Cargo.lock", "version = 4\n");
+    for name in ["Cargo.toml", "Cargo.lock"] {
+        fs::remove_file(root.join(name)).unwrap();
     }
 
     // The project's pin also binds a toolchain that the user names, and

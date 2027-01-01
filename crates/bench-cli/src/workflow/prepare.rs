@@ -364,6 +364,20 @@ fn screen(root: &Path, review: &Review, packages: Option<&Origin>) -> String {
         "           in {folder}, twice, for {}",
         shown(&recipe.artifact)
     ));
+    // A member of a workspace is built in its own folder with this file from above.
+    let folder = Path::new(&recipe.root);
+    for lock in record.lockfiles.keys() {
+        if Path::new(lock).parent() != Some(folder) {
+            lines.push(format!(
+                "           with {}",
+                shown(&format!("/work/{lock}"))
+            ));
+        }
+    }
+    if let Some(own) = &review.ignored {
+        let own = shown(&format!("/work/{own}"));
+        lines.push(format!("           Cargo does not use {own}"));
+    }
     if let Some(document) = review.proposal.service() {
         let service = &document["service"];
         let text = |key: &str| shown(service[key].as_str().unwrap_or_default());

@@ -11,3 +11,7 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# SQLite, hashing and JSON take most of the time of the tests.
+[profile.dev.package."*"]
+opt-level = 1

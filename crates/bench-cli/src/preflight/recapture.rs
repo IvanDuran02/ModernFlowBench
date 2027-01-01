@@ -20,6 +20,12 @@ pub struct Snapshot {
 
 impl Inventory {
     pub fn recapture(&self) -> Result<Snapshot> {
+        self.recapture_naming(&mut Vec::new())
+    }
+
+    /// Also give the names of the files with open sensitive matches. Private
+    /// state only has their checksums.
+    pub fn recapture_naming(&self, open: &mut Vec<String>) -> Result<Snapshot> {
         if !self.root.is_absolute()
             || !self.id.strip_prefix("inventory_").is_some_and(|s| {
                 s.len() == 32
@@ -89,10 +95,17 @@ impl Inventory {
         {
             return Err(CHANGED);
         }
-        if info["sensitive_review"]["open"] != json!([]) {
+        let matches = &info["sensitive_review"]["open"];
+        if *matches != json!([]) {
+            let found = |name: &String| {
+                let id = json!(hash(name.as_bytes()));
+                let mut matches = matches.as_array().into_iter().flatten();
+                matches.any(|entry| entry["path"] == id)
+            };
+            open.extend(files.into_keys().filter(found));
             return Err(Problem(
                 "sensitive_review",
-                "Resolve the open sensitive matches and rediscover.",
+                "These files look like they hold a secret. docs/preflight.md says under \"Sensitive files\" how to confirm that they do not. Otherwise remove them. Then run bench discover again.",
             ));
         }
         if ["submodules", "lfs_pointers"]

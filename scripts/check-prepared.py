@@ -152,7 +152,8 @@ for found, chosen, lock in [
     ({**crate, entry: new + outer + "exclude = ['.']\n"}, entry, "crate/Cargo.lock"),
 ]:
     expect(lock, found, chosen, key="lock")
-for exclude in ["exclude = ['crates/unit']\n", "exclude = ['crates']\nmembers = ['crates/*']\n"]:
+for exclude in ["exclude = ['crates/unit']\n", "exclude = ['crates']\nmembers = ['crates/*']\n",
+                "exclude = ['crates/unit/Cargo.toml']\n"]:
     expect([("workspace", deep)], {**member, "Cargo.toml": outer + exclude}, deep)
 # A package can name its workspace, even for the crates below it.
 pointer = new + "workspace = '../other'\n"
@@ -161,6 +162,9 @@ expect([("workspace", "crates/Cargo.toml")], {**member, "crates/Cargo.toml": poi
 # The manifest of a workspace without a package only leads to its crates.
 expect([("project_root", [entry, deep])], {**crate, **member, "Cargo.toml": outer, "other/Cargo.toml": outer}, "Cargo.toml")
 expect([("project_root", [deep])], {**crate, **member, "crates/Cargo.toml": outer}, "crates/Cargo.toml")
+# It offers none that would be refused next.
+expect([("project_root", [entry])], {**crate, **member, "Cargo.toml": outer + "exclude = ['crates']\n", "other/Cargo.toml": pointer},
+       "Cargo.toml")
 # Only the selected manifest and those above it can block. Others are hints.
 for broken in ["[package\n", "a = " + "[" * 5000, None, "lib = 3\n"]:
     other = "crate/tests/bad/Cargo.toml"

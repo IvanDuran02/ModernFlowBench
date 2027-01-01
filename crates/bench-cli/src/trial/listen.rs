@@ -83,9 +83,11 @@ pub(super) struct Heard {
 }
 
 impl Heard {
-    /// Lines from here on came after this request.
+    /// Lines from here on came after this request. Without it there can be room
+    /// for more again.
     pub fn after(&mut self, request: u64) {
         (self.number, self.line, self.searched) = (request, 0, 0);
+        self.full = false;
     }
 
     /// Look at each complete line that nobody has looked at, as if its turn had

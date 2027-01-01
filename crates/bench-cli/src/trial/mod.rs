@@ -521,6 +521,7 @@ impl<'p> Runner<'p> {
     pub fn lost_a_reply(&self) -> bool {
         self.lost.get()
     }
+
     /// Receipts of all attempts so far, in order.
     pub fn receipts(&self) -> Result<Vec<Receipt>> {
         journal::receipts(&self.database()?)

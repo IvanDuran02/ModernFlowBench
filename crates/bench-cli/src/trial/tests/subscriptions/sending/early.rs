@@ -41,11 +41,11 @@ fn until_stopped(fake: &Fake) {
     }
 }
 
-type Waits = RefCell<Vec<Wait>>;
+pub(super) type Waits = RefCell<Vec<Wait>>;
 
 /// The provider is busy until the coordinator says that only the bill is
 /// missing.
-fn until_told(call: &Call<'_>, waits: &Waits) {
+pub(super) fn until_told(call: &Call<'_>, waits: &Waits) {
     let start = Instant::now();
     while waits.borrow().is_empty() {
         assert!(call.left().is_some());

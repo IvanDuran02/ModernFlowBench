@@ -1,7 +1,7 @@
 //! Long answers, unfinished lines and closed connections next to a call. A
 //! script and an installed program have to get the same verdict, except for one
 //! that closes its connection and goes on.
-use super::early::{RATES, ended, solution};
+use super::early::{RATES, Waits, ended, solution, until_told};
 use super::*;
 use CallOutcome::{Accepted, Broken, Refused, Uncertain};
 use std::{net::Shutdown, thread::scope};
@@ -287,6 +287,53 @@ fn nobody_reads_more_than_can_be_checked() {
     };
     let trial = check((true, 60, None), work, send, |_| (), &expected);
     assert_eq!(ended(&trial).1, overfull().unwrap_err().1);
+}
+
+/// Too much at once is no reason to stop listening for good.
+#[test]
+fn a_worker_is_heard_again_when_there_is_room() {
+    let (wrote, written) = signal();
+    let work = move |speaker: &mut Speaker<'_>| {
+        let session = speaker.worker.session.clone();
+        speaker.ask();
+        let ask = |id, text: &str| installed::ask(&session, "low", id, text);
+        let second = ask(2, &"x".repeat(wire::MAX_REQUEST - ask(2, "").len()));
+        // The first part ends in the middle of this one, and what is left is
+        // more than anybody reads at once.
+        let third = ask(3, &"x".repeat(wire::MAX_FRAME + 100_000));
+        let lines = second + &third + &speaker.answer(200);
+        let (first, rest) = lines.as_bytes().split_at(wire::MAX_QUEUED + 1);
+        speaker.worker.write(first);
+        wrote();
+        speaker.worker.write(rest);
+        speaker.rest();
+    };
+    let waits = Waits::default();
+    let mut calls = 0;
+    let send = |call: &Call<'_>| {
+        calls += 1;
+        if calls == 1 {
+            written();
+            // All of it has been read by then.
+            sleep(Duration::from_millis(300));
+        } else {
+            until_told(call, &waits);
+        }
+        let message = json!({"role":"assistant","content":"text"});
+        Outcome::Accepted {
+            provider_key: call.operation(),
+            units: None,
+            reply: json!({"choices":[{"message":message,"finish_reason":"stop"}]}).to_string(),
+        }
+    };
+    let expected = Expected {
+        name: "room again",
+        end: End::Collected,
+        grade: "verified",
+        calls: &[Accepted, Accepted],
+    };
+    let tell = |wait| waits.borrow_mut().push(wait);
+    check((true, 60, None), work, send, tell, &expected);
 }
 
 /// The deadline wins over that wait. A connection that has ended needs none, and

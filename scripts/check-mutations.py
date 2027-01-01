@@ -8071,6 +8071,8 @@ CASES += [
      '            && self.valid().is_ok()',
      '',
      'nobody_waits_for_the_rest_of_a_line_that_cannot_count'),
+    ('cli', 'trial/listen.rs', '        self.full = false;\n', '',
+     'a_worker_is_heard_again_when_there_is_room'),
     ('cli', 'trial/listen.rs', 'if heard.received.len() > wire::MAX_QUEUED {', 'if false {',
      'nobody_reads_more_than_can_be_checked'),
     ('cli', 'trial/mod.rs', '(stopped.more || heard.full).then(overfull)', 'stopped.more.then(overfull)',

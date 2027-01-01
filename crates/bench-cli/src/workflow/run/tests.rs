@@ -416,7 +416,14 @@ impl Bench {
     /// After the attempt at this place there is too little memory for its
     /// grade, and somebody stops.
     fn stop_before_grade(&self, place: usize, visit: &Visit) {
-        self.room(&[until(place), vec![LITTLE]].concat());
+        self.stop_at(&[until(place), vec![LITTLE]].concat(), visit);
+    }
+    /// The same after that grade, when the command looks for another one.
+    fn stop_after_grade(&self, place: usize, visit: &Visit) {
+        self.stop_at(&[until(place), vec![MUCH, LITTLE]].concat(), visit);
+    }
+    fn stop_at(&self, looks: &[u64], visit: &Visit) {
+        self.room(looks);
         let cancel = visit.cancel.clone();
         let stop = move || cancel.store(true, Ordering::Relaxed);
         self.waited.replace(Some(Box::new(stop)));

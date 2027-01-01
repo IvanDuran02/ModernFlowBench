@@ -941,7 +941,19 @@ fn a_killed_coordinator_leaves_nothing_behind() {
         child.kill().unwrap();
         child.wait().unwrap();
 
-        let runner = Runner::open(&dir, &plan).unwrap();
+        // A process that it was just starting has a copy of the lock until its
+        // exec. Nothing may keep one for longer.
+        let (killed, mut held) = (Instant::now(), Duration::ZERO);
+        let runner = loop {
+            match Runner::open(&dir, &plan) {
+                Err(Error::Busy) if held < Duration::from_secs(2) => {
+                    sleep(Duration::from_millis(1));
+                    held = killed.elapsed();
+                }
+                opened => break opened.unwrap(),
+            }
+        };
+        println!("round {round}: still locked for {held:?} after the kill");
         let receipts = runner.receipts().unwrap();
         assert_eq!(receipts.len(), round + 1);
         let trial = runner.trial(&receipts[round]).unwrap();

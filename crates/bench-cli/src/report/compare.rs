@@ -1,4 +1,4 @@
-use super::{Disturbed, Place, Refusal, Result, Time, Usage};
+use super::{Disturbed, Limited, Place, Refusal, Result, Time, Usage};
 use modernflowbench_core::{
     Outcome,
     score::{self, Task},
@@ -31,6 +31,8 @@ pub(super) struct Arm {
     pub provider: Option<Usage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grading: Option<Disturbed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Limited>,
 }
 
 #[derive(Serialize)]
@@ -146,6 +148,7 @@ pub(super) fn reduce(places: &[Place], arms: [&str; 2]) -> Result<Comparison> {
             final_checks: counts,
             provider: None,
             grading: None,
+            limits: None,
         })
     };
     Ok(Comparison {

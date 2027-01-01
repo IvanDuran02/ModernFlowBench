@@ -16,7 +16,7 @@ use crate::{
 };
 use modernflowbench_core::{
     inventory::digest,
-    suite::{Limits, Proof, Start, Tree, prepared::Preparation},
+    suite::{Limits, Proof, Report, Start, Tree, prepared::Preparation},
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -112,14 +112,28 @@ pub(super) trait Room: Sync {
     fn stop(self: Box<Self>, watch: Option<&Watch>) -> Result<Stopped>;
 }
 
+/// What the kernel has counted for a sandbox. `None` if nobody could read it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Counts {
+    /// How often it killed something in it for lack of memory.
+    pub oom_kills: Option<u64>,
+    /// How often it refused another process or thread.
+    pub refused_processes: Option<u64>,
+}
+
+impl Counts {
+    pub fn note(self, report: &mut Report) {
+        (report.oom_kills, report.refused_processes) = (self.oom_kills, self.refused_processes);
+    }
+}
+
 pub(super) struct Stopped {
     pub proof: Proof,
     /// When nothing ran any more, in milliseconds since the computer started.
     pub at: i64,
     /// Status of the worker, if it ended on its own.
     pub exit_code: Option<u64>,
-    /// How often the kernel killed something in it for lack of memory.
-    pub oom_kills: Option<u64>,
+    pub counts: Counts,
     /// The folder of the project. Its files are gone once this is closed.
     pub project: File,
     pub scratch: Option<File>,
@@ -170,7 +184,8 @@ pub(super) fn deaf(mut stream: &UnixStream) -> bool {
 /// Pass the status of Bubblewrap through standard error, and the worker through
 /// a handle. The environment of the service manager can hold secrets, and
 /// everything in the sandbox could read that of Bubblewrap. If the worker ends
-/// on its own, add what the kernel has counted before the socket closes.
+/// on its own, add what the kernel has counted before the socket closes. Each of
+/// both files gets a heading, because both have a line for `max`.
 /// Tests often start a server at `localhost`, a name that needs a file.
 const START: &str = concat!(
     "cd / && exec 3>&2 2>/dev/null 4<\"$1\" 6<<'END' 7<<'CONF' 8<<'GAI' && shift && /usr/bin/env -i \"$@\"\n",
@@ -179,7 +194,7 @@ const START: &str = concat!(
     names!(host_conf),
     "CONF\n",
     names!(gai_conf),
-    "GAI\nIFS=: read -r _ _ group </proc/self/cgroup && exec /usr/bin/cat \"/sys/fs/cgroup$group/memory.events\" >&3"
+    "GAI\nIFS=: read -r _ _ group </proc/self/cgroup && cd \"/sys/fs/cgroup$group\" && exec /usr/bin/tail -n +1 memory.events pids.events >&3"
 );
 /// The worker takes the place of this shell when the first line arrives.
 const WAIT: &str = "echo ready && read -r _ && exec \"$@\"";
@@ -800,6 +815,8 @@ struct Group {
     kill: File,
     events: File,
     memory: File,
+    /// Missing if this kernel does not count processes.
+    processes: Option<File>,
 }
 
 impl Group {
@@ -813,7 +830,19 @@ impl Group {
             kill: writable.write(true).open(folder.join("cgroup.kill"))?,
             events: File::open(folder.join("cgroup.events"))?,
             memory: File::open(folder.join("memory.events"))?,
+            processes: File::open(folder.join("pids.events")).ok(),
         })
+    }
+    fn counts(&self) -> Counts {
+        let read = |file: &File, name| {
+            let mut text = [0; 1 << 10];
+            let n = file.read_at(&mut text, 0).ok()?;
+            count(&text[..n], name)
+        };
+        Counts {
+            oom_kills: read(&self.memory, "oom_kill"),
+            refused_processes: self.processes.as_ref().and_then(|file| read(file, "max")),
+        }
     }
     /// The service manager removes the group as soon as it is empty.
     fn gone(error: &std::io::Error) -> bool {
@@ -852,6 +881,20 @@ fn count(text: &[u8], name: &str) -> Option<u64> {
     rows.find(|(key, _)| *key == name)?.1.parse().ok()
 }
 
+/// Both files as `tail` shows them, each below its name. The lines above are the
+/// report of Bubblewrap. Only the last file can have another name for `max`.
+fn headed(text: &[u8]) -> Counts {
+    let text = String::from_utf8_lossy(text);
+    let below = |file: &str, name| {
+        let (_, rest) = text.split_once(&format!("==> {file} <==\n"))?;
+        count(rest.as_bytes(), name)
+    };
+    Counts {
+        oom_kills: below("memory.events", "oom_kill"),
+        refused_processes: below("pids.events", "max"),
+    }
+}
+
 /// `systemd-run` ends together with its service.
 struct Client(Child);
 
@@ -879,38 +922,32 @@ struct Unit {
 struct Halted {
     at: i64,
     /// The service manager can remove the group right after that.
-    memory: Option<Vec<u8>>,
+    counts: Counts,
 }
 
 impl Unit {
     /// Only the first time counts. `None` if something still runs.
     fn end(&self, watch: Option<&Watch>) -> Option<&Halted> {
         if self.halted.get().is_none() {
-            let mut events = [0; 1 << 10];
-            let events = self
-                .group
-                .memory
-                .read_at(&mut events, 0)
-                .map(|n| events[..n].to_vec());
+            let counts = self.group.counts();
             if !self.group.end(Instant::now() + PATIENCE, watch) {
                 return None;
             }
             let at = watch.map_or_else(boot_ms, Watch::look);
-            let memory = events.ok();
-            let _ = self.halted.set(Halted { at, memory });
+            let _ = self.halted.set(Halted { at, counts });
         }
         self.halted.get()
     }
     /// Read the report after everything has stopped. `None` for whatever did
     /// not happen, because something ended the sandbox first.
-    fn report(&mut self) -> (Option<u64>, Option<u64>) {
+    fn report(&mut self) -> (Option<u64>, Counts) {
         let mut text = Vec::new();
         // Nobody holds the other end any more, so this never waits.
         let _ = (&self.status).take(1 << 14).read_to_end(&mut text);
         let status = text.split(|b| *b == b'\n');
         let status = status.filter_map(|line| serde_json::from_slice(line).ok());
         let mut code = status.filter_map(|line: serde_json::Value| line["exit-code"].as_u64());
-        (code.next_back(), count(&text, "oom_kill"))
+        (code.next_back(), headed(&text))
     }
 }
 
@@ -932,9 +969,7 @@ impl Room for Unit {
         let name = self.name.clone();
         let stuck = || Error::Stuck(name.clone());
         let halted = self.end(watch).ok_or_else(stuck)?;
-        let at = halted.at;
-        let seen = halted.memory.as_ref();
-        let seen = seen.and_then(|text| count(text, "oom_kill"));
+        let (at, seen) = (halted.at, halted.counts);
         // The service manager has seen it as well when this ends.
         while self.client.0.try_wait()?.is_none() {
             if Instant::now() >= end {
@@ -949,7 +984,10 @@ impl Room for Unit {
             proof: Proof::Emptied,
             at,
             exit_code,
-            oom_kills: reported.or(seen),
+            counts: Counts {
+                oom_kills: reported.oom_kills.or(seen.oom_kills),
+                refused_processes: reported.refused_processes.or(seen.refused_processes),
+            },
             unread,
             more,
             scratch: self.scratch.take(),
@@ -973,6 +1011,7 @@ fn test_unit(folder: &Path, state: &str) -> Box<Unit> {
     let group = Group {
         events: File::open(&events).unwrap(),
         memory: File::open(&events).unwrap(),
+        processes: File::open(folder.join("pids.events")).ok(),
         kill: File::create(folder.join("cgroup.kill")).unwrap(),
     };
     let (stream, _) = UnixStream::pair().unwrap();
@@ -1003,6 +1042,7 @@ fn a_pause_after_the_last_poll_counts_until_the_stop() {
 #[test]
 fn a_sandbox_that_was_halted_keeps_its_time_and_its_counts() {
     let scratch = crate::broker::tests::Scratch::new();
+    fs::write(scratch.0.join("pids.events"), "max 4\n").unwrap();
     let unit = test_unit(&scratch.0, "populated 1\noom_kill 1\n");
     // Something still runs in it, so nobody may say that it has ended.
     let begun = Watch::new(super::Reading::now(), super::TimeLimit::at(i64::MAX));
@@ -1018,9 +1058,83 @@ fn a_sandbox_that_was_halted_keeps_its_time_and_its_counts() {
     assert_eq!(unit.halt(&begun), Some(ended));
     // The service manager takes the group away, and then somebody waits.
     fs::write(scratch.0.join("cgroup.events"), "").unwrap();
+    fs::write(scratch.0.join("pids.events"), "").unwrap();
     sleep(Duration::from_millis(50));
     let stopped = unit.stop(Some(&begun)).unwrap();
-    assert_eq!((stopped.at, stopped.oom_kills), (ended, Some(1)));
+    assert_eq!((stopped.at, stopped.counts), (ended, counts(1, 4)));
+}
+
+#[cfg(test)]
+fn counts(oom_kills: impl Into<Option<u64>>, refused: impl Into<Option<u64>>) -> Counts {
+    Counts {
+        oom_kills: oom_kills.into(),
+        refused_processes: refused.into(),
+    }
+}
+
+/// The real last line of the script, with other folders.
+#[test]
+fn both_counters_have_a_line_for_max_and_only_one_means_processes() {
+    let scratch = crate::broker::tests::Scratch::new();
+    let (own, root) = (scratch.0.join("own"), scratch.0.join("groups"));
+    let folder = root.join("jobs/one");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(&own, "0::/jobs/one\n").unwrap();
+    let (_, last) = START.rsplit_once("GAI\n").unwrap();
+    assert!(last.contains("/proc/self/cgroup") && last.contains("/sys/fs/cgroup$group"));
+    let last = last
+        .replace("/proc/self/cgroup", own.to_str().unwrap())
+        .replace("/sys/fs/cgroup", root.to_str().unwrap());
+    let report = || {
+        let script = format!("exec 3>&1; echo '{{\"exit-code\":0}}'; {last}");
+        let shell = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        headed(&shell.stdout)
+    };
+    let (memory, processes) = (folder.join("memory.events"), folder.join("pids.events"));
+    for name in ["cgroup.kill", "cgroup.events"] {
+        File::create(folder.join(name)).unwrap();
+    }
+    fs::write(
+        &memory,
+        "low 0\nhigh 0\nmax 7\noom 2\noom_kill 1\noom_group_kill 0\n",
+    )
+    .unwrap();
+    assert_eq!(report(), counts(1, None));
+    assert_eq!(Group::open_in(&folder).unwrap().counts(), counts(1, None));
+    fs::write(&processes, "max 5\n").unwrap();
+    assert_eq!(report(), counts(1, 5));
+    assert_eq!(Group::open_in(&folder).unwrap().counts(), counts(1, 5));
+    fs::write(&processes, "max 0\n").unwrap();
+    assert_eq!(report(), counts(1, 0));
+    fs::remove_file(&memory).unwrap();
+    assert_eq!(report(), counts(None, 0));
+    fs::remove_file(&processes).unwrap();
+    assert_eq!(report(), counts(None, None));
+}
+
+#[test]
+fn a_report_of_the_sandbox_comes_first_for_each_counter() {
+    let (both, memory) = (
+        "==> memory.events <==\noom_kill 2\n\n==> pids.events <==\nmax 6\n",
+        "==> memory.events <==\nmax 9\noom_kill 2\n",
+    );
+    for (text, expected) in [
+        (both, counts(2, 6)),
+        (memory, counts(2, 4)),
+        ("", counts(1, 4)),
+    ] {
+        let scratch = crate::broker::tests::Scratch::new();
+        fs::write(scratch.0.join("pids.events"), "max 4\n").unwrap();
+        let mut unit = test_unit(&scratch.0, "populated 0\noom_kill 1\n");
+        let (status, mut own) = UnixStream::pair().unwrap();
+        own.write_all(text.as_bytes()).unwrap();
+        unit.status = status;
+        drop(own);
+        assert_eq!(unit.stop(None).unwrap().counts, expected, "{text}");
+    }
 }
 
 #[test]

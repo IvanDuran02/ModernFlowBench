@@ -13,9 +13,12 @@ ANSWER = 65536
 # The build helper sends a digest of the program's libraries, then the program.
 LIBRARIES = 64
 BINARY = LIBRARIES + (64 << 20)
+# A lock file in JSON.
+LOCKED = 4 << 20
+PYTHON = ["/usr/bin/python3", "-I", "-S", "-c"]
 # How Cargo names a package that it could not get. Builds are offline.
-UNRESOLVED = re.compile(rb"^error: (?:no matching package named|failed to select a version for the requirement|"
-                        rb"failed to get|failed to load source for dependency) `([A-Za-z0-9_-]{1,64})(?:`| = )", re.M)
+UNRESOLVED = re.compile(r"^error: (?:no matching package named|failed to select a version for the requirement|"
+                        r"failed to get|failed to load source for dependency) `([A-Za-z0-9_-]{1,64})(?:`| = )", re.M)
 
 
 def checked_tests(output, expected):
@@ -106,6 +109,12 @@ def prefer_sandbox():
     # Both share the processor time of the service. Without this, the observer
     # waits behind up to a thousand busy threads until it is too late.
     os.nice(19)
+
+
+def writable(args):
+    """The project in another place, and an empty /work for a copy of it."""
+    source = args[args.index("/work") - 1]
+    return [*args, "--ro-bind", source, "/tmp/source", "--tmpfs", "/work"]
 
 
 def launch_target(group, args, until, command, data, bound, binary=None, manifest=None):
@@ -202,32 +211,33 @@ def overrides(*values):
             for arg in ("--config", f"profile.{name}.{value}")]
 
 
-def metadata(recipe, *options):
+def metadata(recipe, *options, lock="--frozen"):
     # Ask Cargo itself, before any build script or test. Do not invoke a
     # project's compiler wrappers while resolving the package graph.
     return (["--chdir", str(Path("/work") / recipe["root"]), "--setenv", "RUSTC", "/tools/bin/rustc",
              "--setenv", "RUSTC_WRAPPER", "", "--setenv", "RUSTC_WORKSPACE_WRAPPER", ""],
-            ["/tools/bin/cargo", "metadata", "--frozen", "--format-version", "1",
+            ["/tools/bin/cargo", "metadata", lock, "--format-version", "1",
              "--manifest-path", "Cargo.toml", *settings(recipe), *options])
 
 
-def unresolved(recipe, run):
-    """After a failed build. The answer never decides, so any other failure
-    here is just the broken build, even a verifier fault."""
-    inside, cargo = metadata(recipe, "--color", "never")
-    try:
-        errors = run([*inside, "/usr/bin/sh", "-c", '"$@" 2>&1 >/dev/null || :', "sh", *cargo], b"", 65536)
-    except Exception:
-        errors = None
-    found = UNRESOLVED.search(errors or b"")
-    return {"unresolved": found[1].decode()} if found else "broken"
+def unbuilt(recipe, run):
+    """Why Cargo built nothing, if its packages or the lock file are the reason.
+    With `--offline` alone it writes the lock file, as in a trial."""
+    inside, cargo = metadata(recipe, "--color", "never", lock="--offline")
+    # The folder is there only after the helper has made its copy.
+    helper = [*inside, "--chdir", "/", *PYTHON, LOCK, recipe["root"], *cargo]
+    found = json.loads(run(helper, b"", LOCKED, copy=True) or b"{}")
+    if "lock" in found:
+        return {"lock": found["lock"]}
+    name = UNRESOLVED.search(found.get("errors", ""))
+    return {"unresolved": name[1]} if name else "broken"
 
 
 def regressions(job, profile, run):
     recipe = job["recipe"]
     root = Path("/work") / recipe["root"]
     inside = ["--chdir", str(root)]
-    helper = [*inside, "/usr/bin/python3", "-I", "-S", "-c", MANIFEST]
+    helper = [*inside, *PYTHON, MANIFEST]
     overlay = None
     if "qualify" in job:
         if run([*helper, "check"], b"", 6) != b"parsed":
@@ -280,7 +290,7 @@ def collect(job, run):
         return regressions(job, profile, run)
 
     inputs = job.pop("inputs")
-    command = ["/usr/bin/python3", "-I", "-S", "-c", BUILD]
+    command = [*PYTHON, BUILD]
     if not inputs:
         # The new interface might not exist on the original project.
         # Health is a build check. Both solution controls must still link.
@@ -298,7 +308,7 @@ def collect(job, run):
     if built == b"probe-unlinked":
         return "unlinked"
     if not built:
-        return unresolved(recipe, run) if cargo else "broken"
+        return unbuilt(recipe, run) if cargo else "broken"
     libraries, binary = built[:LIBRARIES], built[LIBRARIES:]
     if not binary.startswith(b"\x7fELF"):
         return "broken"
@@ -339,9 +349,13 @@ def observe(group, args, job, seconds, per_question, strict=False, helpers=(), s
     build_start = processors(group, helpers)
     stage = "tests" if "tests" in job else "build"
     spare = SPARE  # From project.rs. All sandboxes of this service share it.
+    stopped = False
 
-    def run(command, data, bound, binary=None, manifest=None):
-        nonlocal spare
+    def run(command, data, bound, binary=None, manifest=None, copy=False):
+        nonlocal spare, stopped
+        if stopped and command != ["/probe"]:
+            # A limit ended the build. Nobody has to look for another reason.
+            return None
         # Everything before the first question shares the build's deadline.
         until = time.monotonic() + per_question if command == ["/probe"] else build_end
         start = processors(group, helpers) if command == ["/probe"] else build_start
@@ -349,7 +363,7 @@ def observe(group, args, job, seconds, per_question, strict=False, helpers=(), s
         try:
             if time.monotonic() >= until:
                 raise Late("time")
-            result = launch_target(group, args, until, command, data, bound, binary, manifest)
+            result = launch_target(group, writable(args) if copy else args, until, command, data, bound, binary, manifest)
             if slowest is not None:
                 kind, limit = ("question", per_question) if command == ["/probe"] else (stage, seconds)
                 slowest[kind] = max(slowest.get(kind, 0), limit - (until - time.monotonic()))
@@ -364,7 +378,7 @@ def observe(group, args, job, seconds, per_question, strict=False, helpers=(), s
                 raise
             if refused is not None and limit.args == ("processes",):
                 refused.append(command)
-            result = None
+            result, stopped = None, command != ["/probe"]
         # Reaping Bubblewrap can precede the last task in its namespace.
         # Only this observer should remain in the service between launches.
         # The program can be the reason why this takes long, and then it still

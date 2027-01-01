@@ -1,5 +1,5 @@
 use super::{
-    Arm, Attempt, Disturbed, Grading, Place, Report, Time,
+    Arm, Attempt, Disturbed, Grading, Place, Reached, Report, Time,
     subscription::{Agent, Answers, Provider, Tokens, Usage},
     tasks_of,
 };
@@ -143,7 +143,7 @@ fn units(used: Measure<u64>) -> String {
     measure(used, |n| count(n as usize, "unit"))
 }
 
-fn count(n: usize, unit: &str) -> String {
+pub(super) fn count(n: usize, unit: &str) -> String {
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
@@ -509,6 +509,7 @@ impl Place {
                 lines.push(format!("Grader checks   {checks}"));
             }
             lines.extend(attempt.grading.iter().flat_map(Grading::lines));
+            lines.extend(attempt.limits.iter().flat_map(Reached::lines));
             let missing = attempt.measurements(Some(&mut lines));
             lines.extend(missing.difference(common).cloned());
         }
@@ -552,6 +553,7 @@ impl Report {
                 self.sealed,
             ));
         }
+        lines.extend(self.limits());
         lines.push(format!("The difference ({} minus {}) lies between {} and {} percentage points given missing or unverified results.",
             plain(&b.name), plain(&a.name), percent(self.lower_ppm), percent(self.upper_ppm)));
         let used = self.arms.iter().map(|arm| (&arm.name, &arm.provider));
@@ -811,6 +813,7 @@ mod tests {
     use super::*;
     use crate::report::{
         ActivityView, Change, compare,
+        limits::Sizes,
         subscription::{
             Calls, Model,
             tests::{attempt, known, place},
@@ -889,6 +892,10 @@ mod tests {
             account: "work".into(),
             quota_unit: None,
             provider_wait_seconds: None,
+            limits: Sizes {
+                processes: 1024,
+                memory_mib: 2048,
+            },
         };
         let effort = "Vendor/Model-1, effort not set, the provider decides.";
         assert!(agent.lines()[0].contains(effort));

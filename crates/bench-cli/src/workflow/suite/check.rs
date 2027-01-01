@@ -253,7 +253,8 @@ fn bound(
     first: usize,
     cases: impl Iterator<Item = (usize, usize)>,
 ) -> (usize, u64) {
-    // The client of the service gives up seven seconds after it.
+    // The client of the service gives up seven seconds after it. A build that
+    // Cargo refuses for its lock file fits into what start and end leave over.
     let build = |questions| longest(pin, questions) + 7;
     let tests = usize::from(pin.regression.is_some());
     // The project tests are looked up once and then run after the questions.

@@ -25,6 +25,7 @@ use std::{
 };
 
 mod compaction;
+mod limits;
 
 static NEVER: AtomicBool = AtomicBool::new(false);
 /// Its label has no dot.

@@ -1101,6 +1101,8 @@ fn cancelling_after_launch_consumes_the_place_without_starting_work() {
         .unwrap();
     assert_eq!(done.report().end, End::Cancelled);
     assert_eq!(done.report().duration_ms, Some(0));
+    let counts = (done.report().oom_kills, done.report().refused_processes);
+    assert_eq!(counts, (Some(0), Some(0)));
     assert_eq!(
         done.provider().unwrap().allowance_wait_ms,
         Measure::known(0)

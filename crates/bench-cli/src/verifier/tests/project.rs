@@ -462,9 +462,15 @@ fn threads_cost_a_correct_edit_nothing_until_it_uses_up_all_of_them() {
     };
     let program = |count: &str| {
         let body = format!("{} {REFERENCE}", threads(count));
-        (LIB, library(&body))
+        vec![(LIB, library(&body))]
     };
-    let script = |count: &str| ("build.rs", format!("fn main() {{ {} }}", threads(count)));
+    let script = |count: &str| vec![("build.rs", format!("fn main() {{ {} }}", threads(count)))];
+    // Nobody ran Cargo after this edit, so it is built again with another lock file.
+    let raised = |mut edit: Edit| {
+        let text = f.0["project"][MANIFEST].as_str().unwrap();
+        edit.push((MANIFEST, text.replace("0.1.0", "0.2.0")));
+        edit
+    };
     // No check asks for as much, so this never ends by itself.
     let endless = format!(
         "while n < 1_000_000 {{ std::thread::spawn(|| std::thread::park()); }} {REFERENCE}"
@@ -486,8 +492,9 @@ fn threads_cost_a_correct_edit_nothing_until_it_uses_up_all_of_them() {
                 (program("60"), "verified", None),
                 (program(all), "verified", None),
                 (script("60"), "verified", None),
+                (raised(script("60")), "verified", None),
                 (
-                    (LIB, library(&endless)),
+                    vec![(LIB, library(&endless))],
                     "regression",
                     used_up(1024, answer),
                 ),
@@ -498,6 +505,8 @@ fn threads_cost_a_correct_edit_nothing_until_it_uses_up_all_of_them() {
             vec![
                 (program("60"), "regression", used_up(48, answer)),
                 (script("60"), "build_break", used_up(48, build)),
+                (raised(script("60")), "build_break", used_up(48, build)),
+                (raised(vec![]), "verified", None),
             ],
         ),
     ] {
@@ -511,19 +520,21 @@ fn threads_cost_a_correct_edit_nothing_until_it_uses_up_all_of_them() {
             let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
             let mut trees = vec![];
             let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
-            for (i, ((file, text), reason, why)) in rows.into_iter().enumerate() {
+            for (i, (edit, reason, why)) in rows.into_iter().enumerate() {
                 let mut files = start.files().clone();
                 files.insert(LIB.into(), File::new(false, library(REFERENCE).as_bytes()));
-                files.insert(file.into(), File::new(false, text.as_bytes()));
+                for (path, text) in &edit {
+                    files.insert((*path).into(), File::new(false, text.as_bytes()));
+                }
                 let tree = Tree::new(files).unwrap();
                 let trial = run.record(&plan, report(i), Some(&tree)).unwrap();
                 let grade = grader.grade(&trial).unwrap().unwrap();
                 assert_eq!(
                     grade.record()["outcome"]["reason"],
                     reason,
-                    "{tasks}: {text}"
+                    "{tasks}: {edit:?}"
                 );
-                assert_eq!(grade.explanation(), why.as_deref(), "{tasks}: {text}");
+                assert_eq!(grade.explanation(), why.as_deref(), "{tasks}: {edit:?}");
                 trees.push((tree, why.is_some()));
             }
             drop(grader);
@@ -808,6 +819,7 @@ fn report(index: usize) -> Report {
         answer: Some(r#"{"strict_pass":true}"#.into()),
         exit_code: Some(0),
         oom_kills: Some(0),
+        refused_processes: Some(0),
         proof: Proof::Emptied,
     }
 }
@@ -1976,6 +1988,247 @@ fn workspace_restoration_keeps_test_data_and_leaves_other_members_alone() {
     });
 }
 
+/// The crate is built in its own folder. Its lock file and many of its settings
+/// lie above it, and other crates of the workspace are part of it.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_member_is_graded_with_the_lock_file_and_settings_of_its_workspace() {
+    const TOP: &str = "[workspace]\nmembers = ['crates/*']\n[workspace.package]\nversion = '0.1.0'\nedition = '2021'\n[workspace.dependencies]\nrate = '1'\nfactor = { path = 'crates/factor' }\n";
+    const UNITS: &str = "crates/units/src/lib.rs";
+    const RATES: &str = "crates/units/tests/rates.rs";
+    const TIMES: &str = "crates/factor/src/lib.rs";
+    const TOOL: &str = "crates/tool/Cargo.toml";
+    let member = |name: &str, needs: &str| {
+        format!(
+            "[package]\nname = '{name}'\nversion.workspace = true\nedition.workspace = true\n[dependencies]\n{needs}"
+        )
+    };
+    let cost = |body: &str| {
+        let body = body.replace('7', "factor::times(rate::FACTOR)");
+        format!("pub fn cost(n: usize) -> usize {{ {body} }}")
+    };
+    let when = |setting: &str| {
+        cost(&format!(
+            "if {setting} {{ {REFERENCE} }} else {{ {ORIGINAL} }}"
+        ))
+    };
+    let times = |body: &str| format!("pub fn times(rate: usize) -> usize {{ {body} }}");
+    let archive = File::new(false, &packages::archive(&packages::RATE));
+    let own = |name: &str| format!("\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+    let lock = packages::locked(archive.bytes())
+        .replacen(
+            "\n[[package]]",
+            &format!("{}\n[[package]]", own("factor")),
+            1,
+        )
+        .replace(
+            "\n[[package]]\nname = \"units\"",
+            &format!("{}\n[[package]]\nname = \"units\"", own("tool")),
+        )
+        .replace(" \"rate\",\n", " \"factor\",\n \"rate\",\n");
+    let archives = Tree::new([("rate-1.0.0.crate".to_owned(), archive)].into()).unwrap();
+    let tests = units().0["project"][TEST].as_str().unwrap().to_owned();
+    let base = [
+        (MANIFEST, TOP.to_owned()),
+        ("Cargo.lock", lock.clone()),
+        (
+            "crates/units/Cargo.toml",
+            member("units", "rate.workspace = true\nfactor.workspace = true\n"),
+        ),
+        (UNITS, cost(ORIGINAL)),
+        (RATES, tests),
+        // Cargo ignores this one, so it can be anything.
+        ("crates/units/Cargo.lock", "old".into()),
+        ("crates/factor/Cargo.toml", member("factor", "")),
+        (TIMES, times("rate")),
+        (TOOL, member("tool", "")),
+        ("crates/tool/src/lib.rs", String::new()),
+    ];
+    let base = base.map(|(path, text)| (path.to_owned(), File::new(false, text.as_bytes())));
+    let base = Tree::new(base.into()).unwrap();
+    let seen = |ten: &str, tests: Option<&str>| {
+        Observation::Answers(vec![
+            ("ten".into(), Some(ten.into())),
+            (PROJECT_TESTS.into(), tests.map(str::to_owned)),
+        ])
+    };
+    let fixed = || seen("63", Some("ok"));
+    let fix = |mut edit: Edit| {
+        edit.push((UNITS, cost(REFERENCE)));
+        edit
+    };
+    let needy = |needs: &str| (TOOL, member("tool", needs));
+    let fresh = |needs: &str| {
+        vec![
+            ("crates/new/Cargo.toml", member("new", "")),
+            ("crates/new/src/lib.rs", String::new()),
+            needy(needs),
+        ]
+    };
+    let patched = "[package]\nname = 'rate'\nversion = '1.0.0'\n";
+    let rows: Vec<(&str, Edit, Observation)> = vec![
+        ("unchanged", vec![], seen("70", Some("ok"))),
+        ("a fix", fix(vec![]), fixed()),
+        // The other crates are part of the build and of the project's tests.
+        (
+            "another member",
+            vec![(TIMES, times("rate + 1"))],
+            seen("80", None),
+        ),
+        (
+            "another member alone",
+            fix(vec![("crates/tool/src/lib.rs", "pub fn".into())]),
+            fixed(),
+        ),
+        (
+            "weaker tests",
+            vec![
+                (UNITS, cost(REGRESSION)),
+                (RATES, "#[test] fn zero() {}".into()),
+            ],
+            seen("63", None),
+        ),
+        // Settings from above.
+        (
+            "no profile",
+            vec![(UNITS, when("!cfg!(debug_assertions)"))],
+            seen("70", Some("ok")),
+        ),
+        (
+            "profile",
+            vec![
+                (UNITS, when("!cfg!(debug_assertions)")),
+                (
+                    MANIFEST,
+                    format!("{TOP}[profile.dev]\ndebug-assertions = false\n"),
+                ),
+            ],
+            fixed(),
+        ),
+        (
+            "no flag",
+            vec![(UNITS, when("cfg!(fixed)"))],
+            seen("70", Some("ok")),
+        ),
+        (
+            "flag",
+            vec![(UNITS, when("cfg!(fixed)")), flags("'--cfg', 'fixed'")],
+            fixed(),
+        ),
+        // Nobody ran Cargo after these edits, which all need another lock file.
+        (
+            "version",
+            vec![
+                (UNITS, when("env!(\"CARGO_PKG_VERSION\") == \"0.2.0\"")),
+                (MANIFEST, TOP.replace("0.1.0", "0.2.0")),
+            ],
+            fixed(),
+        ),
+        (
+            "a dependency",
+            fix(vec![needy("factor.workspace = true\n")]),
+            fixed(),
+        ),
+        ("a new member", fix(fresh("")), fixed()),
+        // An agent sees the project at /work too.
+        (
+            "a new member by its full path",
+            fix(fresh("new = { path = '/work/crates/new' }\n")),
+            fixed(),
+        ),
+        (
+            "another member by its full path",
+            fix(vec![needy("factor = { path = '/work/crates/factor' }\n")]),
+            fixed(),
+        ),
+        (
+            "a folder with this name",
+            fix(vec![
+                needy("factor.workspace = true\n"),
+                ("docs/Cargo.lock/note", String::new()),
+            ]),
+            fixed(),
+        ),
+        (
+            "another place",
+            fix(vec![(
+                ".cargo/config.toml",
+                "[resolver]\nlockfile-path = 'locks/Cargo.lock'\n".into(),
+            )]),
+            fixed(),
+        ),
+        (
+            "an empty lock file",
+            fix(vec![("Cargo.lock", "version = 4\n".into())]),
+            fixed(),
+        ),
+        (
+            "patch",
+            vec![
+                (
+                    MANIFEST,
+                    format!("{TOP}[patch.crates-io]\nrate = {{ path = 'crates/rate' }}\n"),
+                ),
+                ("crates/rate/Cargo.toml", patched.into()),
+                (
+                    "crates/rate/src/lib.rs",
+                    "pub const FACTOR: usize = 8;".into(),
+                ),
+            ],
+            seen("80", None),
+        ),
+        // These have no lock file that would help.
+        (
+            "a package",
+            fix(vec![needy("ghost = '1'\n")]),
+            Observation::Unresolved("ghost".into()),
+        ),
+        (
+            "no manifest",
+            fix(vec![(TOOL, "[package".into())]),
+            Observation::Broken,
+        ),
+    ];
+    let limits = ServiceLimits {
+        timeout_seconds: 8,
+        ..LIMITS
+    };
+    let probe = Probe::RustFunction("cost".into());
+    let place = ("crates/units", "Cargo.lock");
+    let build = (&base, &archives);
+    open_with(
+        place,
+        build,
+        probe,
+        Some(self::tests()),
+        limits,
+        2,
+        |driver| {
+            let mut driver = driver.unwrap();
+            let questions = [("ten", "10"), (PROJECT_TESTS, "")]
+                .map(|(check_id, input)| Query { check_id, input });
+            let mut wrong = vec![];
+            let mut ask = |name: &str, files, expected| {
+                let seen = driver.observe(&Tree::new(files).unwrap(), &questions, 0);
+                if seen != expected {
+                    wrong.push((name.to_owned(), seen, expected));
+                }
+            };
+            for (name, edit, expected) in rows {
+                let mut files = base.files().clone();
+                for (path, text) in edit {
+                    files.insert(path.into(), File::new(false, text.as_bytes()));
+                }
+                ask(name, files, expected);
+            }
+            let mut files = base.files().clone();
+            files.remove("Cargo.lock");
+            ask("no lock file", files, seen("70", Some("ok")));
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        },
+    );
+}
+
 const NATIVE: &str = "[build]\ntarget='x86_64-unknown-linux-gnu'\n";
 const ELSEWHERE: &str = "[build]\nbuild-dir='/tmp/elsewhere'\n";
 
@@ -2554,7 +2807,8 @@ fn a_broken_build_names_only_a_package_that_cargo_cannot_get() {
         ("version", local("2"), ghost()),
         ("Git", manifest("ghost-2_x={git='https://example.invalid/ghost'}"), ghost()),
         ("folder", manifest("ghost-2_x={path='missing'}"), ghost()),
-        ("old lock file", local("0.1"), Observation::Broken),
+        // Cargo adds a crate of the project itself to the lock file in a trial.
+        ("old lock file", local("0.1"), answer(Some("70"))),
         ("syntax", vec![(LIB, "pub fn".into())], Observation::Broken),
         ("manifest", vec![(MANIFEST, "[package".into())], Observation::Broken),
         (

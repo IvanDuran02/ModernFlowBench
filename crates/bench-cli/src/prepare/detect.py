@@ -5,6 +5,7 @@ import re
 import resource
 import sys
 import tomllib
+from functools import cache
 from pathlib import PurePosixPath as Path
 
 resource.setrlimit(resource.RLIMIT_AS, (128 << 20,) * 2)
@@ -42,15 +43,41 @@ def programs(manifest, package):
     return set(declared) | {n for n, p in found.items() if p in files and p not in declared.values()}
 
 
+@cache
+def parsed(path):
+    # A large workspace asks for its top manifest once for each crate.
+    return tomllib.loads(files.get(path, ""))
+
+
+def workspace(entry):
+    """Find the Cargo.lock that counts as Cargo does, or why it is unsupported."""
+    root = Path(entry).parent
+    for folder in [root, *root.parents]:
+        path = str(folder / "Cargo.toml")
+        manifest = parsed(path)
+        if "workspace" in manifest.get("package", {}):
+            return None, ("workspace", path, "a crate without package.workspace",
+                          "A crate that names its workspace with package.workspace is not supported.")
+        if "workspace" not in manifest:
+            continue
+        # Cargo compares both lists with this path name by name, even a pattern.
+        named = lambda key: any(Path(entry).is_relative_to(folder / name) for name in manifest["workspace"].get(key, []))
+        if folder != root and named("exclude") and not named("members"):
+            return None, ("workspace", entry, "a member of the workspace",
+                          "A crate that a workspace lists under exclude is not supported.")
+        return str(folder / "Cargo.lock"), None
+    return str(root / "Cargo.lock"), None
+
+
 def rust():
-    manifest = tomllib.loads(files[entry])
+    manifest = parsed(entry)
     package = manifest.get("package", {})
     name = package.get("name")
-    # A crate with its own [workspace] table is a root wherever it lies.
-    if "workspace" in package or "workspace" not in manifest and any(
-            "workspace" in tomllib.loads(files.get(str(d / "Cargo.toml"), "")) for d in root.parents):
-        ask("workspace", entry, "unambiguous lock", "Choose the workspace root package or a crate outside the workspace.")
-    review = set()
+    virtual = "package" not in manifest and "workspace" in manifest
+    result["lock"], unsupported = workspace(entry)
+    if unsupported:
+        ask(*unsupported)
+    review, crates = set(), []
     for path, text in files.items():
         if path.split("/")[-1] in ("rust-toolchain.toml", "rust-toolchain", "build.rs") or path.endswith((".cargo/config", ".cargo/config.toml")):
             review.add(path)
@@ -58,12 +85,14 @@ def rust():
             continue
         # Other manifests only add hints. A broken test fixture is no obstacle.
         try:
-            data = tomllib.loads(text)
+            data = parsed(path)
             if option(data.get("lib", {}), "proc-macro"):
                 review.add(f"{path} (proc macro)")
             build = data.get("package", {}).get("build")
             if isinstance(build, str):
                 review.add(str(Path(path).parent / build))
+            if virtual and "package" in data and Path(path).is_relative_to(root) and workspace(path)[0]:
+                crates.append(path)
         except FAULTS:
             review.add(f"{path} (unreadable)")
     settings.extend(sorted(review))
@@ -91,7 +120,9 @@ def rust():
     # Cargo builds a library under its name without hyphens. Both names are right.
     plain = lambda t: t.replace("-", "_") if t and t.startswith("lib:") else t
     named = [t for t in targets if plain(t) == plain(target)]
-    if not targets:
+    if virtual:
+        ask("project_root", sorted(crates), "one crate of the workspace", "This file has no package of its own. Choose a crate.")
+    elif not targets:
         ask("rust_target", entry, "a build target", "Select a library or declare a [[bin]] program.")
     elif target is None and library:
         ask("rust_target", targets, "a supported library",

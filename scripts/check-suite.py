@@ -502,9 +502,10 @@ def subscription_run(bundle, setup, fixture, waits):
             format="trial-3", setup_digest=root, attempt=name, cell=place,
             end=["interrupted", "exited", "timeout", "timeout", "collected"][ordinal],
             detail=None, duration_ms=duration, paused_ms=0, pause_reason=None, answer_digest=answer,
-            edit_digest=edit_digest, exit_code=1 if repeat else None, oom_kills=0, proof="emptied", protected=[],
-            managed=[], marked=None, **(dict(omitted=dict(files=0, bytes=0, folders=dict(
-                paths={}, caches={}, unlisted=0))) if edit_digest else dict(omitted_reason="no_capture")),
+            edit_digest=edit_digest, exit_code=1 if repeat else None, oom_kills=0,
+            refused_processes=[0, 3, None, 0, 2][ordinal], proof="emptied", protected=[], managed=[], marked=None,
+            **(dict(omitted=dict(files=0, bytes=0, folders=dict(paths={}, caches={}, unlisted=0)))
+               if edit_digest else dict(omitted_reason="no_capture")),
             window_digest=("8" if ordinal else "7") * 64, retry_of=retry,
             gap_ms=known(60000) if repeat else na, allowance_wait_ms=known(waits[ordinal]),
             provider_limit=None if ordinal else "allowance", observed=observed, calls=rows))
@@ -1121,6 +1122,12 @@ invalid = {
     "trial-3": [
         lambda d: d.update(format="trial-2"), lambda d: d.update(operations=[]),
         lambda d: d.pop("window_digest"), lambda d: d.pop("allowance_wait_ms"),
+        lambda d: d.pop("refused_processes"), lambda d: d.update(refused_processes=-1),
+        lambda d: d.update(refused_processes="3"), lambda d: d.update(refused_processes=2**53),
+        # Whoever did not see the worker cannot have counted anything.
+        lambda d: d.update({**empty, "duration_ms": None, "exit_code": None, "oom_kills": None, "end": "interrupted",
+                            "paused_ms": None, "pause_reason": "coordinator_lost", "provider_limit": None,
+                            "refused_processes": 0}),
         lambda d: d.pop("provider_limit"), lambda d: d.update(end="cancelled"),
         lambda d: d.update(exit_code=0), lambda d: d.update(oom_kills=1), lambda d: d.update(oom_kills=None),
         lambda d: d.update(provider_limit="timeout"), lambda d: d["gap_ms"].update(reason="missing"),
@@ -1170,7 +1177,7 @@ invalid = {
         lambda d: (d.pop("omitted"), d.update(omitted_reason="no_capture")),
         lambda d: (d.pop("omitted"), d.update(omitted_reason="unavailable")),
         lambda d: (d.pop("omitted"), d.update(**empty, end="interrupted", omitted_reason="legacy_plan")),
-        lambda d: d.update(omitted=None), lambda d: d["omitted"].pop("bytes"),
+        lambda d: d.update(omitted=None), lambda d: d["omitted"].pop("bytes"), lambda d: d.update(refused_processes=0),
         lambda d: d["omitted"].update(files=0), lambda d: d["omitted"].update(bytes=-1),
         lambda d: d["omitted"].update(files=-1), lambda d: d["omitted"].update(files=100001),
         lambda d: d["omitted"].update(paths=[]),

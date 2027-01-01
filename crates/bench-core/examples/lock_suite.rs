@@ -77,6 +77,7 @@ fn finished(plan: &Locked, run: &Run) -> Result<(Trial, String)> {
         answer: Some("done".into()),
         exit_code: None,
         oom_kills: Some(0),
+        refused_processes: Some(2),
         proof: Proof::Emptied,
     };
     let provider = ProviderReport {
@@ -148,6 +149,7 @@ fn subscribed(plan: &Locked, waits: [u64; 2]) -> Result<Value> {
             answer: None,
             exit_code: repeat.then_some(1),
             oom_kills: Some(0),
+            refused_processes: Some(if repeat { 3 } else { 0 }),
             proof: Proof::Emptied,
         };
         let provider = ProviderReport {
@@ -202,6 +204,8 @@ fn subscribed(plan: &Locked, waits: [u64; 2]) -> Result<Value> {
             answer: None,
             exit_code: None,
             oom_kills: Some(0),
+            // Nobody could read it in the first one.
+            refused_processes: (cell == 2).then_some(0),
             proof: Proof::Emptied,
         };
         let provider = ProviderReport {

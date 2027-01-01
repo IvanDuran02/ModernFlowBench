@@ -165,6 +165,7 @@ fn record(dir: &Path, plan: &Locked, count: usize, example: Example) {
             paused_ms: (!lost).then_some(paused),
             omitted: collected.then(Default::default),
             oom_kills: (!lost).then_some(0),
+            refused_processes: (!lost).then_some(0),
             operations: vec![],
             proof: Proof::Emptied,
         };
@@ -758,6 +759,7 @@ fn older_journals_keep_pause_warnings_on_both_summaries() {
                 paused_ms: None,
                 omitted: None,
                 oom_kills: Some(0),
+                refused_processes: Some(0),
                 operations: vec![],
                 proof: Proof::Emptied,
             };

@@ -159,7 +159,7 @@ fn an_answer_larger_than_a_socket_counts_however_its_call_ends() {
             let pieces = if whole { 1 } else { 8 };
             for piece in rest.chunks(rest.len().div_ceil(pieces)) {
                 speaker.worker.write(piece);
-                sleep(Duration::from_millis(40));
+                sleep(Duration::from_millis(15));
             }
             finished();
             speaker.rest();

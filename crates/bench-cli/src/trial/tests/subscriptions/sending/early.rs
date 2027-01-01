@@ -219,15 +219,18 @@ fn a_sleep_while_only_the_bill_is_missing_changes_nothing() {
     let fake = finishing(solution(&plan), Duration::ZERO);
     let (mut runner, _dir, broker, _) = start(&fake, &plan);
     let waits = Waits::default();
+    let (began, mut told) = (boot_ms(), 0);
     let mut provider = Counting(vec![], |call: &Call<'_>| {
         until_told(call, &waits);
+        told = boot_ms();
         tests::stand_still();
         reply(1)
     });
     let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
     assert_eq!(ended(&trial).0, End::Collected);
     assert_eq!(trial.report().paused_ms, Some(0));
-    assert!(trial.report().duration_ms < Some(1_300));
+    let ms = trial.report().duration_ms.unwrap() as i64;
+    assert!(ms <= told - began, "{ms} {told} {began}");
     check_grade(runner, &fake, &plan, "verified");
 }
 
@@ -455,14 +458,14 @@ fn an_answer_ends_every_wait_before_another_request() {
     let run = |(name, outcome, said): &(&str, CallOutcome, Said), shuts: bool| {
         let plan = plan(120, 3);
         let edit = solution(&plan);
-        let (said_it, heard) = mpsc::channel();
-        let heard = Mutex::new(heard);
+        let (go, ready) = mpsc::channel();
+        let ready = Mutex::new(ready);
+        ON_PAUSE.set(Some(Box::new(move || go.send(()).unwrap())));
         let fake = Fake::new(move |worker, _| {
             fs::write(worker.project.join(RATES), &edit).unwrap();
             worker.send("infer", &json!({"id":1,"input":"question"}));
-            let _ = heard.lock().unwrap().recv();
+            let _ = ready.lock().unwrap().recv();
             // The shortest of these waits takes a second.
-            sleep(Duration::from_millis(300));
             match shuts {
                 true => worker.stream.shutdown(Shutdown::Both).unwrap(),
                 false => worker.answer(),
@@ -475,10 +478,7 @@ fn an_answer_ends_every_wait_before_another_request() {
         if *name == "offline for a minute" {
             OFFLINE.set(Some(boot_ms() - OFFLINE_MS));
         }
-        let mut provider = Counting(vec![], |_: &Call<'_>| {
-            said_it.send(()).unwrap();
-            said()
-        });
+        let mut provider = Counting(vec![], |_: &Call<'_>| said());
         let began = Instant::now();
         let waits = Waits::default();
         let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);

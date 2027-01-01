@@ -45,6 +45,8 @@ pub(super) struct Breaks {
 }
 
 fn sleep_until(until: i64) {
+    #[cfg(test)]
+    tests::waiting();
     let left = until.saturating_sub(boot_ms()).max(0);
     std::thread::sleep(sandbox::TICK.min(Duration::from_millis(left as u64)));
 }

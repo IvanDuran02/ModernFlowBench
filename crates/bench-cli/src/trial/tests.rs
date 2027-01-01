@@ -49,9 +49,17 @@ thread_local! {
     static LINGERED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static ON_LINGER: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static LAUNCHED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// Runs once, when the coordinator waits for the provider.
+    static ON_PAUSE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     /// Runs whenever the journal of the run has a request that the broker does
     /// not know yet.
     pub(super) static RECORDED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn waiting() {
+    if let Some(action) = ON_PAUSE.take() {
+        action();
+    }
 }
 
 pub(super) fn recorded() {

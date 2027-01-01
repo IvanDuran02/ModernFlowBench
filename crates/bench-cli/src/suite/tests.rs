@@ -1102,13 +1102,17 @@ fn a_store_survives_a_recovery_that_runs_out_of_handles() {
     let plan = plan();
     drop(Store::create(&here).unwrap());
     Store::create(&there).unwrap().save_plan(&plan).unwrap();
+    // File systems list names in different orders. With only files in there, a
+    // deletion that soon runs out of handles has always lost something.
+    fs::remove_dir(there.join("copies")).unwrap();
     let recovered = |free: usize| {
         let old = leftover(&here.join("copies"));
         fs::rename(&there, old.join("another")).unwrap();
         let taken = take_handles(free);
         let found = Store::open(&here).and_then(|store| store.tidy());
         drop(taken);
-        fs::rename(old.join("another"), &there).unwrap();
+        let back = fs::rename(old.join("another"), &there);
+        assert!(back.is_ok(), "the other store is gone, {free}");
         assert!(there.join("suites.sqlite3").exists(), "{free}");
         assert!(there.join("store").exists(), "{free}");
         assert_eq!(Store::open(&here).unwrap().tidy(), Ok(()));

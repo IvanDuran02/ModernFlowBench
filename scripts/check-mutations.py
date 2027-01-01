@@ -5,9 +5,11 @@ Works on throwaway copies of the sources. Every worker has its own copy."""
 
 import argparse
 import ast
+import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -3716,10 +3718,10 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'stderr=subprocess.PIPE, ' 'text=True, timeout=limit',
      'stderr=subprocess.STDOUT, text=True, timeout=limit', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'timeout=' 'limit,\n    )', 'timeout=None,\n    )', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'timeout=' 'limit,\n        )', 'timeout=None,\n        )', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'limit=' 'REPLAY', 'limit=UNCHANGED', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", ', limit=' 'UNCHANGED)', ')', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", ', ignore_' 'cleanup_errors=True', '', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '"/var/tmp"), ignore_' 'cleanup_errors=True', '"/var/tmp")', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'check_compiled(assigned, ' 'base, environment(base))', 'pass',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'check_compiled(assigned, ' 'base, environment(base))', 'check_compiled(assigned)',
@@ -3730,9 +3732,9 @@ CASES = [
     ("repo", "scripts/check-mutations.py", 'run(base, crate, ' '*sorted(tests),', 'run(base, crate, binary,',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", '"repo" if ' 'script else crate', 'crate', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'why.append(' '"source")', 'why.append(' '"test")', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'why.append(' '"entry")', 'why.append(' '"source")', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'why.append(' '"test")', 'why.append(' '"source")', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'reason = ' '"source"', 'reason = ' '"test"', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'reason = ' '"entry"', 'reason = ' '"source"', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'reason = ' '"test"', 'reason = ' '"source"', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'if not ' 'runs:', 'if False:', "check-mutation-shards.py"),
     ("repo", "scripts/check-rust.sh", "cargo test --locked --workspace", "cargo test --locked --workspace --lib",
      "check-mutation-shards.py"),
@@ -3745,12 +3747,13 @@ CASES = [
     ("repo", "scripts/check-mutations.py", 'prepare(base, ' '[cases[i] for i in indices])', 'prepare(base, [])',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'if not names ' 'or (', 'if (', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'except subprocess.' 'TimeoutExpired as error:',
-     'except ZeroDivisionError as error:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'except subprocess.' 'TimeoutExpired as error:\n            raise',
+     'except ZeroDivisionError as error:\n            raise', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'annotate("error", ' '"Known mistakes", f"Mutation', 'annotate("notice", "Known mistakes", f"Mutation',
+     "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'AssertionError: " in ' 'result.stderr', 'AssertionError: " in result.stdout + result.stderr',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", '{old}\\n{result.stdout}' '\\n{result.stderr}', '{old}\\n{result.stdout}',
-     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'print(f"{result.stdout}' '\\n{result.stderr}"', 'print(f"{result.stdout}"', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", "indices[shard - 1" "::len(parts)]", "indices[shard::len(parts)]",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'jobs["result"] ' '!= "success"', "False",
@@ -3783,23 +3786,14 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'return all_indices, "merge base ' 'or selection unavailable"', 'return [], "unknown"',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or "helper"', 'if moved or "helper"', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or "helper"', 'if far or "helper"', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'or "helper" in why ' 'or any(', 'or any(', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or any(', 'if moved or any(', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or any(', 'if far or any(', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", ' or any(map(shared, ' 'paths)):', ':', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'REPLAYED = {"entry", ' '"source"', 'REPLAYED = {"helper", "entry", "source"',
+    ("repo", "scripts/check-mutations.py", '"scripts/changed_items.py", ' '".github/workflows/ci.yml"}', '"scripts/changed_items.py"}',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'REPLAYED = {"entry", ' '"source"', 'REPLAYED = {"nearby", "entry", "source"',
+    ("repo", "scripts/check-mutations.py", '"scripts/changed_items.py", ' '".github/workflows/ci.yml"}', '".github/workflows/ci.yml"}',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'why[i] = why[i] if ' 'why[i] in REPLAYED else "sample"', 'why[i] = "sample"',
-     "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'len(cases) - ' 'len(indices)', 'count[None]', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", "including {count['" "helper']}", "including {count['nearby']}",
-     "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", '{"scripts/check-mutation-shards.py", ' '".github/workflows/ci.yml"}',
-     '{"scripts/check-mutation-shards.py"}', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", '{"scripts/check-mutation-shards.py", ' '".github/workflows/ci.yml"}',
-     '{".github/workflows/ci.yml"}', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'CHECK = {' '"scripts/check-mutation-shards.py", ', 'CHECK = {', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", '"rust-toolchain", ' '"rust-toolchain.toml"}', '"rust-toolchain.toml"}',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'include(?:_str|' '_bytes)?!', 'include_str!', "check-mutation-shards.py"),
@@ -3834,12 +3828,11 @@ CASES = [
     ("repo", "scripts/check-mutations.py", 'not any(test.startswith(test_users(path)) ' 'for test in tests)', 'not test_users(path)',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'found.add(' 'path)', 'pass', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'elif any(p.startswith(users) ' 'for p in tests):', 'elif False:',
-     "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'elif source(*case[:2]) in near ' 'or near & tests:', 'elif near & tests:',
-     "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'elif source(*case[:2]) in near ' 'or near & tests:', 'elif source(*case[:2]) in near:',
-     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if not all(test for ' '*_, test in places[path]):', 'if False:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if not all(test for ' '*_, test in places[path]):', 'if True:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'blinded = paths ' '& tests', 'blinded = set()', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if path in near ' 'or near & where:', 'if near & where:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if path in near ' 'or near & where:', 'if path in near:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutation-shards.py", 'assert user.startswith(users(helper)), f"Add', 'assert True, f"Add',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutation-shards.py", 'for user in (file, *users(file)) if', 'for user in (file,) if',
@@ -3859,9 +3852,47 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", "tree.body." "remove(node)", "pass", "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'if case in ' 'added:', 'if False:', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'elif source(*case[:2]) ' 'in paths:', 'elif False:',
-     "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'elif paths & ' 'tests:', 'elif False:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'elif path in places ' 'and touched(', 'elif False and touched(', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'start < last ' 'and first < end for', 'first <= start and last <= end for', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'git("show", ' 'f"HEAD^1:{path}")', 'git("show", f"HEAD:{path}")', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'elif any(tested(test, name) ' 'for test in where & paths):', 'elif False:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'name.endswith((".py", ".rs")) ' 'or any(', 'any(', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'chosen = ' 'rest[:SAMPLE]', 'chosen = []', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if not any(path in files[i] ' 'for i in chosen):', 'if False:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if not reason), ' 'key=order)', 'if not reason))', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'f"{seed} ' '{json.dumps(cases[i])}"', 'f"{json.dumps(cases[i])}"', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'seed=os.environ.get(' '"GITHUB_RUN_ID", "")', 'seed=""', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'SAMPLE = ' '64', 'SAMPLE = 6', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", '"type", "use", "attribute"',
+     '"type", "attribute"', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", 'WIDE = {"const", ',
+     'WIDE = {', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", 'elif kind.endswith("!") or kind in WIDE',
+     'elif kind in WIDE', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", 'raise ValueError(f"{kind} {name} is gone")',
+     'continue', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", '[around, *new] if len(new) < len(old) else new',
+     'new', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", '*(literal for _, literal in found)',
+     '', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", 'content(start, at), test=test',
+     'content(item.start(), at), test=test', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", 'depth += 1 if mark[0] == "/*" else -1',
+     'depth -= 1', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", 'test = kind == "fn" and',
+     'test = kind == "fn" or', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", 'return [(0, len(new), False)]',
+     'return []', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", 'for one, two in zip(old, new):',
+     'for one, two in zip(old[:1], new[:1]):', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", '"attribute", "mod"}',
+     '"attribute"}', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", 'type|use|extern)\\b|',
+     'type|use|extern)|', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", 'yield Item(("const", "statements"), *place, ast.dump(node))',
+     'yield Item(("const", ast.dump(node)), *place, "")', "check-mutation-shards.py"),
+    ("repo", "scripts/changed_items.py", 'for part in getattr(node, "decorator_list", [])',
+     'for part in []', "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "if: ${{ always() }}", "if: ${{ success() }}",
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "github.event.pull_request.number ||", "github.ref ||",
@@ -3903,10 +3934,16 @@ CASES = [
      'for event in ("workflow_dispatch",):', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'max(runs, ' 'key=lambda run: run["created_at"])', 'runs[0]',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'annotate("error", ' '"Known mistakes"', 'annotate("notice", "Known mistakes"',
+    ("repo", "scripts/check-mutations.py", 'annotate("error", ' '"Known mistakes", str(', 'annotate("notice", "Known mistakes", str(',
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "continue-on-error: true", "continue-on-error: false", "check-mutation-shards.py"),
     ("repo", ".github/workflows/release.yml", "      actions: read\n", "", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/alert.yml", "workflows: [CI, Linux labs]", "workflows: [CI]", "check-workflows.py"),
+    ("repo", ".github/workflows/alert.yml", 'if [ -n "$issue" ]; then', "if false; then", "check-workflows.py"),
+    ("repo", ".github/workflows/alert.yml", "state=open", "state=all", "check-workflows.py"),
+    ("repo", ".github/workflows/alert.yml", ' and .user.login == \\"github-actions[bot]\\"', "", "check-workflows.py"),
+    ("repo", "scripts/check-workflows.py", ' and step["env"] == ALERT_ENV', "", "check-workflows.py"),
+    ("repo", "scripts/check-workflows.py", " or job.keys() - ALERT_JOB", "", "check-workflows.py"),
     ("repo", "scripts/check-mutations.py", 'verify_shards(json.loads(' 'os.environ["MUTATION_JOBS"]), indices)',
      "pass", "check-mutation-shards.py"),
     ("cli", "verifier/sandbox.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
@@ -9013,7 +9050,12 @@ CASES += GRADING
 
 RUNNER = "scripts/check-mutations.py"
 # The rest of the check itself. If one of these is broken, no selection can be trusted.
-CHECK = {"scripts/check-mutation-shards.py", ".github/workflows/ci.yml"}
+CHECK = {"scripts/check-mutation-shards.py", "scripts/changed_items.py", ".github/workflows/ci.yml"}
+changed = runpy.run_path(str(Path(__file__).with_name("changed_items.py")))["changed"]
+# What a pull request replays at random, beyond what belongs to its change.
+SAMPLE = 64
+# One test or, with a pattern as its name, all of them.
+DECLARED = r"#\[test\]\s*(?:#\[.*\]\s*)*fn\s+({})\s*\("
 
 
 def source(crate, filename):
@@ -9025,7 +9067,7 @@ def test_files(root, cases):
     units = defaultdict(set)
     for crate in {c for c, *_, t in cases if not t.endswith((".py", ".rs"))}:
         for path in (root / f"crates/bench-{crate}/src").rglob("*.rs"):
-            for name in re.findall(r"#\[test\]\s*(?:#\[.*\]\s*)*fn\s+(\w+)\s*\(", path.read_text()):
+            for name in re.findall(DECLARED.format(r"\w+"), path.read_text()):
                 units[crate, name].add(str(path.relative_to(root)))
     files = []
     for crate, _, _, _, name in cases:
@@ -9160,33 +9202,65 @@ def neighbors(root, paths, cases, files):
     return found, far
 
 
-# What a pull request replays. An entry that only a changed test helper or a
-# file nearby can reach is left to the full list on main.
-REPLAYED = {"entry", "source", "test", "sample"}
+def connections(root, paths, cases, files, added, before):
+    """Tell for each entry why it belongs to the change, and name the test files that the change can blind.
 
-
-def connections(root, paths, cases, files, added=()):
-    """Tell for each entry how the change can reach it, and whether a file is far from every entry."""
+    An entry belongs to it if it is new, or if its place or its test is in a changed item. A test file
+    can be blinded from further away: by a helper that it uses, or by a file nearby that no entry names.
+    Also tell whether such a file is far from every entry."""
     near, far = neighbors(root, paths, cases, files)
-    users = tuple(user for path in paths for user in test_users(path))
+    tests = set().union(*files)
+    named = tests.union(source(*case[:2]) for case in cases)
+    blinded = paths & tests
+    texts, places = {}, {}
+    for path in paths:
+        users = test_users(path)
+        if users or path in named:
+            texts[path] = (root / path).read_text() if (root / path).is_file() else ""
+            places[path] = changed(path, before(path), texts[path])
+            # Only a test itself is certain to help no other one.
+            if not all(test for *_, test in places[path]):
+                blinded |= {test for test in tests if test.startswith(users)}
+
+    def touched(path, start, end):
+        return any(start < last and first < end for first, last, _ in places[path])
+
+    def tested(path, name):
+        return name.endswith((".py", ".rs")) or any(
+            touched(path, *found.span()) for found in re.finditer(DECLARED.format(name), texts[path]))
+
     why = []
-    for case, tests in zip(cases, files, strict=True):
+    for case, where in zip(cases, files, strict=True):
+        path, old, name = source(*case[:2]), case[2], case[4]
+        reason = None
         if case in added:
-            why.append("entry")
-        elif source(*case[:2]) in paths:
-            why.append("source")
-        elif paths & tests:
-            why.append("test")
-        elif any(p.startswith(users) for p in tests):
-            why.append("helper")
-        elif source(*case[:2]) in near or near & tests:
-            why.append("nearby")
-        else:
-            why.append(None)
-    return why, far
+            reason = "entry"
+        elif path in places and touched(path, place := texts[path].index(old), place + len(old)):
+            reason = "source"
+        elif any(tested(test, name) for test in where & paths):
+            reason = "test"
+        if path in near or near & where:
+            blinded |= where
+        why.append(reason)
+    return why, blinded, far
 
 
-def affected(root, cases, files, report):
+def drawn(cases, files, why, blinded, seed):
+    """Choose from the rest at random, with at least one entry for each test file that the change can blind.
+
+    The order depends on nothing but the seed and the entries, so every job finds the same."""
+    def order(i):
+        return hashlib.sha256(f"{seed} {json.dumps(cases[i])}".encode()).digest()
+
+    rest = sorted((i for i, reason in enumerate(why) if not reason), key=order)
+    chosen = rest[:SAMPLE]
+    for path in sorted(blinded):
+        if not any(path in files[i] for i in chosen):
+            chosen += [i for i in rest if path in files[i]][:1]
+    return chosen
+
+
+def affected(root, cases, files, seed, report):
     """Compare the tested merge to its actual first parent, never to a moving branch.
 
     Leave the full list to main unless this change can break the check itself."""
@@ -9194,16 +9268,22 @@ def affected(root, cases, files, report):
         return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.PIPE,
                                        timeout=15).decode()
 
+    def before(path):
+        try:
+            return git("show", f"HEAD^1:{path}")
+        except subprocess.CalledProcessError:
+            return None
+
     all_indices = list(range(len(cases)))
     try:
         git("rev-parse", "--verify", "HEAD^2")
-        changed = git("diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD", "--")
-        paths = set(changed.split("\0")) - {""}
+        listed = git("diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD", "--")
+        paths = set(listed.split("\0")) - {""}
         added = set()
         moved = False
         if RUNNER in paths:
-            old, previous, before = catalog(git("show", f"HEAD^1:{RUNNER}"))
-            new, current, after = catalog((root / RUNNER).read_text())
+            old, previous, users = catalog(before(RUNNER))
+            new, current, now = catalog((root / RUNNER).read_text())
             # Show the previous check even if a workflow change forces a full run.
             if report:
                 for case, count in (previous - current).items():
@@ -9211,31 +9291,35 @@ def affected(root, cases, files, report):
             if old != new or current != Counter(cases):
                 return all_indices, "mutation runner changed"
             added = (current - previous).keys()
-            moved = before != after
+            moved = users != now
+            # The rest of this file is the same.
+            paths.remove(RUNNER)
         if not CHECK.isdisjoint(paths):
             return all_indices, "check of the mutation runner changed"
         if not all(files):
             return all_indices, "could not locate every test"
-        why, far = connections(root, paths, cases, files, added)
+        why, blinded, far = connections(root, paths, cases, files, added, before)
     except (OSError, subprocess.SubprocessError, ValueError, SyntaxError, TypeError, RecursionError):
         return all_indices, "merge base or selection unavailable"
 
-    if far or moved or "helper" in why or any(map(shared, paths)):
+    if far or moved or any(map(shared, paths)):
         for i in sampled(files):
-            why[i] = why[i] if why[i] in REPLAYED else "sample"
-    indices = [i for i, reason in enumerate(why) if reason in REPLAYED]
+            why[i] = why[i] or "everywhere"
+    for i in drawn(cases, files, why, blinded, seed):
+        why[i] = "random"
+    indices = [i for i, reason in enumerate(why) if reason]
     count = Counter(why)
     return indices, (f"{count['entry']} new or changed entries, {count['source']} source, {count['test']} test, "
-                     f"{count['sample']} sample; {len(cases) - len(indices)} left to the full list on main, "
-                     f"including {count['helper']} for a changed test helper and {count['nearby']} nearby")
+                     f"{count['everywhere']} for a change that can reach everything, {count['random']} at random "
+                     f"with seed {seed}; {count[None]} left to the full list on main")
 
 
-def selection(event, validate, root=ROOT, cases=CASES, *, report=False):
+def selection(event, validate, root=ROOT, cases=CASES, *, seed="", report=False):
     files = test_files(root, cases)
     if validate:
         check_catalog(root, cases, files)
     if event == "pull_request":
-        return affected(root, cases, files, report)
+        return affected(root, cases, files, seed, report)
     return list(range(len(cases))), "full run"
 
 
@@ -9292,8 +9376,7 @@ def command(crate, *tests):
 
 
 def environment(work):
-    # Copies stay small without debug information. A test that fails can
-    # leave files behind, so its temporary folder is deleted with the copy.
+    # Copies stay small without debug information.
     return {**os.environ, "CARGO_TARGET_DIR": str(work / "target"), "CARGO_PROFILE_DEV_DEBUG": "0",
             "TMPDIR": str(work / "tmp")}
 
@@ -9316,12 +9399,16 @@ def check_compiled(cases, work=ROOT, env=None):
 
 
 def run(work, crate, *tests, limit=REPLAY):
-    return subprocess.run(
-        command(crate, *tests), cwd=work, env=environment(work),
-        # Children of a test inherit stderr and can write into the middle of a
-        # line. Libtest reports on stdout, so keep the two apart.
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=limit,
-    )
+    # Tests wait for the disk most of the time, so their files are in memory where that is possible.
+    # One that fails leaves files behind, so each run has a folder of its own.
+    folder = "/dev/shm" if os.access("/dev/shm", os.W_OK) else work / "tmp"
+    with tempfile.TemporaryDirectory(dir=folder, ignore_cleanup_errors=True) as scratch:
+        return subprocess.run(
+            command(crate, *tests), cwd=work, env={**environment(work), "TMPDIR": scratch},
+            # Children of a test inherit stderr and can write into the middle of a
+            # line. Libtest reports on stdout, so keep the two apart.
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=limit,
+        )
 
 
 def prepare(base, assigned):
@@ -9364,6 +9451,7 @@ def caught_failure(result, test):
 
 
 def replay(work, cases, indices):
+    """Return what was caught. Show what was not and go on, so that one run names every mistake that escapes."""
     caught = []
     # Group each worker's own entries by crate and file. Switching back to
     # the CLI after a core mutation makes Cargo rebuild its core dependency.
@@ -9377,11 +9465,16 @@ def replay(work, cases, indices):
             raise RuntimeError(f"Update mutation target in {filename}: {old}")
         try:
             path.write_text(original.replace(old, new))
-            result = run(work, crate, test)
-            if not caught_failure(result, test):
-                raise RuntimeError(f"Mutation escaped {test}: {old}\n{result.stdout}\n{result.stderr}")
-            print(f"{test} caught the regression in {filename}", flush=True)
-            caught.append(i)
+            try:
+                result = run(work, crate, test)
+            except subprocess.TimeoutExpired as error:
+                result = subprocess.CompletedProcess(error.cmd, 0, f"Stopped after {REPLAY} seconds", "")
+            if caught_failure(result, test):
+                print(f"{test} caught the regression in {filename}", flush=True)
+                caught.append(i)
+            else:
+                print(f"{result.stdout}\n{result.stderr}", flush=True)
+                annotate("error", "Known mistakes", f"Mutation escaped {test}: {old}")
         finally:
             path.write_text(original)
     return caught
@@ -9442,7 +9535,9 @@ def main():
         return
 
     if args.matrix or args.verify_shards or args.shard:
-        indices, why = selection(os.environ.get("GITHUB_EVENT_NAME"), args.matrix, report=args.verify_shards)
+        # A rerun has the same number, so it repeats the same selection.
+        indices, why = selection(os.environ.get("GITHUB_EVENT_NAME"), args.matrix,
+                                 seed=os.environ.get("GITHUB_RUN_ID", ""), report=args.verify_shards)
         print(f"Selected {len(indices)} of {len(cases)} known mistakes ({why})", flush=True)
     else:
         indices = list(range(len(cases)))

@@ -2,7 +2,7 @@
 //! steps derive the same subject from the files of today, so a suite never
 //! covers something that nobody tried.
 use super::super::packages::{Held, carried};
-use super::{Stop, examine, open, pin, stop};
+use super::{Stop, examine, open, pin, recapture, stop};
 use crate::{
     admission,
     permission::{self, Allowed, Ask, Operation, Refused, Subject},
@@ -129,12 +129,13 @@ fn derive(
     let authored = saved.authored.select(&selection.positions);
     let authored = authored.ok_or(Stop::Stage(stages::Error::Unknown))?;
     let pin = pin(&authored, &source.record).map_err(|why| stop(vec![Fault::file(why)]))?;
+    let project = recapture(&source)?;
     // Another tool also leads to another private copy of the packages. So it
     // is named first.
     let (_, installed) = rust::library(&toolchain, "any")?;
     place(installed).verify(&source.record.tools)?;
-    let examined = examine(state, held, &source, &authored, &pin);
-    let (project, parts) = examined.map_err(|stop| match stop {
+    let examined = examine(state, held, &source, &project, &authored, &pin);
+    let parts = examined.map_err(|stop| match stop {
         // The whole file was fine when it was saved.
         Stop::Faults(faults) if faults[0].why == Refusal::Config("probe marker") => Stop::Together,
         other => other,

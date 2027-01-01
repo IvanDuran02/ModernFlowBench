@@ -118,24 +118,29 @@ fn open(state: &Path, environment: &str) -> Result<Source, Stop> {
     })
 }
 
-/// Read the project again and compare the cases with it.
+/// Read the project again. It has to be the one that was discovered.
+fn recapture(source: &Source) -> Result<Snapshot, Stop> {
+    let project = source.inventory.recapture();
+    project.map_err(|problem| Stop::Source(problem.0))
+}
+
+/// Compare the cases with the project and its registry packages.
 fn examine(
     state: &Path,
     held: &mut Held,
     source: &Source,
+    project: &Snapshot,
     authored: &Authored,
     pin: &Verification,
-) -> Result<(Snapshot, Preparation), Stop> {
-    let project = source.inventory.recapture();
-    let project = project.map_err(|problem| Stop::Source(problem.0))?;
+) -> Result<Preparation, Stop> {
     let archives = held.archives(state, &source.record, &project.tree);
     let archives =
         archives.map_err(|problem| Stop::Packages(problem, source.inventory.id.clone()))?;
-    let parts = prepare::preparation(source.record.clone(), None, archives, &project);
+    let parts = prepare::preparation(source.record.clone(), None, archives, project);
     let parts = parts.map_err(|_| Stop::Ungradable)?;
     let found = authored.examine(project.tree.clone(), parts.clone(), pin);
     found.map_err(stop)?;
-    Ok((project, parts))
+    Ok(parts)
 }
 
 /// Check the file against the prepared project and save it.
@@ -148,7 +153,15 @@ pub fn build(state: &Path, selection: &Selection) -> Result<Vec<Candidate>, Stop
         faults.extend_from_slice(authored.faults());
         stop(faults)
     })?;
-    examine(state, &mut Held::default(), &source, &authored, &pin)?;
+    let project = recapture(&source)?;
+    examine(
+        state,
+        &mut Held::default(),
+        &source,
+        &project,
+        &authored,
+        &pin,
+    )?;
     let save = || stages::save_cases(state, &selection.environment, &authored);
     let set = stages::patient(save)?;
     let saved = |(position, task): (usize, &str)| Candidate {

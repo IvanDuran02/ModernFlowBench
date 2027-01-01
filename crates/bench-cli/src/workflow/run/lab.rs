@@ -12,8 +12,10 @@ use std::env::var;
 
 const SOLVED: &str = "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    (n - n / 10) * 7\n}\n";
 
+/// Agents start at the top of the project, also if its library lies deeper.
 fn command() -> String {
-    format!("cat > src/lib.rs <<'END'\n{SOLVED}END")
+    let library = var("BENCH_TEST_LIBRARY").unwrap();
+    format!("cat > {library} <<'END'\n{SOLVED}END")
 }
 
 /// Lets each agent solve its task with one command.

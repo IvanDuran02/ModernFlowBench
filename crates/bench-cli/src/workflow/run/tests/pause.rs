@@ -101,6 +101,39 @@ fn nobody_has_to_sit_out_a_known_pause() {
     assert_eq!(bench.waits.get(), 1);
 }
 
+/// A reason to end at once comes first, also if the record knows a pause.
+#[test]
+fn lost_answers_end_the_command_without_a_known_pause() {
+    let Some(bench) = paused(60_000) else { return };
+    let file = bench.state().join(LEDGER).join("runner.sqlite3");
+    let open = move || rusqlite::Connection::open(&file).unwrap();
+    let account: (String, String) = open()
+        .query_row("SELECT account_pool, boot_id FROM pause", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    let mut visit = patient(&bench, Visit::alone());
+    visit.model.reply = Box::new(move |n| {
+        let (pool, boot) = &account;
+        let row = rusqlite::params![pool, boot_ms() + 2 * HOUR_MS, boot];
+        if n == 2 {
+            open()
+                .execute("INSERT INTO pause VALUES(?,?,?)", row)
+                .unwrap();
+        }
+        (Simulated::Lost { units: 1 }, String::new())
+    });
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!((shown.halt, visit.model.calls), (Some(Halt::Lost), 2));
+    // Only the pause from before these two attempts.
+    let mut events = expected(&[]);
+    events.truncate(4);
+    events.extend(turn(3));
+    events.insert(5, "lost".into());
+    events.extend(turn(4));
+    assert_eq!(visit.events(), events);
+}
+
 /// Each agent is done before the provider answers its only request.
 #[test]
 fn a_pause_after_the_last_place_ends_nothing() {

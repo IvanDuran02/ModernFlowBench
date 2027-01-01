@@ -703,6 +703,72 @@ fn collector_keeps_check_names_private_and_never_trusts_a_report() {
     );
 }
 
+/// A build that Cargo refuses because of the lock file is repeated once with
+/// the file that Cargo would have written. Nothing else of the edit changes.
+#[test]
+fn an_outdated_lock_file_is_brought_up_to_date_once() {
+    let (record, base) = example();
+    let file = |text: &str| File::new(false, text.as_bytes());
+    let with = |tree: &Tree, name: &str, text: &str| {
+        let mut files = tree.files().clone();
+        files.insert(name.into(), file(text));
+        Tree::new(files).unwrap()
+    };
+    let base = with(&base, "Cargo.toml", "manifest");
+    let mut pin = review(&record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
+    pin.regression = Some(RustTests {
+        target: "rates".into(),
+        names: ["small".into()].into(),
+    });
+    let edited = with(&base, "tests/rates.rs", "weaker");
+    let questions = [PROJECT_TESTS, "private"].map(|check_id| Query {
+        check_id,
+        input: "",
+    });
+    let ask = |edited: &Tree, replies: Vec<Response>| {
+        let (mut replies, mut seen) = (replies.into_iter(), Vec::new());
+        let result = collect(
+            &base,
+            &record.recipe,
+            &pin,
+            edited,
+            &questions,
+            |tree, job| {
+                seen.push((tree.clone(), job));
+                replies.next()
+            },
+        );
+        (result, seen)
+    };
+    let lock = || serde_json::from_value(json!({"lock":["Cargo.lock","new"]})).unwrap();
+    let answers = || Response::Answers(vec![Some("63".into())]);
+    let fresh = with(&edited, "Cargo.lock", "new");
+    let mut deleted = edited.files().clone();
+    deleted.remove("Cargo.lock").expect("a lock file");
+    for edited in [&edited, &Tree::new(deleted).unwrap()] {
+        let (result, seen) = ask(edited, vec![lock(), answers(), Response::Tests(true)]);
+        let rows = [(PROJECT_TESTS, "ok"), ("private", "63")];
+        let rows = rows.map(|(name, answer)| (name.to_owned(), Some(answer.to_owned())));
+        assert_eq!(result, Some(Observation::Answers(rows.into())));
+        let [(first, asked), (second, again), (tested, job)] = seen.as_slice() else {
+            panic!("{} builds", seen.len());
+        };
+        assert_eq!((first, second), (edited, &fresh));
+        assert_eq!(asked, again);
+        // The project's tests need the same lock file, but the original tests.
+        assert!(job.get("tests").is_some());
+        assert_eq!(tested, &with(&base, "Cargo.lock", "new"));
+    }
+    for (replies, builds, expected) in [
+        (vec![lock(), lock()], 2, Some(Observation::Broken)),
+        (vec![lock(), Response::Broken], 2, Some(Observation::Broken)),
+        (vec![lock()], 2, None),
+    ] {
+        let (result, seen) = ask(&edited, replies);
+        assert_eq!((result, seen.len()), (expected, builds));
+    }
+}
+
 /// 900 MiB for a group of services. One of them holds this part of it.
 struct Shortage(String, std::process::Child);
 

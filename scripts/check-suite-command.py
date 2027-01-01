@@ -435,8 +435,10 @@ with tempfile.TemporaryDirectory() as folder:
         message = call(*given, step=step, reason="invalid_artifact")["message"]
         assert "no plan or no run with this ID" in message, message
         for wrong in [[], given[:1], [*given, *given], ["--plan", "run_" + "c" * 32], ["--run", "plan_" + "c" * 32], [given[0], given[1][:-1]],
-                      [given[0], given[1].upper()], ["--yes", *given]]:
+                      [given[0], given[1].upper()], ["--yes", *given], [*given, "--places", "1"], ["--stop-after", "1"], [*given, "--stop-after"],
+                      [*given, "--stop-after", "0"], [*given, "--stop-after", "one"], [*given, "--stop-after", "1", "--stop-after", "6"]]:
             call(*wrong, step=step, reason="usage")
+        call("--stop-after", "1", *given, step=step, reason="invalid_artifact")
         for flag in ["--config", "--out", "--max-workers", "--max-spend-usd-micros", "--close"]:
             call(*given, flag, "1", step=step, reason="unsupported")
     other = ["--environment", prepare(8, toolchain=list(b"/nowhere")), *use[2:]]

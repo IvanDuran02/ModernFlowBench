@@ -284,6 +284,12 @@ fn a_report_shows_what_went_wrong_on_the_way() {
     let shown = bench.go(How::First, &mut visit).unwrap();
     assert_eq!(shown.halt, Some(Halt::Cancelled));
     assert_eq!(places(shown.progress).0, troubled + 1);
+    // One answer and a lost one. The others never left or were refused.
+    let calls = visit.log.iter().rev().find_map(|step| match step {
+        Event::Ended { calls, .. } => *calls,
+        _ => None,
+    });
+    assert_eq!(calls, Some(2));
 
     // An update, and then another model in the last place of `bare`.
     bench.agents.change("7.0.0-ann");

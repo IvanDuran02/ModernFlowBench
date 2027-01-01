@@ -38,17 +38,31 @@ fn one_lost_answer_costs_only_its_own_place() {
 
 #[test]
 fn a_second_lost_answer_in_a_row_stops_the_run_in_every_arm() {
-    for (place, answers) in [(2, &[1, 2]), (3, &[2, 3]), (5, &[4, 5])] {
+    for (place, answers, last) in [
+        (2, &[1, 2], Some(2)),
+        (3, &[2, 3], None),
+        (5, &[4, 5], None),
+    ] {
         let Some(bench) = Bench::new() else { return };
         let mut visit = without(answers);
+        visit.stop_after = last;
         let shown = bench.go(How::First, &mut visit).unwrap();
         assert_eq!((shown.halt, shown.code), (Some(Halt::Lost), None));
         assert_eq!(places(shown.progress), (place, place));
         assert_eq!(visit.events(), until(place, &[place - 1]));
         assert_eq!(visit.model.calls, place);
 
-        // The next command goes on without a question and counts anew, so its
-        // first lost answer does not stop it.
+        // The reason is not that this command ends here. The same one again does.
+        if last.is_some() {
+            let mut visit = Visit::alone();
+            visit.stop_after = last;
+            let shown = bench.go(How::Again, &mut visit).unwrap();
+            assert_eq!(shown.halt, Some(Halt::Enough));
+            assert!(visit.log.is_empty() && visit.model.connected == 0);
+        }
+
+        // The next command needs no other yes for the same places and counts
+        // anew, so its first lost answer does not stop it.
         let mut visit = without(&[1]);
         let shown = bench.go(How::Again, &mut visit).unwrap();
         assert_eq!((shown.halt, shown.code), (None, Some(3)));
@@ -56,7 +70,8 @@ fn a_second_lost_answer_in_a_row_stops_the_run_in_every_arm() {
         assert_eq!((places(shown.progress), calls), ((6, 6), 6 - place));
         let next = format!("launch {}/6", place + 1);
         let events = visit.events();
-        assert!(events.contains(&next) && visit.asked.is_empty());
+        assert!(events.contains(&next));
+        assert_eq!(visit.asked.len(), usize::from(last.is_some()));
         assert_eq!(events.contains(&"lost".to_owned()), place < 5);
     }
 }

@@ -59,6 +59,21 @@ fn a_known_pause_ends_before_the_last_look_at_the_memory() {
     assert_eq!(visit.events(), expected(&["RamBytes"]));
 }
 
+/// The second place still gets its grade, and that needs no question, no key and
+/// no wait.
+#[test]
+fn nobody_waits_for_a_place_that_is_not_used() {
+    let Some(bench) = paused(2 * HOUR_MS) else {
+        return;
+    };
+    let mut visit = Visit::alone();
+    visit.stop_after = Some(1);
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (Some(Halt::Enough), None));
+    assert_eq!((places(shown.progress), visit.model.connected), ((2, 2), 0));
+    assert_eq!(visit.events(), ["controls", "checked", "graded 2"]);
+}
+
 #[test]
 fn a_known_pause_of_hours_makes_the_controls_old() {
     let Some(bench) = paused(2 * HOUR_MS) else {

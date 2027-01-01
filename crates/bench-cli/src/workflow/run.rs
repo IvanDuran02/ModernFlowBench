@@ -24,7 +24,7 @@ use crate::{
     stages,
     supervisor::{Error as Short, Lack, Limits, Pool},
     trial::{
-        self, Receipt, Runner, Visible, Wait,
+        self, Receipt, Runner, Turn, Visible, Wait,
         grading::{Barred, Grades, Progress},
         harness::Installed,
         plan_id,
@@ -130,6 +130,8 @@ pub enum Stop {
 pub enum Halt {
     /// It was open before this command.
     Open,
+    /// The next place is behind the last one that this command may use.
+    Enough,
     Busy,
     Cancelled,
     /// The provider does not go on for now.
@@ -204,6 +206,12 @@ pub enum Event {
     Paid,
     /// The last answer to this agent did not arrive, and the next one starts.
     Lost,
+    /// An agent has ended, and its grade comes next. The calls are those that
+    /// the provider worked on, or may have. `None` is not known.
+    Ended {
+        seconds: Option<u64>,
+        calls: Option<usize>,
+    },
     /// How much of the allowance is used.
     Used(Vec<String>),
 }
@@ -231,6 +239,9 @@ pub struct Hands<'a> {
     pub provider: &'a mut dyn Provider,
     pub cancel: &'a AtomicBool,
     pub tell: &'a mut dyn FnMut(Event),
+    /// The last place of the plan, counted from 1, that this command may use.
+    /// Repeated after any end, the same command still uses none behind it.
+    pub stop_after: Option<usize>,
 }
 
 impl From<suite::Stop> for Stop {
@@ -441,8 +452,8 @@ impl Job {
     /// The text covers every name of this computer that the sandbox cannot
     /// hide. The plan covers the program, its settings, the files and the
     /// limits.
-    fn subject(self, id: &Namespace, notes: &[String]) -> Subject<Self> {
-        let screen = screen::screen(id, &self, notes);
+    fn subject(self, id: &Namespace, notes: &[String], last: Option<usize>) -> Subject<Self> {
+        let screen = screen::screen(id, &self, notes, last);
         let digest = digest(&json!(["run-1", self.plan.draft().digest(), screen]));
         Subject {
             digest: digest.try_into().expect("sha256"),
@@ -585,9 +596,15 @@ fn over(plan: &Locked, barred: &Barred) -> Option<Halt> {
     })
 }
 
-/// What is known about a run without going on with it, and why nothing more
-/// starts for an open one.
-fn status(run_id: String, dir: &Path, plan: &Locked) -> (Shown, Option<Halt>) {
+/// Whether the place that is due is behind the last one of this command.
+fn enough(due: Option<usize>, last: Option<usize>) -> Option<Halt> {
+    let behind = due.zip(last).is_some_and(|(due, last)| due > last);
+    behind.then_some(Halt::Enough)
+}
+
+/// What is known about a run without going on with it, and why this command
+/// starts nothing more for an open one.
+fn status(run_id: String, dir: &Path, plan: &Locked, last: Option<usize>) -> (Shown, Option<Halt>) {
     let read = || {
         let Some(grades) = Grades::open_existing(dir, plan)? else {
             // This journal is older than the first launch.
@@ -597,15 +614,21 @@ fn status(run_id: String, dir: &Path, plan: &Locked) -> (Shown, Option<Halt>) {
             };
         };
         let progress = grades.progress()?;
-        let left = progress.graded < progress.launched || !grades.disturbed()?.is_empty();
+        let pending = progress.graded < progress.launched;
+        let left = pending || !grades.disturbed()?.is_empty();
         if grades.sealed()? {
             let code = crate::report::finished(&grades)?;
             return Ok((progress, Some(code), None, false));
         }
         // Until then `resume` still has something to do. The last place can
         // be used and still have a second attempt.
-        let done = !left && grades.due()?;
-        Ok((progress, None, over(plan, &grades.barred()?), done))
+        let due = grades.due()?;
+        let done = !left && due.is_some();
+        Ok(match over(plan, &grades.barred()?) {
+            Some(halt) => (progress, None, Some(halt), done),
+            // Results are graded again only after the last place of the plan.
+            None => (progress, None, enough(due, last), !pending),
+        })
     };
     let places = plan.schedule().len();
     let mut over = None;
@@ -647,6 +670,7 @@ fn run_with(
         provider,
         cancel,
         tell,
+        stop_after,
     } = hands;
     let run_id = format!("run_{}", &**id);
     let dir = state.join(RUNS).join(&run_id);
@@ -654,10 +678,12 @@ fn run_with(
         return Err(Stop::Unknown);
     }
     let (plan, _) = stages::launch(state, &format!("plan_{}", &**id))?;
+    // Whoever allows the last place as well allows the whole plan.
+    let last = stop_after.filter(|last| *last < plan.schedule().len());
     let mut over = None;
     if !missing(&dir) {
         let shown;
-        (shown, over) = status(run_id.clone(), &dir, &plan);
+        (shown, over) = status(run_id.clone(), &dir, &plan, last);
         if how == How::First || shown.halt != Some(Halt::Open) {
             return Ok(shown);
         }
@@ -676,7 +702,7 @@ fn run_with(
     let derive = || {
         let job = Job::read(machine, state, id)?;
         let notes = provider.notes(&job.agent.subscription);
-        Ok(job.subject(id, &notes.ok_or(Stop::Unreachable)?))
+        Ok(job.subject(id, &notes.ok_or(Stop::Unreachable)?, last))
     };
     // Then nothing more is sent. What has ended still gets its grade, and
     // nobody is asked for that.
@@ -753,6 +779,7 @@ fn run_with(
         provider,
         cancel,
         tell,
+        last,
         controls: None,
         idle_ms: 0,
         failed: 0,
@@ -760,7 +787,7 @@ fn run_with(
     };
     let halt = course.all().err();
     course.show_used(true);
-    let (mut shown, _) = status(run_id, &dir, &job.plan);
+    let (mut shown, _) = status(run_id, &dir, &job.plan, last);
     if shown.code.is_none() {
         shown.halt = halt.or(shown.halt);
     }
@@ -777,6 +804,8 @@ struct Course<'a> {
     provider: &'a mut dyn Provider,
     cancel: &'a AtomicBool,
     tell: &'a mut dyn FnMut(Event),
+    /// The last place that this command may use, if it is not that of the plan.
+    last: Option<usize>,
     controls: Option<Controls>,
     /// Waited since the last recheck.
     idle_ms: i64,
@@ -797,7 +826,8 @@ impl<'a> Course<'a> {
         // This settles an attempt that a crash left open.
         let runner = self.runner()?;
         let terms = runner.subscription(principal())?;
-        let left = runner.turn()?.is_some();
+        let turn = runner.turn()?;
+        let left = turn.is_some() && self.enough(turn.as_ref()).is_none();
         drop(runner);
         let grades = turns(|| Grades::open(self.dir, &self.job.plan))?;
         self.barred = grades.barred()?;
@@ -999,9 +1029,11 @@ impl<'a> Course<'a> {
             return Ok(());
         };
         // After the last place there is nothing to wait for.
-        if !turns(|| Grades::open(self.dir, &self.job.plan))?.due()? {
+        let grades = turns(|| Grades::open(self.dir, &self.job.plan))?;
+        if grades.due()?.is_none() {
             return Ok(());
         }
+        drop(grades);
         (self.tell)(Event::Wait(Wait::Pause(until)));
         while self.machine.now() < until {
             self.calm()?;
@@ -1129,6 +1161,11 @@ impl<'a> Course<'a> {
             .or_else(|| self.barred.lost_too_many().then_some(Halt::Lost))
     }
 
+    /// Why this command does not use the next place, if there is one.
+    fn enough(&self, next: Option<&Turn>) -> Option<Halt> {
+        enough(next.map(Turn::position), self.last)
+    }
+
     /// Give the next task to an agent. `false` if every place was used.
     fn launch(&mut self) -> Result<bool, Halt> {
         if let Some(halt) = self.stop() {
@@ -1139,6 +1176,11 @@ impl<'a> Course<'a> {
                 Some(_) => Err(halt),
                 None => Ok(false),
             };
+        }
+        // Nobody waits or looks at anything for a place that is not used.
+        if self.last.is_some() {
+            let turn = self.runner()?.turn()?;
+            self.enough(turn.as_ref()).map_or(Ok(()), Err)?;
         }
         // This can take so long that the looks below would be old.
         self.paused()?;
@@ -1192,7 +1234,7 @@ impl<'a> Course<'a> {
             // The last place says it nowhere else.
             (self.tell)(Event::Paid);
         }
-        let left = place < self.job.plan.schedule().len();
+        let left = place < self.last.unwrap_or(self.job.plan.schedule().len());
         let goes_on = left && self.stop().is_none() && self.calm().is_ok();
         if goes_on && trial.cut_off() == Some(true) {
             (self.tell)(Event::Lost);
@@ -1208,6 +1250,12 @@ impl<'a> Course<'a> {
                 }
             }
             _ => self.failed = 0,
+        }
+        if report.end != End::NotStarted && self.calm().is_ok() {
+            (self.tell)(Event::Ended {
+                seconds: report.duration_ms.map(|ms| ms / 1000),
+                calls: trial.provider().map(|seen| seen.work().count()),
+            });
         }
         Ok(true)
     }

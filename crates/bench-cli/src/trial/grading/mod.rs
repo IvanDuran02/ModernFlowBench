@@ -339,11 +339,17 @@ impl<'p> Grades<'p> {
         })
     }
 
-    /// Whether a run through a subscription can still start an attempt. After a
-    /// limit this can be a second one at a place that is already used.
-    pub fn due(&self) -> Result<bool> {
-        let (cell, _) = journal::provider::next(&self.trials()?)?;
-        Ok(cell < self.plan.schedule().len())
+    /// The place, counted from 1, where a run through a subscription can still
+    /// start an attempt. After a limit this can be a second one at a place that
+    /// is already used. `None` as well until somebody settles an attempt that a
+    /// crash left open.
+    pub fn due(&self) -> Result<Option<usize>> {
+        let db = self.trials()?;
+        if journal::unfinished(&db)?.is_some_and(|row| row.launched) {
+            return Ok(None);
+        }
+        let (cell, _) = journal::provider::next(&db)?;
+        Ok((cell < self.plan.schedule().len()).then_some(cell + 1))
     }
 
     /// A command that stops for lost answers first grades the last attempt. So

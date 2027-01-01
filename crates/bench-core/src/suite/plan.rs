@@ -693,6 +693,12 @@ impl Draft {
     pub fn excluded(&self) -> &[Exclusion] {
         &self.excluded
     }
+    /// Which place a run would begin with. The whole schedule needs a
+    /// confirmed digest.
+    #[must_use]
+    pub fn first(&self) -> Option<&Cell> {
+        self.schedule.first()
+    }
     /// What each arm starts with. A worker that cannot use one of them must
     /// not get this plan.
     pub fn starts(&self) -> impl Iterator<Item = &Start> {
@@ -1094,6 +1100,7 @@ mod subscriptions {
         let propose = |req| fixture.propose(req, &mut Parcel).unwrap();
         let draft = propose(request.clone());
         let digest = draft.digest().to_owned();
+        let first = draft.first().cloned();
         let policy = &draft.review()["policy"];
         assert_eq!(policy["format"], "plan-policy-2");
         assert_eq!(policy["approvals"], json!([]));
@@ -1101,6 +1108,7 @@ mod subscriptions {
         assert_eq!(policy["max_calls"], 6 * draft.schedule.len());
         assert_eq!(policy["config"]["max_spend_usd_micros"], Value::Null);
         let locked = draft.lock(&digest).unwrap();
+        assert_eq!(locked.schedule().first(), first.as_ref());
         let objects = locked.objects();
         let record = fetch(&digest, &mut |id| Some(objects.get(id)?.to_vec())).unwrap();
         assert_eq!(record["schema_version"], SUBSCRIPTION);

@@ -658,11 +658,12 @@ place](#stop-after-a-chosen-place). `--config`, `--out`, `--max-workers`,
    says how long it took.
 6. The agents get their tasks one after another, in the order of the plan. When
    one has ended, the screen says how long it took and how many calls it made,
-   but not whether its work is good. Each finished run is graded before the next one starts, so that a changed tool or
-   a full disk shows early. Before each grade the tools are compared with those
-   of `bench prepare`, and afterwards once more before it is saved. If one is
-   different, nothing is graded or launched, and the command names it. Put the
-   tool back, and `resume` grades the place.
+   but not whether its work is good. Each finished run is graded before the next
+   one starts, so that a changed tool or a full disk shows early. Before each
+   grade the tools are compared with those of `bench prepare`, and afterwards
+   once more before it is saved. If one is different, nothing is graded or
+   launched, and the command names it. Put the tool back, and `resume` grades
+   the place.
 7. After the last run of an agent, some results can be
    [graded again](grading.md#grading-again-after-other-programs), because other
    programs got in the way. The screen only says that it happens. Before each
@@ -690,9 +691,11 @@ for the next place. The run stays open, and `bench report` can show it.
   place after N. A second attempt after a limit of the provider belongs to its
   place, so place N can have one too, and the question counts it.
 - If place N already has its grade, the command asks nothing, needs no key and
-  says so. If only the grade is missing, it makes that one.
+  says so. If an earlier command left an agent without a grade, also at a place
+  after N, that grade comes first. Nothing is sent for it.
+- Two lost answers in a row stop the command earlier, as without the option.
 - Results that other programs got in the way of are graded again only after the
-  last place of the plan.
+  last place of the plan. Until then such a place has no verdict.
 - With N as high as the number of places, or higher, the option changes nothing.
 
 `bench plan` shows which task and which arm come first. The order is random, and

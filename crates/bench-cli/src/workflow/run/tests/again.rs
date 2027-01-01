@@ -18,7 +18,7 @@ const ROUND: [&str; 2] = ["controls", "checked"];
 
 /// Whether other programs get in the way of each of the next grades. One grade
 /// looks at an edit twice.
-fn disturb(bench: &Bench, grades: &[bool]) {
+pub(super) fn disturb(bench: &Bench, grades: &[bool]) {
     let busy = Some(Outside::Processors(40));
     let looks = grades.iter().flat_map(|grade| [busy.filter(|_| *grade); 2]);
     bench.verifier.borrow_mut().outside = looks.collect();

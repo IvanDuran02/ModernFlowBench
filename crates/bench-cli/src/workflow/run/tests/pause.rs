@@ -67,7 +67,7 @@ fn nobody_waits_for_a_place_that_is_not_used() {
         return;
     };
     let mut visit = Visit::alone();
-    visit.stop_after = Some(2);
+    visit.stop_after = Some(1);
     let shown = bench.go(How::Again, &mut visit).unwrap();
     assert_eq!((shown.halt, shown.code), (Some(Halt::Enough), None));
     assert_eq!((places(shown.progress), visit.model.connected), ((2, 2), 0));

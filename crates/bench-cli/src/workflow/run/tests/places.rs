@@ -9,6 +9,9 @@ fn first(last: usize, mut visit: Visit) -> Visit {
 #[test]
 fn nothing_is_sent_for_a_place_behind_the_last_one_of_the_command() {
     let Some(bench) = Bench::new() else { return };
+    // Other programs disturb the first grade. It is made again once the plan has
+    // no place left, and not by a command that ends before that.
+    again::disturb(&bench, &[true]);
     let begin = ["controls", "checked"].map(String::from);
     let mut visit = first(1, Visit::saying(true));
     let shown = bench.go(How::First, &mut visit).unwrap();
@@ -58,5 +61,6 @@ fn nothing_is_sent_for_a_place_behind_the_last_one_of_the_command() {
     let shown = bench.go(How::Again, &mut visit).unwrap();
     assert_eq!((shown.halt, shown.code.is_some()), (None, true));
     assert_eq!((places(shown.progress), visit.model.calls), ((6, 6), 3));
+    assert!(visit.events().contains(&"repeats".into()));
     assert!(!visit.asked[0].contains("only the first"));
 }

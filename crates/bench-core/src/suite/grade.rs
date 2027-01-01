@@ -230,6 +230,7 @@ pub struct Grade {
     changed_manifests: Vec<String>,
     explanation: Option<String>,
     outside: Option<Outside>,
+    refused: Option<u64>,
     record: Value,
     objects: Objects,
 }
@@ -276,6 +277,13 @@ impl Grade {
     #[must_use]
     pub fn outside(&self) -> Option<Outside> {
         self.outside
+    }
+    /// How many processes and threads the verifier allows, if the edit needed
+    /// more. Something is missing because of that, and it counts like anything
+    /// else that is missing. Derived on every replay.
+    #[must_use]
+    pub fn refused(&self) -> Option<u64> {
+        self.refused
     }
 
     #[must_use]
@@ -383,6 +391,7 @@ struct Decision {
     reason: &'static str,
     explanation: Option<String>,
     outside: Option<Outside>,
+    refused: Option<u64>,
     build: Option<bool>,
     regression: &'static str,
     completion: Option<i64>,
@@ -395,6 +404,7 @@ impl Decision {
             reason,
             explanation: None,
             outside: None,
+            refused: None,
             build: None,
             regression: "unknown",
             completion: None,
@@ -448,6 +458,7 @@ fn score(case: &Case, seen: &Observation) -> Result<Decision> {
         reason,
         explanation: None,
         outside: None,
+        refused: None,
         build: Some(true),
         checks,
         completion: Some(case.completion(&failed)?),
@@ -537,6 +548,9 @@ fn observe(
         _ => used_up,
     };
     decision.outside = lost.and_then(|seen| seen.outside).filter(|_| pinned);
+    if pinned {
+        decision.refused = refused(true).map(|one| one.processes);
+    }
     Ok((decision, calls, session.objects, explained))
 }
 
@@ -654,6 +668,7 @@ fn derive(
         outcome["drift"] = json!("mismatch");
     }
     let (explanation, outside) = (decision.explanation, decision.outside);
+    let refused = decision.refused;
     let mut checks = decision.checks;
     for check in &mut checks {
         check["evidence_digest"] = json!(evidence);
@@ -695,6 +710,7 @@ fn derive(
         changed_manifests: changed_manifests(plan, trial),
         explanation,
         outside,
+        refused,
     })
 }
 

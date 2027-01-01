@@ -264,6 +264,10 @@ impl Driver for Probe<'_> {
             }
             "no_output" => answers.iter_mut().for_each(|row| row.1 = None),
             "silent_edit" if n % 2 == 1 => answers[0].1 = None,
+            "greedy_edit" if n % 2 == 1 => {
+                answers[0].1 = None;
+                return Observation::Answers(answers).refused(1024);
+            }
             "dead_controls" if queries.first().is_some_and(|q| q.check_id == "over") => {
                 return Observation::Lost;
             }
@@ -606,12 +610,16 @@ fn only_a_healthy_baseline_can_blame_silence_on_the_edit() {
     let trial = run
         .record(&plan, report(&plan), Some(&novel_edit(&plan)))
         .unwrap();
-    fault.set("silent_edit");
-    count.set(0);
-    let grade = grader.grade(&trial).unwrap().unwrap();
-    assert_eq!(count.get(), 4);
-    assert_eq!(grade.record()["outcome"]["status"], "fail");
-    reopened(&plan, &run, &trial, &grade);
+    for bad in ["silent_edit", "greedy_edit"] {
+        fault.set(bad);
+        count.set(0);
+        let grade = grader.grade(&trial).unwrap().unwrap();
+        assert_eq!(count.get(), 4);
+        assert_eq!(grade.record()["outcome"]["status"], "fail");
+        // A scripted driver keeps its format, so a replay knows no reason.
+        assert_eq!((grade.explanation(), grade.refused()), (None, None));
+        reopened(&plan, &run, &trial, &grade);
+    }
 }
 
 #[test]
@@ -1134,6 +1142,7 @@ mod project {
             .unwrap();
             assert_eq!(copy.explanation(), grade.explanation());
             assert_eq!(copy.outside(), grade.outside());
+            assert_eq!(copy.refused(), grade.refused());
             grade
         };
         let ghost = &Observation::Unresolved("ghost-2_x".into());
@@ -1266,6 +1275,8 @@ mod project {
                 _ => None,
             };
             assert_eq!(grade.outside(), outside, "{seen:?} {base:?}");
+            let short = seen.iter().any(|seen| [rows, refused].contains(seen));
+            assert_eq!(grade.refused(), short.then_some(1024), "{seen:?} {base:?}");
             let found = grade.explanation();
             assert_eq!(found.is_some(), says.is_some(), "{seen:?} {base:?}");
             assert!(

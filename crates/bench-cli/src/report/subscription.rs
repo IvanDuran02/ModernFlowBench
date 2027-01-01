@@ -1,6 +1,6 @@
 //! What only a run through a subscription has: the names behind its plan,
 //! second attempts, calls, tokens and the time spent waiting.
-use super::{Place, Result, Time};
+use super::{Place, Result, Time, limits::Sizes};
 use crate::{preset::Preset, remote::quota_unit, trial::harness::approved_version};
 use modernflowbench_core::suite::{
     CallOutcome, CellRecord, End, Id, Locked, Measure, Missing, ProviderCall, ProviderLimit,
@@ -28,6 +28,7 @@ pub(super) struct Agent {
     /// Each attempt gets back so much of its time for waiting. Nothing in a plan
     /// of an earlier version.
     pub provider_wait_seconds: Option<u64>,
+    pub limits: Sizes,
 }
 
 impl Agent {
@@ -45,6 +46,7 @@ impl Agent {
             account: agent.subscription.account.clone(),
             quota_unit: quota_unit(&agent.subscription.destination),
             provider_wait_seconds: route.and_then(|route| route.provider_wait_seconds),
+            limits: Sizes::new(agent),
         }
     }
 }
@@ -264,7 +266,7 @@ impl Usage {
 pub(super) mod tests {
     use super::*;
     use crate::preset::tests::example;
-    use crate::report::Attempt;
+    use crate::report::{Attempt, Reached};
     use modernflowbench_core::suite::{
         Locked, Missing, ObservedControls, Proof, ProviderReport, Quota, Report, Run,
         fixture::{self, Fixture, Parcel},
@@ -299,6 +301,11 @@ pub(super) mod tests {
                 },
             }),
             grading: None,
+            limits: Some(Reached {
+                refused_processes: Some(0),
+                oom_kills: Some(0),
+                verifier_processes: None,
+            }),
             end: End::Collected,
             operations: worked,
             build: None,

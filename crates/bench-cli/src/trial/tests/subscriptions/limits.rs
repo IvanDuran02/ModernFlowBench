@@ -182,6 +182,23 @@ fn a_refused_process_is_recorded_and_decides_nothing() {
     }
 }
 
+/// A memory kill there rules it out. This number says less.
+#[test]
+fn a_refused_process_before_a_limit_keeps_the_repeat() {
+    let plan = fixture::subscription_plan();
+    for refused in [Some(3), None] {
+        let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        STOPPED.set(Some(Box::new(move |stopped, _| {
+            stopped.counts.refused_processes = refused;
+        })));
+        let trial = next(&mut runner, &broker, |_| limited()).unwrap();
+        assert_eq!(trial.report().refused_processes, refused);
+        let limit = trial.provider().unwrap().provider_limit;
+        assert_eq!(limit, Some(ProviderLimit::Allowance));
+    }
+}
+
 #[test]
 fn a_marker_queued_during_a_refused_call_prevents_a_repeat() {
     let plan = fixture::subscription_plan();

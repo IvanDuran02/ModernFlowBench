@@ -882,13 +882,12 @@ fn count(text: &[u8], name: &str) -> Option<u64> {
 }
 
 /// Both files as `tail` shows them, each below its name. The lines above are the
-/// report of Bubblewrap.
+/// report of Bubblewrap. Only the last file can have another name for `max`.
 fn headed(text: &[u8]) -> Counts {
     let text = String::from_utf8_lossy(text);
     let below = |file: &str, name| {
         let (_, rest) = text.split_once(&format!("==> {file} <==\n"))?;
-        let own = rest.split("==> ").next().unwrap_or_default();
-        count(own.as_bytes(), name)
+        count(rest.as_bytes(), name)
     };
     Counts {
         oom_kills: below("memory.events", "oom_kill"),

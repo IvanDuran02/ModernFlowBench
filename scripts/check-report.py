@@ -147,12 +147,33 @@ def elapsed_time(evidence):
                 paused_ms=None if None in paused else sum(paused), pause_reason=evidence[-1]["pause_reason"])
 
 
-def outside(grades, grade):
-    # What other programs used up, from the raw observations of this grade.
+def observed(grades, grade):
+    # The raw observations of this grade that say more than answers.
     source = grade["adjudication_digest"] or grade["checks"][0]["evidence_digest"]
     seen = [get(grades, call["seen_digest"])["seen"] for call in get(grades, source)["calls"] or []]
-    kinds = [what["outside"] for what in seen if isinstance(what, dict) and "outside" in what]
+    return [what for what in seen if isinstance(what, dict)]
+
+
+def outside(seen):
+    # What other programs used up.
+    kinds = [what["outside"] for what in seen if "outside" in what]
     return next(("memory" if kind == "memory" else "processors" for kind in kinds), None)
+
+
+def reached(evidence, seen, reason):
+    # A process that the verifier refused explains no fault of the verifier.
+    most = [what["refused"]["processes"] for what in seen if "refused" in what and reason != "grader"]
+    return dict(refused_processes=evidence["refused_processes"], oom_kills=evidence["oom_kills"],
+                verifier_processes=next(iter(most), None))
+
+
+def limited(rows):
+    # Places, not attempts. A count that nobody could read is not a zero.
+    own = [[a["limits"] for a in row["attempts"]] for row in rows]
+    places = lambda what: sum(any(map(what, attempts)) for attempts in own)
+    return dict(processes=places(lambda a: (a["refused_processes"] or 0) > 0), memory=places(lambda a: (a["oom_kills"] or 0) > 0),
+                verifier_processes=places(lambda a: a["verifier_processes"] is not None),
+                unknown=places(lambda a: None in (a["refused_processes"], a["oom_kills"])))
 
 
 def disturbed(rows):
@@ -213,7 +234,9 @@ def schedule(plan, run, grades, sealed, key, agent=None, back=0):
                                          quota_units=allowance(evidence["calls"]),
                                          summary_calls=summaries(evidence["calls"]), **answers(evidence["calls"]))
                 count, = grades.execute("SELECT count(*) FROM grade WHERE attempt=? AND original IS NULL", (record,)).fetchone()
-                reason = outside(grades, grade)
+                seen = observed(grades, grade)
+                reason = outside(seen)
+                shown["limits"] = reached(evidence, seen, grade["outcome"]["reason"])
                 assert count <= 3 and (reason is None or grade["outcome"]["reason"] == "grader")
                 if sealed and not key:
                     shown["grading"] = dict(grades=count, disturbed_by=reason)
@@ -329,7 +352,7 @@ def expected(plan, run, grades, mode, agent, wait):
     arms = [arm(name, values, select(values, pairs), select(values, shared)) for name, values in zip(names, by_arm)]
     if agent:
         for shown, values in zip(arms, by_arm):
-            shown.update(provider=used(values, back), **disturbed(values))
+            shown.update(provider=used(values, back), limits=limited(values), **disturbed(values))
     for row in rows:
         del row["raw"]
     # The program of these examples is no approved build, and nobody knows how its provider counts.
@@ -338,6 +361,7 @@ def expected(plan, run, grades, mode, agent, wait):
                            model=agent["model"], effort=agent["effort"],
                            context_tokens=agent["context_tokens"], provider=agent["subscription"]["provider"],
                            account=agent["subscription"]["account"], quota_unit=None,
+                           limits={k: agent["limits"][k] for k in ["processes", "memory_mib"]},
                            provider_wait_seconds=wait)) if agent else {}
     seen = states(run)
     changes = None if seen is None else [dict(position=n, during_attempt=bool(during)) for n, during, _ in seen[1:]]
@@ -393,6 +417,20 @@ def check(folder, run, grades, plan, agent=None, wait=None):
     other = sum(row["drift"] == "mismatch" for row in rows)
     line = f'At {other} place{"s"[:other > 1]} the answers name another model'
     assert shown.count(line) == shown.count("name another model") == (other > 0), line
+    # Next to the results, for every arm, as soon as one place of any arm has it.
+    names = [arm["name"] for arm in report["arms"]]
+    arms = {name: [r for r in rows if r["arm"] == name] for name in sorted({r["arm"] for r in rows}, key=lambda n: (*names, n).index(n))}
+    found = {name: limited(own) for name, own in arms.items()} if agent else {}
+    for what, start in dict(processes="Agents reached their limit of {processes} processes and threads",
+                            memory="Agents reached their limit of {memory_mib} MiB of memory",
+                            verifier_processes="Edits needed more than the", unknown="Nobody could read whether the agent reached a limit").items():
+        places = ", ".join(f'{name} at {n[what]} of {len(arms[name])} place{"s"[:len(arms[name]) > 1]}' for name, n in found.items())
+        start = start.format(**agent["limits"]) if agent else start
+        lines = [line for line in re.findall("<p>(.*?)</p>", shown) if line.startswith(start)]
+        assert len(lines) == any(n[what] for n in found.values()), (what, lines)
+        assert not lines or f": {places}." in lines[0] and shown.index(lines[0]) < shown.index("<p>The difference ("), (places, lines)
+    uneven = len({tuple(n[k] for k in ["processes", "memory", "verifier_processes"]) for n in found.values()}) > 1
+    assert shown.count("The arms did not reach these limits equally often") == uneven
     suite = ElementTree.parse(folder / "junit.xml").getroot()
     assert len(suite) == int(suite.get("tests")) == len(rows)
     assert int(suite.get("errors")) == sum(r["status"] not in ("pass", "fail") for r in rows)
@@ -425,7 +463,10 @@ def check(folder, run, grades, plan, agent=None, wait=None):
                        lambda p: p["attempts"][0]["provider"].pop("summary_calls"),
                        lambda p: p["attempts"][0]["provider"].pop("returned_ms"),
                        lambda p: p["attempts"][0]["provider"].pop("excused_timeout"),
-                       lambda p: p["attempts"][0]["provider"].pop("unanswered")]:
+                       lambda p: p["attempts"][0]["provider"].pop("unanswered"),
+                       lambda p: p["attempts"][0].pop("limits"), lambda p: p["attempts"][0]["limits"].pop("refused_processes"),
+                       lambda p: p["attempts"][0]["limits"].update(oom_kills=-1),
+                       lambda p: p["attempts"][0]["limits"].update(verifier_processes=0)]:
             wrong = deepcopy(report)
             change(wrong["places"][0])
             assert not reader.is_valid(wrong)
@@ -439,7 +480,8 @@ with tempfile.TemporaryDirectory() as tmp:
     subscription = Path(tmp) / "subscription"
     subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "modernflowbench", "--lib", "--",
                     "trial::grading::cells::tests::report_", "workflow::run::tests::report::a_report_counts_",
-                    "workflow::run::tests::report::a_report_shows_", "workflow::run::tests::other::a_report_says_", "workflow::run::tests::again::a_report_compares_"],
+                    "workflow::run::tests::report::a_report_shows_", "workflow::run::tests::other::a_report_says_", "workflow::run::tests::again::a_report_compares_",
+                    "workflow::run::tests::limits::a_report_names_"],
                    env={**os.environ, "MFB_REPORT_EXAMPLES": tmp, "MFB_SUBSCRIPTION_EXAMPLE": str(subscription)},
                    cwd=ROOT, check=True)
     examples = Path(tmp) / "examples"
@@ -455,15 +497,17 @@ with tempfile.TemporaryDirectory() as tmp:
         with sqlite3.connect(directory / "run.sqlite3") as run, sqlite3.connect(directory / "grades.sqlite3") as grades:
             for mode in modes:
                 check(directory / mode, run, grades, plan)
-    # Four runs through a subscription. The third place of the first one got a
+    # Five runs through a subscription. The third place of the first one got a
     # second attempt. Another model answered at the last place of the second.
     # Other programs got in the way of some grades of the third. The fourth has
     # a pause, calls that never left, a lost reply, another model in the arm that
     # is not compared and two signs of a change. Its order says whether it closed.
+    # In the fifth, attempts and an edit reached a limit.
     trouble, = (path.name for path in (subscription / "trouble").iterdir() if path.name in ("open", "closed"))
     for root, before, last in [(subscription, ["open"], ["closed", "secondary"]), (subscription / "other", [], ["open"]),
                                (subscription / "again", ["open"], ["closed", "secondary"]),
-                               (subscription / "trouble", [], [trouble])]:
+                               (subscription / "trouble", [], [trouble]),
+                               (subscription / "limits", [], ["closed", "secondary"])]:
         plan = json.loads((root / "plan.json").read_bytes())
         policy = (root / "policy.json").read_bytes()
         assert sha256(policy).hexdigest() == plan["policy_digest"]
@@ -488,6 +532,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert max(p["elapsed"]["paused_ms"] or 0 for p in report["places"]) >= 1000
     assert not any(p["drift"] == "mismatch" for p in report["places"])
     assert sum(p["provisional"] for p in opened["places"]) == 2 and not any(p["provisional"] for p in closed["places"])
+    limits = json.loads((subscription / "limits/closed/report.json").read_text())
+    assert [a["limits"] for a in limits["arms"]] == [dict(processes=1, memory=1, verifier_processes=0, unknown=0),
+                                                     dict(processes=0, memory=0, verifier_processes=1, unknown=1)]
     assert [a["grading"] for a in closed["arms"]] == [dict(graded_again=1, without_verdict=n) for n in [1, 0]]
 assert not validate.is_valid(json.loads((ROOT / "plan/m0/examples/report.json").read_text()))
-print("All twenty-three reports agree with an independent calculation from the stored grades.")
+print("All twenty-five reports agree with an independent calculation from the stored grades.")

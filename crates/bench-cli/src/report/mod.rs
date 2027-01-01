@@ -1,6 +1,7 @@
 //! Private, offline reports. The only input is a locked grade journal.
 //! Do not serialize raw records, project names, check IDs or worker output.
 mod compare;
+mod limits;
 mod render;
 mod subscription;
 
@@ -9,6 +10,7 @@ use crate::{
     trial::{Result, grading::Grades},
 };
 use compare::Arm;
+use limits::{Limited, Reached};
 use modernflowbench_core::{
     Outcome,
     score::{Observation, Reducer},
@@ -141,6 +143,8 @@ struct Attempt {
     provider: Option<Provider>,
     #[serde(skip_serializing_if = "Option::is_none")]
     grading: Option<Grading>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limits: Option<Reached>,
     end: End,
     operations: usize,
     build: Option<bool>,
@@ -285,6 +289,7 @@ fn details(
     Ok(Attempt {
         provider: Provider::new(plan, trial)?,
         grading: None,
+        limits: plan.subscription().map(|_| Reached::new(trial, grade)),
         end: trial.report().end,
         operations: trial.report().operations.len(),
         build: record["build"].as_bool(),
@@ -485,7 +490,9 @@ impl Report {
         };
         for arm in &mut comparison.arms {
             arm.provider = usage(&places, &arm.name)?;
-            arm.grading = Disturbed::new(places.iter().filter(|p| p.arm == arm.name));
+            let own = || places.iter().filter(|p| p.arm == arm.name);
+            arm.grading = Disturbed::new(own());
+            arm.limits = agent.map(|_| Limited::new(own()).unwrap_or_default());
         }
         let other = match others.first() {
             Some(place) => usage(&others, &place.arm)?,

@@ -1,18 +1,21 @@
+mod packages;
+
 use super::*;
 use crate::{
     prepare::tests::{
         discovery::{isolated, without_sandbox},
-        packages,
+        packages::archives as supplied,
     },
     stages::Error::{Damaged, Unknown},
+    supervisor,
     workflow::{
         prepare::tests::{Case, prepared, stored},
         suite,
     },
 };
-use modernflowbench_core::suite::{File as Content, Observation, Query};
+use modernflowbench_core::suite::{File as Content, Observation, Query, fixture::cargo_lock};
 use serde_json::Value;
-use std::{cell::Cell, fs};
+use std::{cell::Cell, collections::BTreeMap, fs};
 
 const LIBRARY: &str =
     "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    n * 7\n}\n";
@@ -37,6 +40,10 @@ impl Lab {
     }
     /// With these files as well.
     pub fn with(more: &[(&str, &str)]) -> Option<Self> {
+        Self::needing(more, &BTreeMap::new())
+    }
+    /// The project uses these registry packages.
+    pub fn needing(more: &[(&str, &str)], archives: &BTreeMap<String, Content>) -> Option<Self> {
         let host = cfg!(target_arch = "x86_64") && Path::new("/usr/bin/gcc").exists();
         if !host || !isolated(false) {
             return None;
@@ -55,7 +62,12 @@ impl Lab {
         let files = files.iter().chain(more);
         let files =
             files.map(|(path, text)| ((*path).to_owned(), Content::new(false, text.as_bytes())));
-        let (case, environment) = prepared(&Tree::new(files.collect()).unwrap());
+        let mut files: BTreeMap<_, _> = files.collect();
+        if !archives.is_empty() {
+            let lock = cargo_lock(archives);
+            files.insert("Cargo.lock".into(), Content::new(false, lock.as_bytes()));
+        }
+        let (case, environment) = prepared(&Tree::new(files).unwrap(), archives);
         Some(Self { case, environment })
     }
     pub fn state(&self) -> &Path {
@@ -695,6 +707,13 @@ fn the_screen_names_the_most_builds_and_everything_that_runs() {
 }
 
 #[test]
+fn a_verifier_that_misses_room_later_gives_the_same_reason() {
+    let missing = supervisor::Error::Insufficient(supervisor::Pool::RamBytes, 1);
+    let stop = Stop::from(Error::Capacity(missing));
+    assert!(matches!(stop, Stop::Room), "{stop:?}");
+}
+
+#[test]
 fn a_check_starts_only_alone_and_with_enough_room() {
     let Some(lab) = Lab::new() else { return };
     let selection = lab.save(&example(), &[1, 2]);
@@ -728,12 +747,15 @@ fn a_check_starts_only_alone_and_with_enough_room() {
     }
     // The same room is too little to unpack registry packages as well.
     let mut packed = lab.allowed(&selection).value;
-    packed.parts.packages = packages::archives(&["rate-1.0.0"]);
+    packed.parts.packages = supplied(&["rate-1.0.0"]);
     let sha = packed.parts.packages.digest().to_owned();
     packed.parts.record.recipe.packages_digest = Some(sha.try_into().unwrap());
     packed.pin = suite::pin(&packed.authored, &packed.parts.record).unwrap();
     let refused = start(&packed, &store, enough, &place).err();
     assert!(matches!(refused, Some(Stop::Room)), "{refused:?}");
+    // A run already waits for that much before it opens the verifier.
+    let most = demand(&packed.tree, &packed.parts, &packed.pin);
+    assert_eq!(most.ram_bytes, (512 + 96) << 20);
     let refused = lab.validate(&selection, &mut Fake::default()).err();
     assert!(matches!(refused, Some(Stop::Busy)), "{refused:?}");
     drop(store);

@@ -1,10 +1,12 @@
+mod packages;
+
 use super::*;
 use crate::{
     broker::tests::Scratch,
-    prepare::tests::{capacity, discovery, http, project},
+    prepare::tests::{discovery, http, packages::roomy, project},
 };
-use modernflowbench_core::suite::{Tree, prepared::LIMITS};
-use std::{cell::Cell, env, fs};
+use modernflowbench_core::suite::{File as Content, Tree, prepared::LIMITS};
+use std::{cell::Cell, collections::BTreeMap, env, fs};
 
 pub(in crate::workflow) struct Case {
     pub state: PathBuf,
@@ -40,6 +42,7 @@ fn discovered(tree: &Tree) -> Case {
             entry: None,
             target: None,
             toolchain: None,
+            packages: None,
             limits: LIMITS,
         },
         dir,
@@ -48,13 +51,32 @@ fn discovered(tree: &Tree) -> Case {
 
 /// A library that was prepared with stand-ins for all tools. The toolchain is
 /// the folder `rust` next to the source.
-pub(in crate::workflow) fn prepared(tree: &Tree) -> (Case, String) {
+///
+/// Its registry packages come from the folder `crates` next to it.
+pub(in crate::workflow) fn prepared(
+    tree: &Tree,
+    archives: &BTreeMap<String, Content>,
+) -> (Case, String) {
     let mut case = discovered(tree);
+    if !archives.is_empty() {
+        case.selection.packages = Some(crates(&case.dir, "crates", archives));
+    }
     let tools = case.root.with_file_name("rust");
     discovery::toolchain(&tools);
     case.selection.toolchain = Some(tools);
     let id = case.build();
     (case, id)
+}
+
+/// A folder with these archives and something else.
+fn crates(dir: &Scratch, name: &str, archives: &BTreeMap<String, Content>) -> PathBuf {
+    let dir = dir.0.join(name);
+    fs::create_dir(&dir).unwrap();
+    for (name, file) in archives {
+        fs::write(dir.join(name), file.bytes()).unwrap();
+    }
+    fs::write(dir.join("other-1.0.0.crate"), "other").unwrap();
+    dir
 }
 
 pub(in crate::workflow) fn stored(state: &Path) -> Vec<String> {
@@ -67,7 +89,7 @@ pub(in crate::workflow) fn stored(state: &Path) -> Vec<String> {
 
 /// Both builds return the same bytes without a sandbox.
 fn pretend(proposal: Proposal, digest: &str, store: &Store) -> Result<Prepared, Stop> {
-    let built = proposal.build_with(digest, store, capacity(), |_, source, _, _| {
+    let built = proposal.build_with(digest, store, roomy(), |_, source, _, _| {
         assert!(source.join("api/app.py").is_file() || source.join("src/lib.rs").is_file());
         Ok("e".repeat(64).try_into().unwrap())
     });
@@ -348,29 +370,6 @@ fn a_rust_project_keeps_its_toolchain_and_shows_what_is_not_listed() {
     let id = build_with(&case.state, allowed, pretend).unwrap();
     let saved = stages::environment(&case.state, &id).unwrap();
     assert_eq!(saved.toolchain, Some(tools.clone()));
-
-    // Packages from a registry would need an approval of their own.
-    let lock = format!(
-        "version = 4\n[[package]]\nname = \"dep\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{}\"\n",
-        "a".repeat(64)
-    );
-    let files = [
-        ("Cargo.toml", None),
-        ("src/lib.rs", None),
-        ("Cargo.lock", Some(lock)),
-    ];
-    let files = files.map(|(name, text)| {
-        let file = text.map_or_else(
-            || project().files()[name].clone(),
-            |text| modernflowbench_core::suite::File::new(false, text.as_bytes()),
-        );
-        (name.to_owned(), file)
-    });
-    let mut case = discovered(&Tree::new(files.into()).unwrap());
-    case.selection.toolchain = Some(tools);
-    let never = &mut |_: &str| panic!("asked for a build that cannot run");
-    let refused = case.review(&case.selection, Some(never)).err();
-    assert!(matches!(refused, Some(Stop::Packages(1))), "{refused:?}");
 }
 
 /// Such as Bubblewrap on a new computer. The person learns its name.

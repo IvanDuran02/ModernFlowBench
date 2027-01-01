@@ -397,7 +397,14 @@ fn a_missing_connection_during_an_attempt_stops_the_run() {
         assert_eq!(visit.events().last().unwrap(), "graded 1");
         let why = "not sent, because there was no connection (curl 7)";
         let tries = chats(&go);
-        assert_eq!(kept(&bench), format!("1 Calls: {tries} {why}\n"));
+        // On a busy computer the time can also end right before another try.
+        let late = "1 Calls: 1 not sent, because the wait was over first\n";
+        let kept = kept(&bench);
+        let kept = match since {
+            Some(_) => &kept,
+            None => kept.strip_suffix(late).unwrap_or(&kept),
+        };
+        assert_eq!(kept, format!("1 Calls: {tries} {why}\n"));
         if since.is_none() {
             continue;
         }

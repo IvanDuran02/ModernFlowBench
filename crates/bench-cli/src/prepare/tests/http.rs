@@ -207,10 +207,6 @@ fn service_requires_matching_recipe_and_tools() {
         p.service(),
         Some(&Service::default().document(&project()).unwrap())
     );
-    assert_eq!(
-        rust::packages(&p).err(),
-        Some(Error::Unsupported("Cargo archives with Python services"))
-    );
     let mut wrong = recipe.clone();
     wrong.services_digest = Some("a".repeat(64).try_into().unwrap());
     assert_eq!(

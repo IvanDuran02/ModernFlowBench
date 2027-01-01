@@ -1,17 +1,18 @@
 //! Disposable per-trust-scope copies. An active build owns all of its bytes
 //! in a Tree and never holds a lease on an evictable database row.
-use super::{Error, Proposal, Result, packages::verified, rust};
+use super::{Error, Proposal, Result, packages::complete};
 use crate::{
     broker::{
-        Id,
+        self, Id,
         storage::{self, DirectoryLock},
     },
     suite,
     supervisor::CacheKey,
 };
-use modernflowbench_core::suite::{MAX_BYTES, Tree};
+use modernflowbench_core::suite::{File, Tree, prepared::Record};
 use rusqlite::{Connection, params};
 use std::{
+    collections::BTreeMap,
     fs::{DirBuilder, OpenOptions},
     io::{ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -24,7 +25,7 @@ PRAGMA auto_vacuum=FULL;
 PRAGMA user_version=1;
 CREATE TABLE archives(
     bundle TEXT NOT NULL, file TEXT NOT NULL, body BLOB NOT NULL,
-    used INTEGER NOT NULL, tick INTEGER NOT NULL,
+    saved INTEGER NOT NULL, used INTEGER NOT NULL, tick INTEGER NOT NULL,
     PRIMARY KEY(bundle,file)
 ) STRICT;";
 
@@ -54,6 +55,11 @@ impl From<rusqlite::Error> for Error {
         Self::Storage
     }
 }
+impl From<rusqlite::types::FromSqlError> for Error {
+    fn from(_: rusqlite::types::FromSqlError) -> Self {
+        Self::Storage
+    }
+}
 
 fn now() -> Result<u64> {
     Ok(SystemTime::UNIX_EPOCH
@@ -74,7 +80,10 @@ impl Cache {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
             Err(_) => return Err(Error::Storage),
         }
-        let lock = storage::lock(dir).map_err(|_| Error::Storage)?;
+        let lock = storage::lock(dir).map_err(|error| match error {
+            broker::Error::Busy => Error::Busy,
+            _ => Error::Storage,
+        })?;
         let path = dir.join("packages.sqlite3");
         let owner = format!("ModernFlowBench packages 1 {}\n", trust.hex());
         // A failed first lock can leave an empty directory. Retry only
@@ -120,19 +129,18 @@ impl Cache {
         )?)
     }
 
-    pub(super) fn fits(&self, entries: usize, bytes: u64) -> Result<()> {
+    fn fits(&self, entries: usize, bytes: u64) -> Result<()> {
         if entries > self.budget.entries as usize {
             return Err(Error::Limit("cache entries"));
         }
-        if bytes > self.budget.bytes.min(MAX_BYTES as u64) {
+        if bytes > self.budget.bytes {
             return Err(Error::Limit("cache bytes"));
         }
         Ok(())
     }
 
-    // No checkout or arm identity. The exact lockfiles bind the dependency closure.
-    pub(super) fn key(&self, proposal: &Proposal) -> String {
-        let r = proposal.review();
+    /// No checkout or arm identity. The recipe names the exact archives.
+    pub(super) fn key(&self, r: &Record) -> String {
         let key = CacheKey {
             trust: self.trust,
             recipe: Id::bind((&r.recipe, &r.driver_digest, &r.limits)),
@@ -142,50 +150,60 @@ impl Cache {
         Id::bind(("cargo-archives-1", key, &r.lockfiles)).hex()
     }
 
-    /// Return false on a miss. Never consult a package source or silently
-    /// replace damaged data. Every package must still match the lockfile.
-    pub fn restore(&mut self, proposal: &mut Proposal) -> Result<bool> {
-        let packages = rust::packages(proposal)?;
-        let key = self.key(proposal);
+    /// When a set for this build was stored, in seconds. This reads no archive.
+    pub fn saved(&self, record: &Record) -> Result<Option<u64>> {
+        Ok(self.db.query_row(
+            "SELECT min(saved) FROM archives WHERE bundle=?1",
+            [&self.key(record)],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The archives of this build and when they were stored. They still have to
+    /// be exactly those that Cargo.lock names. A set that is not is as good as
+    /// gone, and the next [`Cache::save`] replaces it. The result stays valid
+    /// even if the stored set is removed.
+    pub fn restore(&mut self, record: &Record) -> Result<Option<(Tree, u64)>> {
+        let key = self.key(record);
         let time = now()?;
         self.trim(time)?;
-        let count: usize = self.db.query_row(
-            "SELECT count(*) FROM archives WHERE bundle=?1",
-            [&key],
-            |r| r.get(0),
-        )?;
-        if count == 0 {
-            return Ok(false);
+        let Some(saved) = self.saved(record)? else {
+            return Ok(None);
+        };
+        let mut files = BTreeMap::new();
+        let mut rows = self
+            .db
+            .prepare("SELECT file,body FROM archives WHERE bundle=?1")?;
+        let mut rows = rows.query([&key])?;
+        while let Some(row) = rows.next()? {
+            files.insert(row.get(0)?, File::new(false, row.get_ref(1)?.as_blob()?));
         }
-        if count != packages.len() {
-            return Err(Error::Storage);
-        }
-        let tree = verified(&packages, |name, _| {
-            Ok(self.db.query_row(
-                "SELECT body FROM archives WHERE bundle=?1 AND file=?2",
-                [&key, name],
-                |r| r.get(0),
-            )?)
-        })?;
+        drop(rows);
+        let Some(tree) = complete(record, files) else {
+            return Ok(None);
+        };
         self.db.execute(
             "UPDATE archives SET used=?1,tick=(SELECT max(tick)+1 FROM archives) WHERE bundle=?2",
             params![time, key],
         )?;
-        proposal.attach(tree)?;
-        Ok(true)
+        Ok(Some((tree, saved)))
     }
 
-    pub(super) fn save(&mut self, proposal: &Proposal, tree: &Tree) -> Result<()> {
+    /// Store the archives of this build, all or none of them.
+    pub fn save(&mut self, proposal: &Proposal) -> Result<()> {
+        let files = proposal.start.home.files();
+        let bytes = files.values().map(|file| file.bytes().len() as u64).sum();
+        self.fits(files.len(), bytes)?;
         let time = now()?;
-        let key = self.key(proposal);
+        let key = self.key(proposal.review());
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM archives WHERE bundle=?1", [&key])?;
         let tick: i64 = tx.query_row("SELECT coalesce(max(tick),0)+1 FROM archives", [], |r| {
             r.get(0)
         })?;
-        for (name, file) in tree.files() {
+        for (name, file) in files {
             tx.execute(
-                "INSERT INTO archives VALUES(?1,?2,?3,?4,?5)",
+                "INSERT INTO archives VALUES(?1,?2,?3,?4,?4,?5)",
                 params![key, name, file.bytes(), time, tick],
             )?;
         }
@@ -196,6 +214,15 @@ impl Cache {
 
     fn trim(&self, time: u64) -> Result<()> {
         trim(&self.db, self.budget, time)
+    }
+
+    /// As if the disk had room for only so many more pages.
+    #[cfg(test)]
+    pub(super) fn fill(&self, more: u32) {
+        let pages = |r: &rusqlite::Row<'_>| r.get::<_, u32>(0);
+        let used = self.db.query_row("PRAGMA page_count", [], pages).unwrap();
+        let set = format!("PRAGMA max_page_count={}", used + more);
+        self.db.query_row(&set, [], pages).unwrap();
     }
 }
 

@@ -5,7 +5,10 @@ use modernflowbench::{
     permission::{self, Ask},
     prepare::discovery::Decision,
     stages,
-    workflow::prepare::{Selection, Stop, build, failed, review, shown},
+    workflow::{
+        packages::{self, answer, listed},
+        prepare::{Selection, Stop, build, failed, review, shown},
+    },
 };
 use modernflowbench_core::suite::{Namespace, prepared::LIMITS};
 use serde_json::{Value, json};
@@ -21,7 +24,8 @@ pub struct Request {
 
 pub fn parse(args: &[String], unattended: bool) -> Result<Request, &'static str> {
     let (mut inventory, mut entry, mut target) = (None, None, None);
-    let (mut toolchain, mut memory, mut seconds) = (None, None, None);
+    let (mut toolchain, mut packages) = (None, None);
+    let (mut memory, mut seconds) = (None, None);
     for pair in args.chunks(2) {
         let [flag, value] = pair else {
             return Err("usage");
@@ -33,7 +37,7 @@ pub fn parse(args: &[String], unattended: bool) -> Result<Request, &'static str>
             "--toolchain" => &mut toolchain,
             "--memory-mib" => &mut memory,
             "--timeout-seconds" => &mut seconds,
-            "--packages" => return Err("unsupported"),
+            "--packages" => &mut packages,
             _ => return Err("usage"),
         };
         if value.is_empty() || value.starts_with('-') || slot.replace(value.clone()).is_some() {
@@ -56,12 +60,14 @@ pub fn parse(args: &[String], unattended: bool) -> Result<Request, &'static str>
         return Err("usage");
     }
     let toolchain = toolchain.map(|path| absolute(Path::new(&path)));
+    let packages = packages.as_deref().map(packages::folder);
     Ok(Request {
         selection: Selection {
             inventory,
             entry,
             target,
             toolchain,
+            packages,
             limits,
         },
         attended: !unattended && permission::attended(),
@@ -214,11 +220,12 @@ fn problem(stop: &Stop, attended: bool, result: &mut Value) -> Problem {
                 ),
             }
         }
-        Stop::Packages(_) => (
-            2,
-            "unsupported",
-            "The project needs registry packages. This version prepares projects without them only.",
-        ),
+        Stop::Packages(problem) => {
+            if let Some(choice) = packages::choice(problem) {
+                result["open"] = json!([choice]);
+            }
+            answer(problem)
+        }
         Stop::Unattended => (
             2,
             "approval_required",
@@ -256,6 +263,13 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
         match &stop {
             Stop::Open(list) if *attended => eprintln!("{}\n", choices(list)),
             Stop::Build(error) if *attended => eprintln!("Details   {error:?}"),
+            Stop::Packages(problem) => {
+                let lines = listed(problem, *attended);
+                for (n, line) in lines.iter().enumerate() {
+                    let head = if n == 0 { "Packages" } else { "" };
+                    eprintln!("{head:<10}{line}");
+                }
+            }
             _ => {}
         }
         if !matches!(stop, Stop::Stage(_)) {
@@ -277,6 +291,9 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
     let plan = review(&state, selection, ask).map_err(|error| stop(error, result))?;
     result["refs"]["inventory_id"] = json!(selection.inventory);
     if *attended {
+        if let Some(packages) = plan.value.packages() {
+            eprintln!("{packages}");
+        }
         eprintln!(
             "Building twice, at most {} seconds each …",
             selection.limits.timeout_seconds

@@ -2,6 +2,7 @@
 //! project runs here, so nothing is asked. [`check`] tries them.
 pub mod answer;
 pub mod check;
+use super::packages::{Held, Problem};
 use crate::{
     preflight::{self, Snapshot},
     prepare::{self, Error},
@@ -10,7 +11,7 @@ use crate::{
 };
 use check::Rejected;
 use modernflowbench_core::suite::{
-    MAX_JSON, Refusal, Tree,
+    MAX_JSON, Refusal,
     authored::{Authored, Fault, candidate},
     prepared::{Preparation, Record},
     verification::{Probe, Verification},
@@ -40,6 +41,8 @@ pub enum Stop {
     Inside,
     /// Nothing can grade this environment yet.
     Ungradable,
+    /// The registry packages of the project that this inventory names.
+    Packages(Problem, String),
     /// The preparation does not fit, and what to do about it. Not private.
     Environment(&'static str),
     Faults(Vec<Fault>),
@@ -101,7 +104,7 @@ fn open(state: &Path, environment: &str) -> Result<Source, Stop> {
     let environment = stages::environment(state, environment)?;
     let source = stages::inventory(state, &environment.inventory_id)?;
     let record = environment.prepared;
-    if record.recipe.services_digest.is_some() || record.recipe.packages_digest.is_some() {
+    if record.recipe.services_digest.is_some() {
         return Err(Stop::Ungradable);
     }
     Ok(Source {
@@ -115,19 +118,29 @@ fn open(state: &Path, environment: &str) -> Result<Source, Stop> {
     })
 }
 
-/// Read the project again and compare the cases with it.
+/// Read the project again. It has to be the one that was discovered.
+fn recapture(source: &Source) -> Result<Snapshot, Stop> {
+    let project = source.inventory.recapture();
+    project.map_err(|problem| Stop::Source(problem.0))
+}
+
+/// Compare the cases with the project and its registry packages.
 fn examine(
+    state: &Path,
+    held: &mut Held,
     source: &Source,
+    project: &Snapshot,
     authored: &Authored,
     pin: &Verification,
-) -> Result<(Snapshot, Preparation), Stop> {
-    let project = source.inventory.recapture();
-    let project = project.map_err(|problem| Stop::Source(problem.0))?;
-    let parts = prepare::preparation(source.record.clone(), None, Tree::default(), &project);
+) -> Result<Preparation, Stop> {
+    let archives = held.archives(state, &source.record, &project.tree);
+    let archives =
+        archives.map_err(|problem| Stop::Packages(problem, source.inventory.id.clone()))?;
+    let parts = prepare::preparation(source.record.clone(), None, archives, project);
     let parts = parts.map_err(|_| Stop::Ungradable)?;
     let found = authored.examine(project.tree.clone(), parts.clone(), pin);
     found.map_err(stop)?;
-    Ok((project, parts))
+    Ok(parts)
 }
 
 /// Check the file against the prepared project and save it.
@@ -140,7 +153,15 @@ pub fn build(state: &Path, selection: &Selection) -> Result<Vec<Candidate>, Stop
         faults.extend_from_slice(authored.faults());
         stop(faults)
     })?;
-    examine(&source, &authored, &pin)?;
+    let project = recapture(&source)?;
+    examine(
+        state,
+        &mut Held::default(),
+        &source,
+        &project,
+        &authored,
+        &pin,
+    )?;
     let save = || stages::save_cases(state, &selection.environment, &authored);
     let set = stages::patient(save)?;
     let saved = |(position, task): (usize, &str)| Candidate {

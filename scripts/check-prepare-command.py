@@ -5,8 +5,11 @@ The question needs an installed Bubblewrap, although nothing starts it before
 a yes. Without it only the refusals run. With --lab this also answers yes and
 builds twice in the sandbox, up to a locked plan for a Rust library. That
 needs a systemd user session as well. The plan names the OpenCode in
-BENCH_TEST_OPENCODE, or /usr/bin/opencode. A scripted provider answers it."""
+BENCH_TEST_OPENCODE, or /usr/bin/opencode. A scripted provider answers it.
+--lab --packages goes the same way with a library that needs two registry
+packages, which Cargo packs here from a few made up lines."""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -38,8 +41,9 @@ for change in [dict(schema_version="1.0"), dict(next=["authorize"]), dict(files=
                dict(refs={"environment_id": example["refs"]["environment_id"]}), dict(exit_code=1), dict(path="/home")]:
     assert not validator.is_valid({**example, **change}), change
 args = sys.argv[1:]
-lab = "--lab" in args
-args = [arg for arg in args if arg != "--lab"]
+lab, packaged = "--lab" in args, "--packages" in args
+assert lab or not packaged, "--packages chooses another lab"
+args = [arg for arg in args if arg not in ("--lab", "--packages")]
 if args:
     bench = Path(args[0]).resolve()
 else:
@@ -61,7 +65,7 @@ def answer(out, code, reason):
     data = json.loads(out.stdout)
     assert validator.is_valid(data), data
     assert (data["exit_code"], data["reason"]) == (code, reason), data
-    for private in (bytes(home), bytes(project), b"api/app.py", b"/usr/bin"):
+    for private in (bytes(home), bytes(project), b"api/app.py", b"/usr/bin", b"1.0.0"):
         assert private not in out.stdout + out.stderr, "keep paths out of logs"
     return data
 
@@ -132,6 +136,34 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
         assert str(project) not in out.stdout + out.stderr, "keep the project path private"
         return last.split()[-1]
 
+    def pack(crates, **packages):
+        """The archives of these packages from Cargo itself, and a library that
+        needs them. Their build scripts can be anything."""
+        crates.mkdir()
+        needed = "".join(f' "{name}",\n' for name in sorted(packages))
+        rows = {"unit": f'version = "0.0.0"\ndependencies = [\n{needed}]\n'}
+        for name, script in packages.items():
+            package = tmp / "packed" / name
+            (package / "src").mkdir(parents=True)
+            # The temporary folder can be below another workspace.
+            manifest = f'[workspace]\n[package]\nname = "{name}"\nversion = "1.0.0"\nedition = "2024"\n'
+            (package / "Cargo.toml").write_text(manifest)
+            (package / "build.rs").write_text(script)
+            (package / "src/lib.rs").write_text("pub const TIMES: usize = 7;\n")
+            # Never the archives or the settings of whoever runs this.
+            own = {**os.environ, "CARGO_HOME": str(tmp / "cargo"), "CARGO_TARGET_DIR": str(package / "target")}
+            subprocess.run(["cargo", "package", "--quiet", "--offline", "--no-verify", "--allow-dirty"],
+                           cwd=package, env=own, check=True, timeout=60)
+            data = (package / f"target/package/{name}-1.0.0.crate").read_bytes()
+            (crates / f"{name}-1.0.0.crate").write_bytes(data)
+            registry = "registry+https://github.com/rust-lang/crates.io-index"
+            rows[name] = f'version = "1.0.0"\nsource = "{registry}"\nchecksum = "{hashlib.sha256(data).hexdigest()}"\n'
+        rows = "".join(f'\n[[package]]\nname = "{name}"\n{rows[name]}' for name in sorted(rows))
+        needs = "".join(f'{name} = "1"\n' for name in packages)
+        (rust / "Cargo.toml").write_text(f'[package]\nname = "unit"\nedition = "2024"\n[dependencies]\n{needs}')
+        (rust / "Cargo.lock").write_text(f"version = 4\n{rows}")
+        return discover(rust)
+
     inventory = discover()
     use = ["--inventory", inventory]
     record = home / f"stage_{inventory}.json"
@@ -143,7 +175,6 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
                   [*use, "--memory-mib", "99999999999999"], [*use, "--timeout-seconds", "0"], [*use, "--yes", "y"],
                   [*use, "--entry", ""], [*use, "--entry", "--target"]]:
         assert call(*wrong, reason="usage")["refs"] == {}, "use of an invalid argument"
-    call(*use, "--packages", "/tmp", reason="unsupported")
     assert call("--inventory", "inventory_" + "0" * 32, reason="invalid_artifact")["refs"] == {}, "no reference"
     if asks:
         data = call(*use, reason="approval_required")
@@ -246,7 +277,33 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
         assert snapshot() == before, "a yes to something else is no yes"
         source.write_bytes(original)
 
-    if lab:
+        # Archives come only from the named folder, which nobody reads before a yes.
+        toolchain = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+        assert "no registry packages" in call(*use, "--packages", folder, reason="config")["message"]
+        crates, nothing = tmp / "crates", "fn main() {}\n"
+        other = ["--inventory", pack(crates, rate=nothing, zone=nothing), "--toolchain", toolchain]
+        before = snapshot()
+        data = call(*other, reason="config")
+        assert data.get("open") == ["packages"] and "--packages DIR" in data["message"], data
+        code, screen, _, asked = person(*other, keys=b"y\n")
+        assert not asked and code == 2 and b"Packages  rate-1.0.0.crate\n          zone-1.0.0.crate\n" in screen, screen
+        (tmp / "link").symlink_to("crates")
+        packages = [*other, "--packages", "link"]
+        call(*packages, reason="approval_required")
+        code, screen, _, asked = person(*packages, keys=b"n\n")
+        shown = f"Packages   2 registry packages, 1 MiB, from the folder\n           {crates}\n           Nothing is downloaded."
+        assert asked and code == 2 and shown.encode() in screen, screen
+        assert b"try --memory-mib 4096 --timeout-seconds 600.\n" in screen, screen
+        (crates / "rate-1.0.0.crate").rename(tmp / "rate")
+        call(*packages, reason="config")
+        code, screen, _, asked = person(*packages, keys=b"y\n")
+        assert not asked and code == 2 and b"Packages  rate-1.0.0.crate   missing\n" in screen, screen
+        (tmp / "rate").rename(crates / "rate-1.0.0.crate")
+        call(*other, "--packages", "none", reason="config")
+        assert snapshot() == before, "no archive is stored without a yes"
+
+    example = ROOT / "crates/bench-core/src/suite/authored.example.json"
+    if lab and not packaged:
         code, screen, out, asked = person(*use, keys=b"y\n")
         assert asked and code == 0, screen
         lines = out.splitlines()
@@ -270,7 +327,8 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
         assert asked and code == 2 and b"The service did not start in the sandbox" in screen, screen
 
         # A Rust library with the installed toolchain.
-        toolchain = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+        (rust / "Cargo.toml").write_text('[package]\nname = "unit"\nedition = "2024"\n')
+        (rust / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "unit"\nversion = "0.0.0"\n')
         # A full disk leaves no trace once the compiler has cleaned up.
         (rust / "build.rs").write_text("""use std::io::Write;
 fn main() {
@@ -300,14 +358,33 @@ fn main() {
             record = json.loads((home / f"stage_{data['refs']['environment_id']}.json").read_text())["record"]
             assert bytes(record["toolchain"]) == toolchain.encode(), record
             # The printed next command works with this environment.
-            example = Path(__file__).resolve().parents[1] / "crates/bench-core/src/suite/authored.example.json"
             printed = out.decode().splitlines()[-1].split()
             assert printed[:4] == ["Next", "bench", "suite", "build"] and printed[-1] == "FILE", printed
             saved = subprocess.run([bench, *printed[2:-1], example], env=env, capture_output=True, text=True, timeout=60)
             assert saved.returncode == 0 and saved.stdout.count("Candidate ") == 2, saved
 
-        # Every printed command leads to the next one, up to a frozen suite.
         (rust / "build.rs").unlink()
+
+    options = []
+    if packaged:
+        # One package that needs more than the defaults, and the options that help.
+        shutil.rmtree(crates)
+        heavy = "fn main() {\n    std::hint::black_box(vec![1u8; 700 << 20]);\n    std::thread::sleep(std::time::Duration::from_secs(3));\n}\n"
+        other = ["--inventory", pack(crates, heavy=heavy), "--toolchain", toolchain, "--packages", str(crates)]
+        advice = b"try a higher --timeout-seconds or --memory-mib."
+        for limits, enough in [([], False), (["--memory-mib", "4096", "--timeout-seconds", "3"], False),
+                               (["--memory-mib", "4096", "--timeout-seconds", "600"], True)]:
+            code, screen, out, asked = person(*other, *limits, keys=b"y\n")
+            assert asked and code == (0 if enough else 2) and (advice in screen) != enough, screen
+            assert (b"This is too little" in screen) != enough, "advise nobody who has raised both limits"
+        assert not list((home / "work/copies").iterdir()), "no build copy stays"
+        shutil.rmtree(tmp / "packed")
+        shutil.rmtree(crates)
+        pack(crates, rate=nothing, zone=nothing)
+        options = ["--packages", str(crates)]
+
+    if lab:
+        # Every printed command leads to the next one, up to a frozen suite.
         library = rust / "src/lib.rs"
         library.write_text("pub fn cost(n: usize) -> usize {\n    n * 7\n}\n")
         (rust / "README.md").write_text("# Prices\n")
@@ -336,12 +413,22 @@ fn main() {
             assert reason in (None, data["reason"]) and b"_cap" not in out.stdout + out.stderr, "keep names out of logs"
             return data
 
-        code, screen, out, _ = person("--inventory", discover(rust), "--toolchain", toolchain, keys=b"y\n")
+        other = ["--inventory", discover(rust), "--toolchain", toolchain, *options]
+        code, screen, out, _ = person(*other, keys=b"y\n")
         assert code == 0, screen
         build = follow(out)[:-1]
         code, screen, out, asked = person(keys=b"", step=[*build, str(file)])
         assert code == 0 and not asked, screen
         check = follow(out)
+        if packaged:
+            # Later commands use the private copy. Once it is gone, they say how to get it back.
+            shutil.rmtree(home / "packages")
+            assert "--packages DIR" in suite(check, 2, "config")["message"]
+            code, screen, _, asked = person(keys=b"y\n", step=check, when=CHECK)
+            assert not asked and code == 2 and f"bench prepare --inventory {other[1]} --packages DIR\n".encode() in screen, screen
+            call(*other, code=0, reason="ok")
+            crates.rename(tmp / "elsewhere")
+            call(*other[:4], code=0, reason="ok")
         assert check[:2] == ["suite", "validate"] and len(check) == 8, check
         suite(check, 2, "approval_required")
         code, screen, out, asked = person(keys=b"y\n", step=check, when=CHECK)
@@ -357,6 +444,9 @@ fn main() {
         assert [case["regression"] for case in data["cases"]] == ["external"] * 2, data
         assert [row["reason"] for row in data["rejected"]] == ["alternative_rejected"], data
         assert not list((home / "work/copies").iterdir()), "no build copy stays"
+        if packaged:
+            # From here on the suite brings its packages along.
+            shutil.rmtree(home / "packages")
         original = library.read_bytes()
         library.write_bytes(original + b"// later\n")
         assert "changed after discovery" in suite(freeze, 2, "config")["message"]
@@ -408,6 +498,8 @@ fn main() {
                          b"Model      example/Model-1.5, effort high", b"At most    480 calls to the model in 3 h",
                          b"Nothing was sent, and no agent has started."]:
                 assert text in screen, screen
+            carried = b"Packages   The 2 registry packages of the prepared project, read-only."
+            assert (carried in screen) == packaged, screen
             name = out.split()[1].decode()
             assert follow(out) == ["run", "--plan", name], out
             last = "a locked plan for its frozen suite with a graded run"
@@ -427,6 +519,9 @@ fn main() {
         else:
             print("No plan was locked, because the tested version of OpenCode is not installed.")
 
+        assert not packaged or not (home / "packages").exists(), "nothing needs the private copy again"
+
+    if lab and not packaged:
         # An edit that a limit stops shows nothing. Without that rule the hanging
         # one would count as incomplete, and the case as eligible.
         slow = dict(cases["cases"][1], task_id="slow_cap", canary="mfb-canary-" + "2" * 32)
@@ -447,7 +542,9 @@ fn main() {
         assert log.returncode == 3 and b"unverified\n" in log.stderr and b"_cap" not in log.stderr + log.stdout, log
         saved = [path.name for path in sorted(home.iterdir()) if path not in before]
         assert all(name.startswith("grant_") for name in saved), f"only the yes is new: {saved}"
-        print(f"Two offline builds each of an API and a Rust library, and {last}.")
+    if lab:
+        built = "Rust libraries with registry packages" if packaged else "an API and a Rust library"
+        print(f"Two offline builds each of {built}, and {last}.")
 print("The prepare command asks once, stores nothing without a yes and keeps paths private.")
 if not asks:
     print("Only the refusals ran, because Bubblewrap is not installed.")

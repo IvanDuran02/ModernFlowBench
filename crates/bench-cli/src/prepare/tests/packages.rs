@@ -56,8 +56,11 @@ pub(crate) fn archives(packages: &[&str]) -> Tree {
     Tree::new(packages.iter().map(file).collect()).unwrap()
 }
 
+/// Give a build archives that no Cargo.lock has to name.
 pub(crate) fn attach(proposal: &mut Proposal, archives: &Tree) {
-    proposal.attach(archives.clone()).unwrap();
+    let sha = archives.digest().to_owned().try_into().unwrap();
+    proposal.record.recipe.packages_digest = Some(sha);
+    proposal.supply(archives.clone()).unwrap();
 }
 
 /// The approval of a build with these archives.
@@ -208,20 +211,38 @@ fn fixture(dir: &Path, lock: &str) -> Proposal {
     if !file.exists() {
         program(&file);
     }
-    Proposal::new(
+    let mut proposal = Proposal::new(
         b"inventory",
         source(lock),
         &["Cargo.lock".into()],
         rust::recipe("units", "/usr/bin/gcc"),
         fake(&file),
     )
-    .unwrap()
+    .unwrap();
+    proposal.expect().unwrap();
+    proposal
 }
 
-fn put(cache: &mut Cache, p: &mut Proposal, dir: &Path) {
-    let fetch = cache.local(p, dir).unwrap();
-    let confirm = fetch.digest();
-    fetch.populate(&confirm).unwrap();
+fn look(p: &Proposal, dir: &Path) -> Result<Found> {
+    Found::look(p.review(), p.source(), dir)
+}
+
+/// The way of a command after a yes: read, check, store.
+pub(crate) fn put(cache: &mut Cache, p: &mut Proposal, dir: &Path) {
+    let found = look(p, dir).unwrap();
+    p.supply(found.read().unwrap()).unwrap();
+    cache.save(p).unwrap();
+}
+
+/// Take the archives of a build out of the private copy.
+fn restored(cache: &mut Cache, p: &mut Proposal) -> bool {
+    let copy = cache.restore(p.review()).unwrap();
+    copy.map(|(tree, _)| p.supply(tree).unwrap()).is_some()
+}
+
+fn unusable(why: &'static str) -> Error {
+    let file = NAME.into();
+    Error::Packages(vec![Unusable { file, why }])
 }
 
 /// Generate only the fixed archive. The package itself is compiled exclusively
@@ -238,9 +259,9 @@ pub(super) fn offline_library(root: &Path, store: &Store) {
     let input = discovery::save(&source(&lock), &dir.0.join("source"));
     let build = |cold: bool| {
         let mut p = discovery::rust(&input, root);
-        assert!(p.needs_packages);
+        assert!(p.review().recipe.packages_digest.is_some());
         let mut cache = Cache::open(&cache_dir, Id::of(b"lab"), BUDGET).unwrap();
-        assert_eq!(cache.restore(&mut p).unwrap(), !cold);
+        assert_eq!(restored(&mut cache, &mut p), !cold);
         if cold {
             put(&mut cache, &mut p, &origin);
         }
@@ -283,83 +304,177 @@ fn retry_empty_cache_but_never_adopt_unmarked_files() {
     assert!(!cache.join("owner").exists());
 }
 
+/// One approval covers everything, because Cargo.lock names each checksum.
 #[test]
-fn fetch_binds_origin_sizes_and_locked_bytes() {
+fn only_the_bytes_that_were_checked_are_used() {
     let dir = Scratch::new();
     let path = dir.0.join(NAME);
+    let p = fixture(&dir.0, &locked(b"data"));
+    let mut none = p.review().clone();
+    let expected = none.recipe.packages_digest.take();
+    fs::write(&path, b"data").unwrap();
+    let tree = look(&p, &dir.0).unwrap().read().unwrap();
+    assert_eq!(expected.as_deref(), Some(tree.digest()));
+    assert_eq!(tree.files()[NAME].bytes(), b"data");
+    assert_ne!(none.digest(), p.review().digest());
+
+    // The file can change between the question and the build, even in size.
+    for (changed, why) in [
+        (&b"fake"[..], "not the archive that Cargo.lock names"),
+        (b"more data", "not the archive that Cargo.lock names"),
+        (b"", "not the archive that Cargo.lock names"),
+        (&vec![0; MAX_FILE + 1], "larger than 16 MiB"),
+    ] {
+        fs::write(&path, b"data").unwrap();
+        let found = look(&p, &dir.0).unwrap();
+        fs::write(&path, changed).unwrap();
+        assert_eq!(found.read().err(), Some(unusable(why)));
+    }
+    fs::write(&path, b"fake").unwrap();
+    let found = look(&p, &dir.0).unwrap();
+    fs::write(&path, b"data").unwrap();
+    assert_eq!(found.read().unwrap().digest(), tree.digest());
+    let found = look(&p, &dir.0).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(found.read().err(), Some(unusable("missing")));
+
+    // Other archives than the approved ones never get into a build.
+    let mut p = fixture(&dir.0, &locked(b"data"));
+    for other in [
+        archives(&[]),
+        archives(&["rate-1.0.0"]),
+        archives(&["rate-1.0.0", "zone-0.2.1"]),
+    ] {
+        assert_eq!(p.supply(other), Err(Error::Approval));
+    }
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let confirmed = p.review().digest();
+    let never = |_: &Tools, _: &Path, _: &Offline<'_>, _: &Recipe| panic!("no archives");
+    let built = p.build_with(&confirmed, &store, roomy(), never);
+    assert_eq!(built.err(), Some(Error::PackageSource));
+}
+
+#[test]
+fn a_folder_with_odd_names_neither_hangs_nor_counts() {
+    let dir = Scratch::new();
     let origin = dir.0.join("another");
     fs::create_dir(&origin).unwrap();
-    let cache_dir = dir.0.join("cache");
-    let scope = Id::of(b"personal");
-    let mut cache = Cache::open(&cache_dir, scope, BUDGET).unwrap();
-    assert!(Cache::open(&cache_dir, scope, BUDGET).is_err());
-    let lock = locked(b"data");
-    let mut p = fixture(&dir.0, &lock);
-    let before = p.review().digest();
-    assert_eq!(
-        cache.local(&mut p, &dir.0).err(),
-        Some(Error::Package(NAME.into()))
-    );
-    for file in [&path, &origin.join(NAME)] {
-        fs::write(file, b"data").unwrap();
+    fs::write(origin.join("real"), b"data").unwrap();
+    let path = dir.0.join(NAME);
+    let p = fixture(&dir.0, &locked(b"data"));
+    // Nobody is asked about such a file.
+    let odd = |make: &dyn Fn()| {
+        make();
+        let found = look(&p, &dir.0);
+        let _ = fs::remove_dir(&path);
+        let _ = fs::remove_file(&path);
+        found
+    };
+    let fifo = || {
+        let mode = rustix::fs::Mode::RWXU;
+        let kind = rustix::fs::FileType::Fifo;
+        rustix::fs::mknodat(rustix::fs::CWD, &path, kind, mode, 0).unwrap();
+    };
+    let link = |to: &str| std::os::unix::fs::symlink(to, &path).unwrap();
+    for (make, why) in [
+        (&(|| ()) as &dyn Fn(), "missing"),
+        (&|| link("nowhere"), "missing"),
+        (&|| link(NAME), "cannot be read"),
+        (&|| fs::create_dir(&path).unwrap(), "not a file"),
+        (&fifo, "not a file"),
+        (&|| link("/dev/zero"), "not a file"),
+        (&|| link("another"), "not a file"),
+        (
+            &|| {
+                let file = fs::File::create(&path).unwrap();
+                file.set_len(MAX_FILE as u64 + 1).unwrap();
+            },
+            "larger than 16 MiB",
+        ),
+    ] {
+        assert_eq!(odd(make).err(), Some(unusable(why)));
     }
-    assert_eq!(
-        cache.local(&mut p, Path::new(".")).err(),
-        Some(Error::PackageSource)
-    );
-    let link = dir.0.join("link");
-    std::os::unix::fs::symlink(&origin, &link).unwrap();
-    assert_eq!(cache.local(&mut p, &link).err(), Some(Error::PackageSource));
-    let fetch = cache.local(&mut p, &dir.0).unwrap();
-    let (root, packs) = fetch.review();
-    assert_eq!(root, dir.0);
-    let [pkg] = packs else { panic!() };
-    assert_eq!((&*pkg.name, &*pkg.version, pkg.bytes), ("rate", "1.0.0", 4));
-    assert_eq!(&*pkg.sha256, File::new(false, b"data").digest());
-    let approval = fetch.digest();
-    assert_eq!(fetch.populate(&before), Err(Error::Approval));
-    assert_eq!(
-        cache.local(&mut p, &origin).unwrap().populate(&approval),
-        Err(Error::Approval)
-    );
-    fs::write(&path, b"more data").unwrap();
-    assert_eq!(
-        cache.local(&mut p, &dir.0).unwrap().populate(&approval),
-        Err(Error::Approval)
-    );
-    let larger = cache.local(&mut p, &dir.0).unwrap();
-    let confirm = larger.digest();
-    fs::write(&path, b"data").unwrap();
-    assert_eq!(larger.populate(&confirm), Err(Error::Package(NAME.into())));
-    let fetch = cache.local(&mut p, &dir.0).unwrap();
-    fs::write(&path, b"fake").unwrap();
-    assert_eq!(fetch.populate(&approval), Err(Error::Package(NAME.into())));
-    assert_eq!(cache.usage().unwrap().bytes, 0);
+    // Only the checksum decides, wherever the file is.
+    link("another/real");
+    let tree = look(&p, &dir.0).unwrap().read().unwrap();
+    assert_eq!(tree.files()[NAME].bytes(), b"data");
     fs::remove_file(&path).unwrap();
-    std::os::unix::fs::symlink(origin.join(NAME), &path).unwrap();
-    assert!(cache.local(&mut p, &dir.0).is_err());
-    fs::remove_file(&path).unwrap();
-    fs::File::create(&path)
-        .unwrap()
-        .set_len((16 << 20) + 1)
-        .unwrap();
-    assert_eq!(
-        cache.local(&mut p, &dir.0).err(),
-        Some(Error::Package(NAME.into()))
-    );
-    fs::write(&path, b"data").unwrap();
-    let fetch = cache.local(&mut p, &origin).unwrap();
-    let confirm = fetch.digest();
+
+    let folder = dir.0.join("link");
+    std::os::unix::fs::symlink(&origin, &folder).unwrap();
+    fs::rename(origin.join("real"), origin.join(NAME)).unwrap();
+    for bad in [Path::new("."), &folder, &dir.0.join("none"), &path] {
+        assert_eq!(look(&p, bad).err(), Some(Error::PackageSource));
+    }
+    let found = look(&p, &origin).unwrap();
+    assert_eq!((found.dir(), found.size()), (&*origin, (1, 4)));
+    // Somebody puts another folder in its place.
     fs::rename(&origin, dir.0.join("moved")).unwrap();
-    let result = fetch.populate(&confirm);
-    assert_eq!(result, Err(Error::PackageSource));
-    put(&mut cache, &mut p, &dir.0);
-    assert_ne!(p.review().digest(), before);
-    assert_eq!(
-        p.review().recipe.packages_digest.as_deref(),
-        Some(p.start.home.digest())
-    );
-    assert!(cache.restore(&mut p).is_err());
+    assert_eq!(found.read().err(), Some(Error::PackageSource));
+}
+
+#[test]
+fn everything_that_is_wrong_with_the_archives_is_named_at_once() {
+    let dir = Scratch::new();
+    let all = archives(&["rate-1.0.0", "zone-0.2.1", "more-1.0.0"]);
+    let lock = modernflowbench_core::suite::fixture::cargo_lock(all.files());
+    let p = fixture(&dir.0, &lock);
+    let row = |file: &str, why| Unusable {
+        file: file.into(),
+        why,
+    };
+    fs::write(dir.0.join("rate-1.0.0.crate"), b"rate-1.0.0").unwrap();
+    fs::create_dir(dir.0.join("zone-0.2.1.crate")).unwrap();
+    let expected = vec![
+        row("more-1.0.0.crate", "missing"),
+        row("zone-0.2.1.crate", "not a file"),
+    ];
+    let sorted = |found: Option<Error>| {
+        let Some(Error::Packages(mut list)) = found else {
+            panic!("{found:?}");
+        };
+        list.sort_by(|a, b| a.file.cmp(&b.file));
+        list
+    };
+    assert_eq!(sorted(look(&p, &dir.0).err()), expected);
+    fs::remove_dir(dir.0.join("zone-0.2.1.crate")).unwrap();
+    for name in ["zone-0.2.1.crate", "more-1.0.0.crate"] {
+        fs::write(dir.0.join(name), b"other").unwrap();
+    }
+    let other = "not the archive that Cargo.lock names";
+    let expected = [
+        row("more-1.0.0.crate", other),
+        row("zone-0.2.1.crate", other),
+    ];
+    assert_eq!(sorted(look(&p, &dir.0).unwrap().read().err()), expected);
+
+    // Together they may only take so much memory, even if they have grown.
+    for (name, file) in all.files() {
+        fs::write(dir.0.join(name), file.bytes()).unwrap();
+    }
+    let read = |limit| look(&p, &dir.0).unwrap().within(limit);
+    assert_eq!(read(30).unwrap(), all);
+    let last = vec![row("zone-0.2.1.crate", "larger than 16 MiB")];
+    assert_eq!(sorted(read(29).err()), last);
+
+    // Seven of 16 MiB are more than a suite can hold. No byte is written.
+    let names: Vec<_> = (0..7).map(|n| format!("p{n}-1.0.0")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let lock = modernflowbench_core::suite::fixture::cargo_lock(archives(&names).files());
+    let p = fixture(&dir.0, &lock);
+    for name in &names {
+        let file = fs::File::create(dir.0.join(format!("{name}.crate"))).unwrap();
+        file.set_len(MAX_FILE as u64).unwrap();
+    }
+    assert_eq!(look(&p, &dir.0).err(), Some(Error::Limit("archives")));
+}
+
+#[test]
+fn unpacked_files_need_room_next_to_the_source() {
+    let dir = Scratch::new();
+    let mut p = fixture(&dir.0, &locked(b"data"));
+    fs::write(dir.0.join(NAME), b"data").unwrap();
+    p.supply(look(&p, &dir.0).unwrap().read().unwrap()).unwrap();
     // The unpacked files stay next to the source: one with its list of
     // checksums and Cargo's marker, the settings and five folders.
     let mut available = roomy();
@@ -378,8 +493,6 @@ fn fetch_binds_origin_sizes_and_locked_bytes() {
             1
         )))
     );
-    drop(cache);
-    assert!(Cache::open(&cache_dir, Id::of(b"foreign"), BUDGET).is_err());
 }
 
 #[test]
@@ -392,12 +505,16 @@ fn cache_rechecks_each_blob_and_separates_build_inputs() {
     let lock = locked(b"rate");
     let original = || fixture(&dir.0, &lock);
     let mut p = original();
-    let key = cache.key(&p);
+    // Nobody else can use the folder meanwhile, and no other scope ever.
+    assert_eq!(Cache::open(&path, scope, BUDGET).err(), Some(Error::Busy));
+    put_file(&dir, b"rate");
+    put(&mut cache, &mut p, &dir.0);
+    let saved = |other: &Proposal| cache.saved(other.review()).unwrap().is_some();
     let mut other = original();
     other.record.manifest_digest = "3".repeat(64).try_into().unwrap();
     other.record.snapshot_digest = other.record.manifest_digest.clone();
-    assert_eq!(cache.key(&other), key);
-    for change in ["recipe", "tools", "platform", "lock", "driver"] {
+    assert!(saved(&other));
+    for change in ["recipe", "tools", "platform", "lock", "driver", "limits"] {
         let mut other = original();
         let r = &mut other.record;
         match change {
@@ -405,30 +522,32 @@ fn cache_rechecks_each_blob_and_separates_build_inputs() {
             "tools" => r.tools.clear(),
             "platform" => r.platform.clear(),
             "lock" => r.lockfiles.clear(),
+            "limits" => r.limits.timeout_seconds += 1,
             _ => r.driver_digest = "0".repeat(64).try_into().unwrap(),
         }
-        assert_ne!(cache.key(&other), key, "{change}");
+        assert!(!saved(&other), "{change}");
     }
-    let other_scope = Cache::open(&dir.0.join("other"), Id::of(b"other"), BUDGET).unwrap();
-    assert_ne!(other_scope.key(&p), key);
-    fs::write(dir.0.join(NAME), b"rate").unwrap();
-    put(&mut cache, &mut p, &dir.0);
+    let scoped = Cache::open(&dir.0.join("other"), Id::of(b"other"), BUDGET).unwrap();
+    assert_ne!(scoped.key(p.review()), cache.key(p.review()));
     drop(cache);
+    let other = Cache::open(&path, Id::of(b"other"), BUDGET);
+    assert_eq!(other.err(), Some(Error::CacheOwner));
     fs::remove_file(dir.0.join(NAME)).unwrap();
     let mut cache = open();
     let mut q = original();
-    assert!(cache.restore(&mut q).unwrap());
+    assert!(restored(&mut cache, &mut q));
     assert_eq!(q.review(), p.review());
-    assert!(q.with_limits(LIMITS).is_err());
+    assert_eq!(q.start.home, p.start.home);
     drop(cache);
     let poison = rusqlite::Connection::open(path.join("packages.sqlite3")).unwrap();
     poison
         .execute(
-            "INSERT INTO archives SELECT bundle, 'extra', body, used, tick FROM archives",
+            "INSERT INTO archives SELECT bundle, 'extra', body, saved, used, tick FROM archives",
             [],
         )
         .unwrap();
-    assert_eq!(open().restore(&mut original()), Err(Error::Storage));
+    let gone = || open().restore(original().review()).unwrap().is_none();
+    assert!(gone());
     poison
         .execute("DELETE FROM archives WHERE file='extra'", [])
         .unwrap();
@@ -436,10 +555,15 @@ fn cache_rechecks_each_blob_and_separates_build_inputs() {
         .execute("UPDATE archives SET body=?1", [&b"fake"[..]])
         .unwrap();
     drop(poison);
-    assert_eq!(
-        open().restore(&mut original()),
-        Err(Error::Package(NAME.into()))
-    );
+    assert!(gone());
+    // A copy that somebody changed is as good as gone. The next one replaces it.
+    put_file(&dir, b"rate");
+    put(&mut open(), &mut original(), &dir.0);
+    assert!(!gone());
+}
+
+fn put_file(dir: &Scratch, data: &[u8]) {
+    fs::write(dir.0.join(NAME), data).unwrap();
 }
 
 #[test]
@@ -463,13 +587,13 @@ fn cache_keeps_recent_bundles_within_both_limits() {
         };
         add(&mut cache, b"aaaa");
         let active = add(&mut cache, b"bbbb");
-        assert!(cache.restore(&mut copy(b"aaaa")).unwrap());
+        assert!(restored(&mut cache, &mut copy(b"aaaa")));
         add(&mut cache, b"cccc");
         let usage = cache.usage().unwrap();
         assert_eq!((usage.entries, usage.bytes), (2, 8));
-        assert!(!cache.restore(&mut copy(b"bbbb")).unwrap());
-        assert!(cache.restore(&mut copy(b"aaaa")).unwrap());
-        assert!(cache.restore(&mut copy(b"cccc")).unwrap());
+        assert!(!restored(&mut cache, &mut copy(b"bbbb")));
+        assert!(restored(&mut cache, &mut copy(b"aaaa")));
+        assert!(restored(&mut cache, &mut copy(b"cccc")));
         assert_eq!(active.start.home.files()[NAME].bytes(), b"bbbb");
         drop(cache);
         let mut smaller = Cache::open(
@@ -482,13 +606,13 @@ fn cache_keeps_recent_bundles_within_both_limits() {
         )
         .unwrap();
         assert_eq!(smaller.usage().unwrap().entries, 1);
-        assert!(smaller.restore(&mut copy(b"cccc")).unwrap());
+        assert!(restored(&mut smaller, &mut copy(b"cccc")));
         drop(smaller);
         let db = rusqlite::Connection::open(path.join("packages.sqlite3")).unwrap();
         db.execute("UPDATE archives SET used=0", []).unwrap();
         drop(db);
         let mut expired = Cache::open(&path, scope, budget).unwrap();
-        assert!(!expired.restore(&mut copy(b"cccc")).unwrap());
+        assert!(!restored(&mut expired, &mut copy(b"cccc")));
     }
 }
 
@@ -519,22 +643,13 @@ fn package_set_is_atomic_and_disposable() {
         .unwrap()
     };
     let mut p = fixture(&dir.0, &lock);
-    assert_eq!(
-        open(1, 131072).local(&mut p, &dir.0).err(),
-        Some(Error::Limit("cache entries"))
-    );
-    assert_eq!(
-        open(2, 131071).local(&mut p, &dir.0).err(),
-        Some(Error::Limit("cache bytes"))
-    );
+    p.supply(look(&p, &dir.0).unwrap().read().unwrap()).unwrap();
+    for (entries, bytes, limit) in [(1, 131072, "cache entries"), (2, 131071, "cache bytes")] {
+        assert_eq!(open(entries, bytes).save(&p), Err(Error::Limit(limit)));
+    }
     let mut cache = open(2, 131072);
-    let fetch = cache.local(&mut p, &dir.0).unwrap();
-    let grant = fetch.digest();
-    fs::write(dir.0.join("extra-1.0.0.crate"), b"changed").unwrap();
-    assert!(fetch.populate(&grant).is_err());
     assert_eq!(cache.usage().unwrap().entries, 0);
-    fs::write(dir.0.join("extra-1.0.0.crate"), &data).unwrap();
-    put(&mut cache, &mut p, &dir.0);
+    cache.save(&p).unwrap();
     let used = cache.usage().unwrap();
     assert_eq!((used.entries, used.bytes), (2, 131072));
     drop(cache);
@@ -560,6 +675,31 @@ fn package_set_is_atomic_and_disposable() {
         .unwrap();
     assert_eq!(calls, 2);
     assert_eq!(result.packages().files()[NAME].bytes(), data);
+}
+
+#[test]
+fn a_disk_that_fills_up_keeps_older_sets_and_no_part_of_a_new_one() {
+    let dir = Scratch::new();
+    let mut cache = Cache::open(&dir.0.join("cache"), Id::of(b"scope"), BUDGET).unwrap();
+    put_file(&dir, b"rate");
+    let small = || fixture(&dir.0, &locked(b"rate"));
+    put(&mut cache, &mut small(), &dir.0);
+    // The first of these two still fits.
+    let files = [("more-1.0.0.crate", 4), (NAME, 1 << 17)];
+    let files = files.map(|(name, size)| (name.to_owned(), File::new(false, &vec![1; size])));
+    let files = Tree::new(files.into()).unwrap();
+    let lock = modernflowbench_core::suite::fixture::cargo_lock(files.files());
+    let mut large = fixture(&dir.0, &lock);
+    large.supply(files).unwrap();
+    cache.fill(8);
+    assert_eq!(cache.save(&large), Err(Error::Storage));
+    assert_eq!(cache.saved(large.review()), Ok(None));
+    assert_eq!(cache.usage().unwrap().entries, 1);
+    assert!(restored(&mut cache, &mut small()));
+    // Somebody makes room.
+    cache.fill(1000);
+    cache.save(&large).unwrap();
+    assert!(restored(&mut cache, &mut large));
 }
 
 /// Folders in the store of a test.
@@ -742,6 +882,47 @@ fn unpacking_needs_room_for_the_archives_and_the_files() {
     );
     let archive_only = short(|room| room.scratch_bytes = 256 << 20);
     assert_eq!(archive_only, Some((ScratchBytes, 4096)));
+}
+
+/// A person is only asked when there is room for the largest packages, because
+/// nobody knows yet what is in the archives.
+#[test]
+fn the_space_for_unknown_files_is_the_most_that_they_can_take() {
+    let dir = Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let archives = archives(&["rate-1.0.0"]);
+    let record = approved(&archives);
+    let blocks = (96 << 20) + 20_000 * 4096;
+    let most = supervisor::Limits {
+        cpu_millis: 1000,
+        ram_bytes: (512 + 96) << 20,
+        processes: 48,
+        scratch_bytes: (256 << 20) + blocks,
+        files: 1 + 40_000,
+    };
+    assert_eq!(Offline::demand(&record, &archives), Some(most));
+    let mut room = roomy();
+    room.available = most;
+    assert!(unpacked(&store, &record, &archives, room).is_ok());
+
+    // They stay next to whatever runs afterwards. The helper ends before.
+    let agent = supervisor::Limits {
+        cpu_millis: 2000,
+        ram_bytes: 1 << 20,
+        processes: 500,
+        scratch_bytes: 1 << 30,
+        files: 7,
+    };
+    let both = supervisor::Limits {
+        ram_bytes: most.ram_bytes,
+        scratch_bytes: (1 << 30) + blocks,
+        files: 7 + 40_000,
+        ..agent
+    };
+    assert_eq!(Offline::beside(&record, &archives, agent), both);
+    let none = Tree::default();
+    assert_eq!(Offline::demand(&approved(&none), &none), None);
+    assert_eq!(Offline::beside(&approved(&none), &none, agent), agent);
 }
 
 #[test]

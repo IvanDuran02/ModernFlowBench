@@ -967,6 +967,20 @@ fn installed_leftovers_never_cost_the_answer() {
         assert!(relay.message() == Some(message), "{body}");
         relay.ends(0);
     }
+    // JSON can write an emoji as two codes, and here each takes seven bytes. One
+    // code alone is no text, and the line would not count with it.
+    for count in 0..14 {
+        let body = format!(r"(r'\ud83d\udce6' * 80_000 + 'x' * {count}).encode()");
+        let mut relay = Relay::patient(&program(&done, &body));
+        let Some(wire::Message::Answer(text, left)) = relay.message() else {
+            panic!("{count}")
+        };
+        let codes = most - count;
+        let kept = codes / 7 * 5 + (codes % 7).min(5) + count;
+        assert_eq!((&*text, left.len()), ("\u{1}", kept), "{count}");
+        assert!(("ud83dudce6".repeat(80_000) + &"x".repeat(count)).ends_with(&left));
+        relay.ends(0);
+    }
     // Even behind the longest answer there is room for all of it.
     let longest = print(wire::MAX_FRAME);
     let mut relay = Relay::patient(&program(&longest, "b'x' * 1_200_000"));

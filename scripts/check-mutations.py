@@ -444,6 +444,8 @@ CASES = [
      "installed_leftovers_are_checked_for_markers"),
     ("cli", "trial/harness/relay.py", "                data = data[1:]\n", "                break\n",
      "installed_leftovers_never_cost_the_answer"),
+    ("cli", "trial/harness/relay.py", "                text.encode()\n", "",
+     "installed_leftovers_never_cost_the_answer"),
     ("cli", "trial/harness/relay.py", "data[begun:most - 1]", "data[begun:]",
      "installed_leftovers_never_cost_the_answer"),
     ("cli", "trial/harness/relay.py", "peer.send(data, socket.MSG_DONTWAIT)", "peer.sendall(data) or len(data)",

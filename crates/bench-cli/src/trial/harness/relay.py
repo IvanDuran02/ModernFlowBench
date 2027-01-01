@@ -155,7 +155,10 @@ def finish(answer):
         data = unsent()
         while data:
             try:
-                fields["dropped"] = json.loads(b'"%b"' % data)
+                text = json.loads(b'"%b"' % data)
+                # Half of an emoji as JSON writes it, which no line can hold.
+                text.encode()
+                fields["dropped"] = text
                 break
             except ValueError:
                 data = data[1:]

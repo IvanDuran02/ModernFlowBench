@@ -693,10 +693,11 @@ impl Draft {
     pub fn excluded(&self) -> &[Exclusion] {
         &self.excluded
     }
-    /// Every task × arm × repetition exactly once, in dispatch order.
+    /// Which place a run would begin with. The whole schedule needs a
+    /// confirmed digest.
     #[must_use]
-    pub fn schedule(&self) -> &[Cell] {
-        &self.schedule
+    pub fn first(&self) -> Option<&Cell> {
+        self.schedule.first()
     }
     /// What each arm starts with. A worker that cannot use one of them must
     /// not get this plan.
@@ -740,7 +741,7 @@ impl Locked {
     /// Every task × arm × repetition exactly once, in dispatch order.
     #[must_use]
     pub fn schedule(&self) -> &[Cell] {
-        self.draft.schedule()
+        &self.draft.schedule
     }
     #[must_use]
     pub fn start(&self, arm: &str) -> Option<&Start> {
@@ -1099,6 +1100,7 @@ mod subscriptions {
         let propose = |req| fixture.propose(req, &mut Parcel).unwrap();
         let draft = propose(request.clone());
         let digest = draft.digest().to_owned();
+        let first = draft.first().cloned();
         let policy = &draft.review()["policy"];
         assert_eq!(policy["format"], "plan-policy-2");
         assert_eq!(policy["approvals"], json!([]));
@@ -1106,6 +1108,7 @@ mod subscriptions {
         assert_eq!(policy["max_calls"], 6 * draft.schedule.len());
         assert_eq!(policy["config"]["max_spend_usd_micros"], Value::Null);
         let locked = draft.lock(&digest).unwrap();
+        assert_eq!(locked.schedule().first(), first.as_ref());
         let objects = locked.objects();
         let record = fetch(&digest, &mut |id| Some(objects.get(id)?.to_vec())).unwrap();
         assert_eq!(record["schema_version"], SUBSCRIPTION);

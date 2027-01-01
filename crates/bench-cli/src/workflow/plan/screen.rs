@@ -170,7 +170,7 @@ pub(super) fn screen(selection: &Selection, inputs: &Inputs, draft: &Draft) -> S
         arms.len(),
         times(selection.repetitions)
     ));
-    if let Some(first) = draft.schedule().first() {
+    if let Some(first) = draft.first() {
         let (task, arm) = (shown(&first.task_id), &first.arm_id);
         lines.push(format!("{INDENT}The first one is {task} in the arm {arm}."));
     }

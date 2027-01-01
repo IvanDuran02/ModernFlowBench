@@ -932,7 +932,11 @@
         },
         {
           "if": { "properties": { "calls": { "contains": { "properties": { "outcome": { "const": "uncertain" } } } } } },
-          "then": { "properties": { "end": { "enum": ["unsettled", "timeout", "cancelled", "interrupted"] } } }
+          "then": {
+            "properties": {
+              "end": { "enum": ["collected", "unusable", "unsettled", "timeout", "cancelled", "interrupted"] }
+            }
+          }
         },
         {
           "if": { "properties": { "retry_of": { "type": "null" } } },

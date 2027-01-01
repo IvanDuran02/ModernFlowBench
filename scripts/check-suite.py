@@ -343,6 +343,33 @@ def derive(fixture, request, prepared=None):
         generated_dirs=generated, activity_rules_digest=rules)
 
 
+def keep_work(found, row, project):
+    """Store the answer and the edit of a trial, and say which tree to grade."""
+    answer = None if row["answer"] is None else found.text(row["answer"])
+    if row["changes"] is None:
+        return answer, None, [], None
+    expected = row["expected"]
+    files = {path: change and f"{int(change['exec'])} {found.text(change['data'])}"
+             for path, change in row["changes"].items()}
+    # Graded on the whole project, whatever this arm started with.
+    whole = {path: f"0 {sha(text)}" for path, text in project.items()}
+    whole.update((path, entry) for path, entry in files.items() if path not in expected["managed"])
+    result = None
+    if not expected["protected"] and not expected["marked"]:
+        result = digest({sha(path): entry for path, entry in whole.items() if entry})
+    blobs = sorted({entry.split()[1] for entry in files.values() if entry})
+    return answer, found.keep(dict(format="edit-1", files=files)), blobs, result
+
+
+def keep_capture(found, ms, parents, blobs, names, arm, project):
+    """The record of a stopped worker. The parents are attempt, plan and suite,
+    and the first two blobs are the edit and the evidence."""
+    return found.record(
+        ms, parents, blobs, kind="capture", **names, plan_digest=parents[1], suite_digest=parents[2],
+        snapshot_digest=digest(tree(project)), profile_digest=arm["profile_digest"],
+        applied_tree_digest=arm["start"], patch_digest=blobs[0], cleanup_digest=blobs[1], stopped=True)
+
+
 def derive_run(fixture, plan, plan_objects, setup):
     """The records of a run of one plan. Which paths an edit may not touch, or
     shares with the difference between two arms, was worked out by hand."""
@@ -363,17 +390,7 @@ def derive_run(fixture, plan, plan_objects, setup):
         found, expected, cell = Objects(), row["expected"], row["place"]
         arm, = (arm for arm in record["arms"] if arm["arm_id"] == cell["arm_id"])
         start = json.loads(plan_objects[arm["profile_digest"]])["source_digest"]
-        answer = None if row["answer"] is None else found.text(row["answer"])
-        edit_digest = result = None
-        if row["changes"] is not None:
-            files = {path: change and f"{int(change['exec'])} {found.text(change['data'])}"
-                     for path, change in row["changes"].items()}
-            edit_digest = found.keep(dict(format="edit-1", files=files))
-            # Graded on the whole project, whatever this arm started with.
-            whole = {path: f"0 {sha(text)}" for path, text in project.items()}
-            whole.update((path, entry) for path, entry in files.items() if path not in expected["managed"])
-            if not expected["protected"] and not expected["marked"]:
-                result = digest({sha(path): entry for path, entry in whole.items() if entry})
+        answer, edit_digest, blobs, result = keep_work(found, row, project)
         pause_reason = None
         if row["duration_ms"] is None:
             pause_reason = "not_applicable" if row["end"] == "not_started" else "coordinator_lost"
@@ -410,12 +427,8 @@ def derive_run(fixture, plan, plan_objects, setup):
                                    "memory_reads", "tool_calls", "child_count"], unknown))
         capture = None
         if edit_digest:
-            blobs = sorted({entry.split()[1] for entry in files.values() if entry})
-            capture = found.record(
-                ms, [attempt, plan, suite], [edit_digest, evidence, *blobs], kind="capture", **names,
-                plan_digest=plan, suite_digest=suite, snapshot_digest=digest(tree(project)),
-                profile_digest=arm["profile_digest"], applied_tree_digest=start, patch_digest=edit_digest,
-                cleanup_digest=evidence, stopped=True)
+            capture = keep_capture(found, ms, [attempt, plan, suite], [edit_digest, evidence, *blobs], names,
+                                   dict(arm, start=start), project)
         trials.append(dict(attempt=attempt, capture=capture, result=result, objects=dict(found)))
     place = dict(task_id="heavy", arm_id="bare", repetition=3)
     assert place in record["schedule"] and all(row["place"] != place for row in fixture["trials"])
@@ -431,7 +444,8 @@ def derive_run(fixture, plan, plan_objects, setup):
 
 def subscription_run(bundle, setup, fixture):
     """Two attempts on the first place, with one reset in between. Then two that
-    ran out of time while the model was busy. No edit."""
+    ran out of time while the model was busy. The last worker had finished its
+    edit before the reply to its last request was there."""
     plan = bundle["plan_digest"]
     record = json.loads(bundle["objects"][plan])
     setup = deepcopy(setup)
@@ -458,49 +472,67 @@ def subscription_run(bundle, setup, fixture):
     lost = dict(value=None, reason="missing")
     early = dict(accepted, model=unknown, output_tokens=unknown)
     late = dict(dict.fromkeys(tokens, lost), outcome="uncertain", model=lost, quota_units=lost)
-    calls += [[dict(early, operation=a * 64), dict(late, operation=b * 64)] for a, b in ("34", "56")]
+    calls += [[dict(early, operation=a * 64), dict(late, operation=b * 64)] for a, b in ("34", "56", "89")]
     # The same request was sent again after its first reply broke off.
     calls[3].insert(1, dict(late, outcome="broken", operation="7" * 64))
     limit = record["cell_limit"]
-    known_tokens = [(known(8), known(4)), (known(16), known(8)), *[(dict(lost, reason="partial"), lost)] * 2]
+    known_tokens = [(known(8), known(4)), (known(16), known(8)), *[(dict(lost, reason="partial"), lost)] * 3]
+    # The last worker adds the missing band. Nobody gave it a file to manage.
+    band = 'UPTO(5, "4")\nUPTO(20, "9")\nUPTO(30, "15")\n'
+    finished = dict(answer="done", changes={"src/rates.def": dict(exec=False, data=band)},
+                    expected=dict(protected=[], managed=[], marked=None, phase="collected"))
+    nothing = dict(answer=None, changes=None, expected=dict(phase="failed"))
+    suite, = (id for id, text in bundle["objects"].items() if text.startswith('{') and
+              json.loads(text).get("kind") == "suite")
     for ordinal, rows in enumerate(calls):
-        repeat, timeout = ordinal == 1, ordinal > 1
-        found, duration = Objects(), [2000, 3000, limit + 20000, limit + 20000][ordinal]
-        name = "1256"[ordinal] * 32
+        repeat, late = ordinal == 1, ordinal > 1
+        found, duration = Objects(), [2000, 3000, limit + 20000, limit + 20000, 2500][ordinal]
+        name = "12569"[ordinal] * 32
+        answer, edit_digest, blobs, tested = keep_work(found, nothing if ordinal < 4 else finished, fixture["project"])
         retry = "1" * 32 if repeat else None
         place = max(0, ordinal - 1)
         observed = dict.fromkeys(["harness_build_digest", "settings_digest", "model_id", "model_release", "effort"],
                                  unknown)
         evidence = found.keep(dict(
             format="trial-3", setup_digest=root, attempt=name, cell=place,
-            end=["interrupted", "exited", "timeout", "timeout"][ordinal],
-            detail=None, duration_ms=duration, paused_ms=0, pause_reason=None, answer_digest=None, edit_digest=None,
-            exit_code=1 if repeat else None, oom_kills=0, proof="emptied", protected=[], managed=[], marked=None,
-            omitted_reason="no_capture", window_digest=("8" if ordinal else "7") * 64, retry_of=retry,
-            gap_ms=known(60000) if repeat else na, allowance_wait_ms=known([1000, 0, 0, 1000][ordinal]),
+            end=["interrupted", "exited", "timeout", "timeout", "collected"][ordinal],
+            detail=None, duration_ms=duration, paused_ms=0, pause_reason=None, answer_digest=answer,
+            edit_digest=edit_digest, exit_code=1 if repeat else None, oom_kills=0, proof="emptied", protected=[],
+            managed=[], marked=None, **(dict(omitted=dict(files=0, bytes=0, folders=dict(
+                paths={}, caches={}, unlisted=0))) if edit_digest else dict(omitted_reason="no_capture")),
+            window_digest=("8" if ordinal else "7") * 64, retry_of=retry,
+            gap_ms=known(60000) if repeat else na, allowance_wait_ms=known([1000, 0, 0, 1000, 0][ordinal]),
             provider_limit=None if ordinal else "allowance", observed=observed, calls=rows))
         # Only the accepted calls used tokens. No call reported the subsets.
         # Nobody knows what an open call or one with a broken reply used.
         used, written = known_tokens[ordinal]
-        subset = lost if timeout else unknown
+        subset = lost if late else unknown
         usage = dict(input_tokens=used, output_tokens=written, reasoning_tokens=subset, cached_input_tokens=subset)
+        names = dict(run_id=run, attempt_id="attempt_" + name, lease_id="lease_" + name)
         attempt = found.record(
-            ms, [parent], [evidence], kind="attempt", run_id=run, attempt_id="attempt_" + name, lease_id="lease_" + name,
+            ms, [parent], [evidence, *filter(None, [answer])], kind="attempt", **names,
             cell=record["schedule"][place], retry_of="attempt_" + retry if repeat else None,
-            phase="failed" if ordinal else "uncertain", provenance="unknown", observed_controls_digest=None,
+            phase=["uncertain", "failed", "failed", "failed", "collected"][ordinal], provenance="unknown", observed_controls_digest=None,
             evidence_digest=evidence,
             observed=dict.fromkeys(["model_id", "model_release", "harness_id", "harness_version", "effort"]),
             usage=dict(usage, cost_usd_micros=unknown, duration_ms=known(duration), basis="subscription",
                        price_version=None, compute_ms=unknown, peak_rss_bytes=unknown),
             context=dict.fromkeys(["supplied_tokens", "loaded_tokens", "skills_available", "skills_activated",
                                    "memory_reads", "tool_calls", "child_count"], unknown))
-        trials.append(dict(attempt=attempt, objects=found, capture=None, result=None))
+        capture = None
+        if edit_digest:
+            arm, = (arm for arm in record["arms"] if arm["arm_id"] == record["schedule"][place]["arm_id"])
+            start = json.loads(bundle["objects"][arm["profile_digest"]])["source_digest"]
+            capture = keep_capture(found, ms, [attempt, plan, suite], [edit_digest, evidence, *blobs], names,
+                                   dict(arm, start=start), fixture["project"])
+        trials.append(dict(attempt=attempt, objects=found, capture=capture, result=tested))
     result = dict(digest=root, setup=setup, trials=trials, objects=objects)
     place = record["schedule"][0]
     rows = [dict(attempt="1" * 32, place=place, end="interrupted", provider_limit="allowance"),
             dict(attempt="2" * 32, place=place, end="exited", expected=dict(phase="failed")),
             *(dict(attempt=name * 32, place=record["schedule"][cell], end="timeout", waited=waited,
-                   expected=dict(phase="failed")) for name, cell, waited in [("5", 1, False), ("6", 2, True)])]
+                   expected=dict(phase="failed")) for name, cell, waited in [("5", 1, False), ("6", 2, True)]),
+            dict(finished, attempt="9" * 32, place=record["schedule"][3], end="collected")]
     derive_grades(dict(fixture, trials=rows), result, regrade=False)
     # By hand: the 1 s wait is inside the first 2 s. Then 60 s away, then 3 s.
     # The grade on the second attempt closes exactly one place in 5 s.
@@ -892,10 +924,25 @@ for grade, actual in zip(pinned, bundles["pinned"], strict=True):
 assert named, "an example with a reason"
 
 subscribed = subscription_run(bundles["subscription"], setup, fixture)
-for trial in subscribed["trials"][2:]:
+
+
+def is_valid(document):
+    """A schema cannot say that nothing follows an open call."""
+    calls = document.get("calls") if document.get("format") == "trial-3" else None
+    return private.is_valid(document) and all(c["outcome"] != "uncertain" for c in (calls or [])[:-1])
+
+
+# Whether the last call was paid is open. The model was too slow either way, and
+# a worker that had finished did not need the reply any more.
+for trial, end in zip(subscribed["trials"][2:], ["timeout", "timeout", "collected"], strict=True):
     late = json.loads(trial["objects"][json.loads(trial["objects"][trial["attempt"]])["evidence_digest"]])
-    # Whether the call was paid is open. The model was too slow either way.
-    assert private.is_valid(late), "An open call has to allow a timeout"
+    assert late["end"] == end and late["calls"][-1]["outcome"] == "uncertain"
+    assert is_valid(late), f"An open call has to allow {end}"
+    assert not is_valid(dict(late, calls=late["calls"][::-1])), f"{end} accepted a call after an open one"
+    assert not is_valid(dict(late, calls=late["calls"][-1:] * 2)), f"{end} accepted two open calls"
+unusable = dict(late, end="unusable", edit_digest=None, omitted_reason="no_capture")
+del unusable["omitted"]
+assert is_valid(unusable), "An edit that nobody can store is the worker's own as well"
 subscription_journal(subscribed)
 validate(subscribed["combined"]["objects"])
 for trial in subscribed["trials"]:
@@ -1049,7 +1096,7 @@ invalid = {
         lambda d: d["calls"][0].update(outcome="uncertain"), lambda d: d["calls"][0].pop("quota_units"),
         lambda d: d["calls"][0]["model"].update(reason="unavailable"),
         lambda d: d["calls"][0]["input_tokens"].update(value=0),
-        # Only a proof of a busy model lets an open call count against the worker.
+        # Only an answer, or a proof of a busy model, lets an attempt with an open call count.
         *(lambda d, change=change: (d.update(dict(provider_limit=None, **change)),
                                     d["calls"][0].update(outcome="uncertain")) for change in [
             dict(end="exited", exit_code=1), dict(end="out_of_memory", oom_kills=1),
@@ -1151,7 +1198,7 @@ for name, changes in invalid.items():
     for n, change in enumerate(changes):
         document = deepcopy(samples[name])
         change(document)
-        assert not private.is_valid(document), f"{name} accepted change {n}"
+        assert not is_valid(document), f"{name} accepted change {n}"
     assert not private.is_valid({**samples[name], "extra": 1}), name
 print("Every object of the suite, five plans, two runs and the grades agrees with an independent derivation.")
 

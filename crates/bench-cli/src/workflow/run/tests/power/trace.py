@@ -60,11 +60,14 @@ def only(numbers):
 
 class Recorder:
     """Every event is a tuple. Files have a number of their own, because the
-    file system gives the number of a deleted one to the next."""
+    file system gives the number of a deleted one to the next. Those on the
+    `disk` of an earlier command keep theirs."""
 
-    def __init__(self, root, marks, sent):
+    def __init__(self, root, marks, sent, disk=None):
         self.root, self.marks, self.sent = root, marks, sent
-        self.events, self.known, self.count = [], {}, 0
+        self.events, self.known = [], {}
+        self.numbers = dict(disk.names(root)) if disk else {}
+        self.count = max(disk.files) + 1 if disk else 0
         self.pending = {}
         self.before = {}
         for folder, names, files in os.walk(root):
@@ -75,10 +78,9 @@ class Recorder:
                     self.new(os.path.join(folder, name))
 
     def new(self, path):
-        self.known[self.inode(path)] = self.count
-        self.before[path] = self.count
-        self.count += 1
-        return self.count - 1
+        number = self.numbers.get(path, self.count)
+        self.known[self.inode(path)] = self.before[path] = number
+        self.count = max(self.count, number + 1)
 
     @staticmethod
     def inode(path, follow=False):
@@ -281,10 +283,10 @@ class Recorder:
             self.events.append(("link", number, *place))
 
 
-def record(command, environment, root, marks, sent):
+def record(command, environment, root, marks, sent, disk=None):
     """The events and the exit code. `sent` in a pipe is a request that leaves,
     and each line in the file `marks` is something that a person has read."""
-    recorder = Recorder(root, marks, sent)
+    recorder = Recorder(root, marks, sent, disk)
     child = os.fork()
     if child == 0:
         try:

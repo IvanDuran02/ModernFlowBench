@@ -174,7 +174,7 @@ If the sandbox stopped at or after the deadline, the coordinator cannot prove wh
 
 **After a crash,** `Runner::open` first stops whatever is left of the last attempt and records it as `interrupted` or `not_started`. Only then it checks the tools and the installed program. If one of them changed, opening fails, but nothing is left open, so the finished trials can be graded and then reported. In a prepared project, grading needs the approved tools as well. Otherwise the run continues with the next free place. On a subscription run, asking for a turn after a runner error also recovers an unfinished attempt. If the service manager cannot say whether everything has stopped, opening fails and nothing is recorded. A sandbox also ends on its own about one minute after the deadline, even if nobody comes back. If the coordinator is lost while a sandbox still starts, its worker finds nobody at the other end and does not run.
 
-**After a loss of power** `bench resume` goes on in the same way. A request is on the disk in the journal and in the ledger before it leaves, so it still counts as possibly made, and it is never sent again. Its attempt has no result, and the next free place follows. If power is lost before the folder of the run is complete, `bench resume` does not know the run, and `bench run` starts it without another question. No request has left by then. The [power lab](#power-lab) tests this with a [model of a disk](#what-the-disk-may-lose). **Nothing here protects against a disk that reports data as stored and then loses it.**
+**After a loss of power** `bench resume` goes on in the same way. A request is on the disk in the journal and in the ledger before it leaves, so it still counts as possibly made, and it is never sent again. Its attempt has no result, and the next free place follows. If power is lost before the folder of the run is complete, `bench resume` does not know the run, and `bench run` starts it. It asks again only if the approval is lost too. No request has left by then, because both commands first make sure that the name of this folder is on the disk. The [power lab](#power-lab) tests this with a [model of a disk](#what-the-disk-may-lose). **Nothing here protects against a disk that reports data as stored and then loses it.**
 
 ## Time and pauses
 
@@ -507,7 +507,8 @@ The [lab](../crates/bench-cli/src/workflow/run/tests/power/lab.py) needs no virt
 1. **Record.** It [follows](../crates/bench-cli/src/workflow/run/tests/power/trace.py) every system call with which a `bench run` of six places changes its private state, and notes when each request can leave. Replaying the list has to give exactly the real folder.
 2. **Cut.** For each moment it builds eight folders that a disk could have kept, by the [model](#what-the-disk-may-lose) below.
 3. **Look.** Both databases must be intact and know every request that can have left. Every grade that the person has seen must be there. The lab also leaves out the `fsync` of nine files and folders, one at a time, and must notice each of them.
-4. **Start again.** For some of the moments the person goes on, with another boot ID and a boot clock that has just begun. No place may be asked for twice, and the run has to end with six grades. The same follows for a loss of power during `bench resume`.
+4. **Start again.** For some of the moments the person goes on, with another boot ID and a boot clock that has just begun. Each place has one call at most, and each call one request at most. A call that was open stays open, and the run has to end with six grades. The same follows for a loss of power during `bench resume`.
+5. **Kill.** The first command ends right after it has given the folder of the ledger or of the run its name, and before that name is safe. The next command works in it, and only then the power is lost. Steps 2 to 4 follow until the second request.
 
 If a system lets only Bubblewrap create namespaces, the boot clock goes on, and the lab says so.
 
@@ -529,7 +530,7 @@ The eight folders of a moment keep these late changes:
 | 5 | only the data |
 | 6 to 8 | a random part, about half. Each name and each block of 512 bytes is decided on its own, so a later write can be there without an earlier one. |
 
-So the lab tries eight cases for each moment and not every possible one. The model also leaves out disks that lose data after an `fsync`, damage to data that was already safe, changes of permissions, and everything outside the private state. It tests no real disk, no real file system and no real start of the computer.
+So the lab tries eight cases for each moment and not every possible one. A command is killed only at the two moments of step 5. The model also leaves out disks that lose data after an `fsync`, damage to data that was already safe, old content of the disk in place of the zeros, changes of permissions, and everything outside the private state. It tests no real disk, no real file system and no real start of the computer.
 
 ### Build output lab
 

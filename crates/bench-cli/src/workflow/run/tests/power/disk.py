@@ -79,6 +79,14 @@ class Disk:
                 content = put(content, part)
         return content
 
+    def names(self, place, number=None):
+        """Each path and its file, as they are while the computer still runs."""
+        number = self.root if number is None else number
+        yield place, number
+        if stat.S_ISDIR(self.files[number].mode):
+            for name, inner in self.content(self.files[number], whole).items():
+                yield from self.names(os.path.join(place, name), inner)
+
     def build(self, place, keep, number=None):
         """Write one possible content of the disk into this new folder."""
         file = self.files[self.root if number is None else number]

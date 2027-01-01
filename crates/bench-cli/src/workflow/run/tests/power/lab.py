@@ -6,7 +6,8 @@ left is forgotten, and none is sent again.
 A run is recorded once. For each moment, the folder is built as a disk could
 have kept it. A look at the databases follows for all of them, and for some a
 new start of the computer, in which the person goes on with the run. The same
-follows for a run that goes on after such a loss, and then loses power again."""
+follows for a run that goes on after such a loss, and then loses power again,
+and for one that goes on after somebody has killed the first command."""
 
 import collections
 import concurrent.futures
@@ -19,6 +20,7 @@ import sqlite3
 import subprocess
 import sys
 import uuid
+from copy import deepcopy
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -65,16 +67,17 @@ def plan():
 
 class Record:
     """Everything that one command did, and the folder before it. Until then,
-    `sent` requests had left, and the person had seen `graded` grades."""
+    `sent` requests had left, and the person had seen `graded` grades. After a
+    killed command, its late changes are still late on the `old` disk."""
 
-    def __init__(self, state, step, sent=0, graded=0):
-        self.sent, self.graded = sent, graded
-        self.before = FOLDER / step / "before"
+    def __init__(self, state, name, step, sent=0, graded=0, old=None):
+        self.sent, self.graded, self.old = sent, graded, old
+        self.before = FOLDER / name / "before"
         self.before.parent.mkdir()
         shutil.copytree(state, self.before, symlinks=True)
         (BASE / "work/said").write_text("")
         said = f"{BASE}/work/said"
-        recorder, code = trace.record(command(), environment(step), str(state), said, b"/v1/chat/completions")
+        recorder, code = trace.record(command(), environment(step), str(state), said, b"/v1/chat/completions", old)
         assert code == 0, "the recorded command failed"
         self.events = recorder.events
         self.start = {path.replace(str(state), str(self.before), 1): n for path, n in recorder.before.items()}
@@ -88,7 +91,8 @@ class Record:
         """The disk before each event, how many requests can have left, and how
         many grades the person has seen. `without` ignores the fsyncs of files
         whose first name ends like this."""
-        now, sent, graded = disk.Disk(str(self.before), self.start), self.sent, self.graded
+        now = deepcopy(self.old) if self.old else disk.Disk(str(self.before), self.start)
+        sent, graded = self.sent, self.graded
         names = {number: path for path, number in self.start.items()}
         for at, event in enumerate(self.events):
             yield at, now, sent, graded
@@ -149,7 +153,8 @@ def rows(path, sql):
 def look(state):
     run = next((path for path in state.glob("runs/run_*")), state / "none")
     return {
-        "ledger": rows(state / "broker/runner.sqlite3", "SELECT operation FROM dispatch"),
+        "ledger": rows(state / "broker/runner.sqlite3", "SELECT operation, lease_id FROM dispatch"),
+        "open calls": rows(state / "broker/runner.sqlite3", "SELECT operation FROM unresolved"),
         "journal": rows(run / "run.sqlite3", "SELECT id FROM operation"),
         "grades": rows(run / "grades.sqlite3", "SELECT * FROM grade"),
     }
@@ -205,7 +210,10 @@ def boot(task):
         if ran.get("code") is not None:
             break
     after = look(state)
-    problems = [f"{total} requests for {PLACES} places"] if total > PLACES else []
+    # Each place has one call at most, and each call at most one request.
+    calls = after["ledger"]
+    once = total <= len(calls) == len({place for _, place in calls})
+    problems = [] if once else [f"{total} requests for {calls}"]
     if ran.get("code") not in (0, 3) or ran["places"] != [PLACES, PLACES]:
         problems.append("the run did not end")
     problems += [f"{name} is lost" for name in lost(after, total, PLACES)]
@@ -219,8 +227,6 @@ def start(copy, step):
     just begun. Everything else lies where it was."""
     (copy / "boot").write_text(f"{uuid.uuid4()}\n")
     shown = [PROGRAM.parent, HERE.parents[3]]
-    # The tools of the plan. The rest of .cargo can hold a sign-in and packages.
-    shown += [path for path in (Path.home() / ".rustup", Path.home() / ".cargo/bin") if path.is_dir()]
     links = [["--symlink", f"usr/{name}", f"/{name}"] for name in ("bin", "lib", "lib64")]
     sandbox = ["bwrap", "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent",
                "--ro-bind", "/usr", "/usr", *sum(links, []), "--ro-bind", "/etc", "/etc",
@@ -245,7 +251,7 @@ def every(pool, without=None):
     return sum(count for count, _, _ in parts), first
 
 
-def check(record, tasks):
+def check(record, tasks, lazy=()):
     """All looks, and a new start of the computer for some of the moments."""
     global RECORD
     RECORD = record
@@ -255,10 +261,9 @@ def check(record, tasks):
         count, first = every(pool)
         assert not first, f"lost at {first}"
         print(f"Looked at {count} possible disks. Every request that may have left is on record.", flush=True)
-        if record.sent == 0:
-            for name in LAZY:
-                assert every(pool, name)[1], f"nobody notices that the fsync of {name} is missing"
-            print(f"Without the fsyncs of any of {len(LAZY)} places, something is lost.", flush=True)
+        for name in lazy:
+            assert every(pool, name)[1], f"nobody notices that the fsync of {name} is missing"
+            print(f"Without the fsyncs of {name}, something is lost.", flush=True)
         ends = collections.Counter()
         for at, name, problems, said in pool.map(boot, tasks):
             assert not problems, f"{problems} with {name} at {at}: {said}"
@@ -266,27 +271,48 @@ def check(record, tasks):
     print(f"Started the computer again {len(tasks)} times. No place was asked for twice. {dict(ends)}", flush=True)
 
 
+def killed(first, state):
+    """Somebody kills the first command right after it has given a folder its
+    name. The computer goes on, and so does the person. Then power is lost."""
+    for at, event in enumerate(first.events):
+        if event[0] != "move":
+            continue
+        name = event[-1]
+        step, lazy = ("resume", "/runs") if name.startswith("run_") else ("run", "/before")
+        print(f"The first command ends after the name {name.split('_')[0]}.", flush=True)
+        now, *known = first.at(at + 1)
+        shutil.rmtree(state)
+        now.build(state, disk.whole)
+        record = Record(state, f"killed-{at}", step, *known, now)
+        sent = [at for at, event in enumerate(record.events) if event[0] == "sent"]
+        # What follows is the same as above.
+        del record.events[sent[1] + 1:]
+        check(record, [(at + 1, "nothing") for at in sent[:2]], [lazy])
+
+
 def main():
     global CLOCK
     CLOCK = fresh_clock()
     state = plan()
-    record = Record(state, "run")
+    first = record = Record(state, "run", "run")
     sent = [at for at, event in enumerate(record.events) if event[0] == "sent"]
     assert len(sent) == PLACES, "one request for each place"
     # Everything until the first grade, and later only around each request.
     graded = next(at for at, event in enumerate(record.events) if event[0] == "said")
     moments = [at + 1 for at, event in enumerate(record.events[:graded]) if event[0] in ("sync", "sent")]
     moments += [at + more for at in sent[1:] for more in (0, 1, 8)]
-    check(record, [(at, name) for at in moments for name in ("nothing", "parts 0")])
+    check(record, [(at, name) for at in moments for name in ("nothing", "parts 0")], LAZY)
 
     # The third request may have left. Its answer is lost.
     now, *known = record.at(sent[2] + 1)
     shutil.rmtree(state)
     now.build(state, disk.Keep(False, False))
-    record = Record(state, "resume", *known)
-    first = next(at for at, event in enumerate(record.events) if event[0] == "sent")
-    moments = [at + 1 for at, event in enumerate(record.events[:first + 1]) if event[0] in ("sync", "sent")]
+    record = Record(state, "resume", "resume", *known)
+    leaves = next(at for at, event in enumerate(record.events) if event[0] == "sent")
+    moments = [at + 1 for at, event in enumerate(record.events[:leaves + 1]) if event[0] in ("sync", "sent")]
     check(record, [(at, "nothing") for at in moments])
+
+    killed(first, state)
     print("The boot clock " + ("began again each time." if CLOCK else "went on, because this system allows no other one."))
 
 

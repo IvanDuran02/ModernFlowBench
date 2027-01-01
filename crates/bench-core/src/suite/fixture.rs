@@ -366,6 +366,7 @@ pub fn subscription_request() -> Request {
         calls_per_attempt: 3,
         max_retries: 1,
         model: None,
+        provider_wait_seconds: Some(super::PROVIDER_WAIT_SECONDS),
     });
     request
 }
@@ -377,6 +378,13 @@ pub fn subscription_plan() -> Locked {
         .unwrap();
     let digest = draft.digest().to_owned();
     draft.lock(&digest).unwrap()
+}
+
+/// The plan of an earlier version for such a request. Waiting for the provider
+/// does not move a deadline there.
+#[must_use]
+pub fn earlier_subscription_plan(request: Request) -> Locked {
+    super::plan::without_provider_wait(request, &super::activity::rules_digest())
 }
 
 /// The plan for [`request`].

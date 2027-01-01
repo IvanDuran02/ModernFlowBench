@@ -984,7 +984,7 @@ fn a_pause_after_the_last_poll_counts_until_the_stop() {
     let scratch = crate::broker::tests::Scratch::new();
     let unit = test_unit(&scratch.0, "populated 0\n");
     // One poll sees the empty group. The coordinator then stalls for 1.1 s.
-    let watch = Watch::scripted(&[(5, 5), (1_105, 1_105)]);
+    let watch = Watch::scripted(&[(5, 5), (1_105, 1_105)], super::TimeLimit::at(i64::MAX));
     let stopped = unit.stop(Some(&watch)).unwrap();
     assert_eq!(stopped.at, 1_105);
     assert_eq!(watch.paused_ms(stopped.at as u64), 1_100);
@@ -995,7 +995,7 @@ fn a_sandbox_that_was_halted_keeps_its_time_and_its_counts() {
     let scratch = crate::broker::tests::Scratch::new();
     let unit = test_unit(&scratch.0, "populated 1\noom_kill 1\n");
     // Something still runs in it, so nobody may say that it has ended.
-    let begun = Watch::new(super::Reading::now());
+    let begun = Watch::new(super::Reading::now(), super::TimeLimit::at(i64::MAX));
     let ended = std::thread::scope(|scope| {
         scope.spawn(|| {
             sleep(Duration::from_millis(300));
@@ -1019,7 +1019,7 @@ fn polling_a_live_group_is_not_a_pause() {
     let events = scratch.0.join("cgroup.events");
     let unit = test_unit(&scratch.0, "populated 1\n");
     let start = super::Reading::now();
-    let watch = Watch::new(start);
+    let watch = Watch::new(start, super::TimeLimit::at(i64::MAX));
     // The worker closed its socket but the group is still populated.
     assert!(!unit.ended(&watch));
     // The group also takes time to empty after the final stop request.

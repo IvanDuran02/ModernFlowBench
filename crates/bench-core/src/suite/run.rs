@@ -461,7 +461,8 @@ pub struct Run {
 }
 
 /// Whether something like this can have happened to a worker with `limit`
-/// milliseconds. Nobody may blame it without evidence that it was at fault.
+/// milliseconds, including what it got back for waiting. Nobody may blame it
+/// without evidence that it was at fault.
 fn consistent(report: &Report, edited: bool, limit: u64, requests: u64) -> bool {
     let answered = report.answer.is_some();
     let asked = !report.operations.is_empty();
@@ -661,23 +662,21 @@ impl Run {
         }
         let cell = plan.schedule().get(report.cell);
         let cell = cell.ok_or(Refusal::Format("cell"))?;
-        let requests = match (plan.subscription(), &format) {
+        let (requests, back) = match (plan.subscription(), &format) {
             (Some(route), TrialFormat::Subscription { provider, .. })
                 if provider.valid(route, &report) =>
             {
-                route.operation_limit()
+                let back = plan.given_back_ms(provider.waited_ms());
+                (route.operation_limit(), back)
             }
             (None, TrialFormat::Legacy | TrialFormat::Current(_)) => {
-                self.setup.limits.inference.map_or(0, |q| q.requests)
+                let quota = self.setup.limits.inference;
+                (quota.map_or(0, |q| q.requests), 0)
             }
             _ => return Err(Refusal::Format("subscription trial")),
         };
-        if !consistent(
-            &report,
-            left.is_some(),
-            1000 * plan.timeout_seconds(),
-            requests,
-        ) {
+        let limit = 1000 * plan.timeout_seconds() + back;
+        if !consistent(&report, left.is_some(), limit, requests) {
             return Err(Refusal::Format("report"));
         }
         let edit = left
@@ -957,7 +956,7 @@ impl Trial {
             // There was no connection for too long.
             End::Interrupted => provider.provider_limit.is_none() && unconnected,
             // It was still missing when the time ran out.
-            End::Timeout => provider.waited() && unconnected,
+            End::Timeout => provider.waited_ms() > 0 && unconnected,
             _ => false,
         }
     }

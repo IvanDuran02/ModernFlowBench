@@ -55,7 +55,7 @@ use std::{
     },
     time::Duration,
 };
-use watch::{Reading, Watch};
+use watch::{Mark, Reading, TimeLimit, Watch};
 
 pub use disks::{Visible, visible};
 pub use journal::{
@@ -526,7 +526,8 @@ impl<'p> Runner<'p> {
 
     /// The last attempt has a result, but nobody knows how its last call ended,
     /// or whether the connection was still there. The record alone cannot say
-    /// that, because a slow model leaves the same call open.
+    /// that, because a slow model leaves the same call open. It looks nearly the
+    /// same as well if the last call had no time left to go.
     #[must_use]
     pub fn lost_a_reply(&self) -> bool {
         self.lost.get()
@@ -596,6 +597,16 @@ impl<'p> Runner<'p> {
         }
     }
 
+    /// When the time of an attempt is over that starts now.
+    fn limit(&self, began: i64) -> TimeLimit {
+        let back = self.plan.subscription();
+        let back = back.and_then(|route| route.provider_wait_seconds);
+        TimeLimit {
+            first: began + 1000 * self.plan.timeout_seconds() as i64,
+            back: back.map(|seconds| 1000 * seconds as i64),
+        }
+    }
+
     fn carry_out(
         &self,
         turn: &Turn,
@@ -623,7 +634,8 @@ impl<'p> Runner<'p> {
         if approved != self.run.setup().limits.inference {
             return Err(Error::Scope);
         }
-        let seconds = self.plan.timeout_seconds();
+        // Nobody knows before how long it has to wait for its provider.
+        let seconds = self.plan.longest_seconds();
         if let Some(inference) = &inference {
             let through = boot_ms() + 1000 * (seconds + GRACE_SECONDS) as i64;
             let scope = inference.lease.scope();
@@ -791,13 +803,15 @@ impl<'p> Runner<'p> {
         // Activity, the watch and the deadline share one origin. Waiting
         // for the pool after the launch record is outside the worker's time.
         let began = start_time.ms();
-        let deadline = began + 1000 * seconds as i64;
+        #[cfg(test)]
+        let began = began - tests::WAITED.get();
+        let limit = self.limit(began);
         if let Some(approval) = &mut inference {
             approval.lease.begin_attempt(began);
         }
         // Later than that, the worker could outlive its sandbox or approval.
-        let last_reply = pooled::latest_stop(pool, inference.as_deref(), service_end);
-        let last_reply = last_reply.unwrap_or(deadline);
+        let latest = pooled::latest_stop(pool, inference.as_deref(), service_end);
+        let after = latest.map_or(0, |latest| latest - limit.last());
         let record = self.plan.activity_rules_digest().is_some() && recording::enabled();
         let sampler = if record && inference.is_some() {
             recording::sampler::Sampler::start(room.sample_root(), self.plan.generated_dirs())
@@ -813,7 +827,7 @@ impl<'p> Runner<'p> {
                 return false;
             };
             watch.end(at);
-            if at < deadline {
+            if at < watch.deadline() {
                 *edited.lock().unwrap() = room.sample_root().as_ref().map(edit);
             }
             true
@@ -827,12 +841,11 @@ impl<'p> Runner<'p> {
             halt: &halt,
             session: &turn.attempt,
             heard: Mutex::default(),
-            deadline,
-            last_reply,
-            offline: None,
+            after,
+            offline: Default::default(),
             breaks: Default::default(),
             cancel,
-            watch: Watch::new(start_time),
+            watch: Watch::new(start_time, limit),
             timing: Default::default(),
             on_wait: RefCell::new(on_wait),
             pending: None,
@@ -852,8 +865,9 @@ impl<'p> Runner<'p> {
         };
         #[cfg(test)]
         {
+            talk.watch.waited_before(tests::WAITED.take());
             talk.operations = tests::UNSENT_ROWS.take().map_or(0, |rows| rows());
-            talk.offline = tests::OFFLINE.take();
+            talk.offline.set(tests::OFFLINE.take());
             talk.breaks.all = tests::BROKEN.take();
         }
         let mut ended = talk.run(&task, inference.as_deref_mut());
@@ -867,6 +881,9 @@ impl<'p> Runner<'p> {
         self.lost.set(timing.lost && ended.is_ok());
         let recorder = talk.recorder;
         let watch = talk.watch;
+        timing.wait_ms = watch.waited_ms();
+        // No wait can move it any more.
+        let deadline = watch.deadline();
         let absent = watch.absent();
         let pending = talk.pending;
         // After a good summary OpenCode always asks for the next step.
@@ -1005,6 +1022,9 @@ impl<'p> Runner<'p> {
                 (report.end, report.detail) = (end, Some(detail));
             }
             Err((end, detail)) => (report.end, report.detail) = (end, Some(detail)),
+        }
+        if report.end == End::Timeout && timing.unconnected {
+            self.lost.set(true);
         }
         drop(project);
         let evidence = recorder.map(|recorder| recorder.finish(&report, &watch, stopped.scratch));
@@ -1200,11 +1220,11 @@ struct Talk<'a> {
     /// Whether the last request asked for a summary of the conversation, if
     /// this program's way of asking is known.
     summary: Option<bool>,
-    deadline: i64,
-    /// A reply to a request that was sent in time may arrive until then.
-    last_reply: i64,
+    /// A reply to a request that was sent in time may still arrive this long
+    /// after the deadline.
+    after: i64,
     /// Start of the first try to reach a provider that nobody has reached since.
-    offline: Option<i64>,
+    offline: std::cell::Cell<Option<i64>>,
     breaks: subscription::Breaks,
     cancel: &'a AtomicBool,
     watch: Watch,
@@ -1225,6 +1245,8 @@ struct Exchange {
     unknown: Option<Missing>,
     /// The model was provably still writing after the deadline.
     late: bool,
+    /// A provider got the request.
+    sent: bool,
 }
 
 fn marked(what: &str) -> (End, String) {
@@ -1282,10 +1304,14 @@ impl Talk<'_> {
         let now = boot_ms();
         let left = |until: i64| Duration::from_millis((until - now).max(0) as u64);
         let left = Left {
-            send: left(self.deadline),
-            reply: left(self.last_reply),
+            send: left(self.watch.deadline()),
+            reply: left(self.last_reply()),
         };
         (left.reply > Duration::ZERO).then_some(left)
+    }
+
+    fn last_reply(&self) -> i64 {
+        self.watch.deadline() + self.after
     }
 
     /// Returns the answer of the worker, or why there is none.
@@ -1426,7 +1452,8 @@ impl Talk<'_> {
     /// lost in between or during the call, its successor knows the request, and
     /// nobody sends it again.
     fn dispatch(&self, to: &mut Inference<'_>, request: Request, input: &str) -> Ended<Exchange> {
-        let (mut text, mut unknown, mut late) = (String::new(), None, false);
+        let (mut text, mut unknown) = (String::new(), None);
+        let (mut late, mut sent) = (false, false);
         let monitor = Calling {
             talk: self,
             approval: Some(Approval {
@@ -1437,6 +1464,7 @@ impl Talk<'_> {
         };
         let provider = &mut *to.provider;
         let send = |call: &broker::Call<'_>| {
+            sent = true;
             let mut outcome = provider.send(input, call);
             // The broker only needs the receipt. Even a reply that nobody may
             // use any more says what the call has used.
@@ -1466,6 +1494,7 @@ impl Talk<'_> {
             text,
             unknown,
             late,
+            sent,
         })
     }
 
@@ -1474,11 +1503,11 @@ impl Talk<'_> {
         if let Some(pool) = self.pool {
             pool.unexpired()?;
         }
-        let now = self.watch.look();
+        let over = self.watch.over();
         if self.cancel.load(Ordering::Relaxed) {
             return Err((End::Cancelled, "cancelled".into()));
         }
-        if now >= self.deadline {
+        if over {
             return Err((End::Timeout, "no answer in time".into()));
         }
         Ok(())

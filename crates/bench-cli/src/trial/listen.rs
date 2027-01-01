@@ -2,7 +2,8 @@
 //! provider. Its answer ends the attempt at once, and its edit counts from
 //! then on. The open call goes on until its bill is here.
 use super::{
-    CallMonitor, End, Ended, Inference, Installed, Left, Locked, Talk, Wait, Watch, again, boot_ms,
+    CallMonitor, End, Ended, Inference, Installed, Left, Locked, Outcome, Talk, Wait, Watch, again,
+    boot_ms,
     broker::{Broker, Lease},
     decode, harness, sandbox, wire,
 };
@@ -147,7 +148,6 @@ pub(super) struct Ear<'a> {
     stream: &'a UnixStream,
     /// Most requests, or `None` while the worker has no open one.
     cap: Option<u64>,
-    deadline: i64,
     watch: &'a Watch,
     cancel: &'a AtomicBool,
     approval: Option<Approval<'a>>,
@@ -179,9 +179,9 @@ impl Ear<'_> {
         let mut part = [0; 1 << 14];
         loop {
             // Nobody can say that a later line came in time.
-            let in_time = self.watch.look() < self.deadline;
+            let too_late = self.watch.over();
             let mut heard = self.heard();
-            if !in_time || heard.end.is_some() || heard.full {
+            if too_late || heard.end.is_some() || heard.full {
                 return false;
             }
             let next = |cap| heard.next(self.program, self.plan, self.session, cap);
@@ -250,7 +250,6 @@ impl Talk<'_> {
             session: self.session,
             stream: self.stream,
             cap: self.pending.map(|(_, cap)| cap),
-            deadline: self.deadline,
             watch: &self.watch,
             cancel: self.cancel,
             approval,
@@ -326,6 +325,12 @@ impl CallMonitor for Calling<'_, '_> {
         self.talk.valid().is_ok()
     }
 
+    fn deadline(&self) -> Option<i64> {
+        // A wait that goes on has moved it since the last look.
+        self.talk.watch.look();
+        Some(self.talk.watch.deadline())
+    }
+
     /// The provider asks this again and again, so it is also the time to say
     /// that only the bill is missing.
     fn left(&self) -> Option<Left> {
@@ -334,17 +339,22 @@ impl CallMonitor for Calling<'_, '_> {
             let mut heard = self.talk.heard.lock().unwrap();
             let done = heard.halted && heard.end.as_ref().is_some_and(Result::is_ok);
             if done && !std::mem::replace(&mut heard.told, true) {
-                (self.talk.on_wait.borrow_mut())(Wait::Bill(self.talk.last_reply));
+                (self.talk.on_wait.borrow_mut())(Wait::Bill(self.talk.last_reply()));
             }
         }
         left
     }
 
-    fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
+    fn during_reply(&self, reply: impl FnOnce() -> Outcome) -> Outcome {
         let talk = self.talk;
-        let wait = || match &talk.recorder {
-            Some(recorder) => recorder.model(reply),
-            None => reply(),
+        let wait = || {
+            let began = talk.go_on();
+            let outcome = match &talk.recorder {
+                Some(recorder) => recorder.model(reply),
+                None => reply(),
+            };
+            talk.returned(&outcome, began);
+            outcome
         };
         talk.watch.during(|| talk.ear(self.approval).during(wait))
     }

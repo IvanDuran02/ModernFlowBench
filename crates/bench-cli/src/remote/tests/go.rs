@@ -25,6 +25,7 @@ fn brief(outcome: &Outcome) -> String {
         }
         Outcome::Refused(refusal) => format!("{refusal:?}"),
         Outcome::Unsent => "unsent".into(),
+        Outcome::NoTime => "no time".into(),
         Outcome::Late => "late".into(),
         Outcome::Broken { retry_at_boot_ms } => format!("broken {retry_at_boot_ms:?}"),
         Outcome::Uncertain { retry_at_boot_ms } => format!("uncertain {retry_at_boot_ms:?}"),
@@ -175,6 +176,7 @@ fn remote_answer_counts_only_with_proof() {
             "unsent",
         ),
         (Sent::Unsent(Reason::Stopped), Case::TooLate, "unsent"),
+        (Sent::Unsent(Reason::NoTime), Case::TooLate, "no time"),
         (Sent::Unsent(Reason::Tool), Case::Program, "unsent"),
         (Sent::Unsent(Reason::Request), Case::BadRequest, "unsent"),
         (unknown(Reason::Stopped), Case::Slow, nothing),

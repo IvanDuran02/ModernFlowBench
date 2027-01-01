@@ -1,5 +1,8 @@
 use super::*;
-use modernflowbench_core::suite::fixture::{Fixture, Parcel, request};
+use modernflowbench_core::suite::{
+    Request,
+    fixture::{Fixture, Parcel, earlier_subscription_plan, request},
+};
 use serde_json::Value;
 
 pub(crate) fn example() -> Value {
@@ -15,7 +18,7 @@ pub(crate) fn plan(agent: &Preset) -> Locked {
     planned(agent, |_| ())
 }
 
-fn planned(agent: &Preset, change: impl FnOnce(&mut Subscription)) -> Locked {
+fn asking(agent: &Preset, change: impl FnOnce(&mut Subscription)) -> Request {
     let pin = |text: &str| Sha::try_from(digest(&json!(text))).unwrap();
     let mut request = request();
     request.config.config_version = "subscription-1".into();
@@ -24,7 +27,12 @@ fn planned(agent: &Preset, change: impl FnOnce(&mut Subscription)) -> Locked {
     change(&mut route);
     request.config.subscription = Some(route);
     request.expected = agent.identity();
-    let draft = Fixture::load().propose(request, &mut Parcel).unwrap();
+    request
+}
+
+fn planned(agent: &Preset, change: impl FnOnce(&mut Subscription)) -> Locked {
+    let draft = Fixture::load().propose(asking(agent, change), &mut Parcel);
+    let draft = draft.unwrap();
     let digest = draft.digest().to_owned();
     draft.lock(&digest).unwrap()
 }
@@ -243,6 +251,10 @@ fn a_plan_of_an_earlier_version_still_has_its_agent() {
     assert_eq!(asked(&plan(&agent)), Some(agent.model.clone()));
     let old = planned(&agent, |route| route.model = None);
     assert!(agent.belongs(&old) && asked(&old).is_none());
+    // Nor did they say what a wait does to the time of an attempt.
+    let old = earlier_subscription_plan(asking(&agent, |_| ()));
+    assert_eq!(old.subscription().unwrap().provider_wait_seconds, None);
+    assert!(agent.belongs(&old));
     // The short names are the same, the exact ones are not.
     let respelled = agent.model.to_uppercase();
     let other = planned(&agent, |route| route.model = Some(respelled));

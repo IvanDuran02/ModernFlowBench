@@ -442,12 +442,16 @@ def derive_run(fixture, plan, plan_objects, setup):
     return dict(digest=root, setup=setup, trials=trials, objects=dict(objects), unrun=dict(digest=cell, objects=unused))
 
 
-def subscription_run(bundle, setup, fixture):
+def subscription_run(bundle, setup, fixture, waits):
     """Two attempts on the first place, with one reset in between. Then two that
-    ran out of time while the model was busy. The last worker had finished its
-    edit before the reply to its last request was there."""
+    ran out of time while the model was busy, after these waits. The last worker
+    had finished its edit before the reply to its last request was there."""
     plan = bundle["plan_digest"]
     record = json.loads(bundle["objects"][plan])
+    # Only a plan with this number gives back what an attempt had to wait.
+    config = json.loads(bundle["objects"][record["policy_digest"]])["config"]
+    back = 1000 * config["subscription"].get("provider_wait_seconds", 0)
+    waits = [1000, 0, *waits, 0]
     setup = deepcopy(setup)
     setup["limits"]["inference"].update(requests=3, units=3)
     run = "run_" + setup["stamp"]["namespace"]
@@ -476,7 +480,7 @@ def subscription_run(bundle, setup, fixture):
     calls += [[dict(early, operation=a * 64), dict(late, operation=b * 64)] for a, b in ("34", "56", "89")]
     # The same request was sent again after its first reply broke off.
     calls[3].insert(1, dict(late, outcome="broken", operation="7" * 64))
-    limit = record["cell_limit"]
+    limits = [record["cell_limit"] + min(wait, back) for wait in waits]
     known_tokens = [(known(8), known(4)), (known(16), known(8)), *[(dict(lost, reason="partial"), lost)] * 3]
     # The last worker adds the missing band. Nobody gave it a file to manage.
     band = 'UPTO(5, "4")\nUPTO(20, "9")\nUPTO(30, "15")\n'
@@ -487,7 +491,7 @@ def subscription_run(bundle, setup, fixture):
               json.loads(text).get("kind") == "suite")
     for ordinal, rows in enumerate(calls):
         repeat, late = ordinal == 1, ordinal > 1
-        found, duration = Objects(), [2000, 3000, limit + 20000, limit + 20000, 2500][ordinal]
+        found, duration = Objects(), [2000, 3000, limits[2] + 20000, limits[3], 2500][ordinal]
         name = "12569"[ordinal] * 32
         answer, edit_digest, blobs, tested = keep_work(found, nothing if ordinal < 4 else finished, fixture["project"])
         retry = "1" * 32 if repeat else None
@@ -502,7 +506,7 @@ def subscription_run(bundle, setup, fixture):
             managed=[], marked=None, **(dict(omitted=dict(files=0, bytes=0, folders=dict(
                 paths={}, caches={}, unlisted=0))) if edit_digest else dict(omitted_reason="no_capture")),
             window_digest=("8" if ordinal else "7") * 64, retry_of=retry,
-            gap_ms=known(60000) if repeat else na, allowance_wait_ms=known([1000, 0, 0, 1000, 0][ordinal]),
+            gap_ms=known(60000) if repeat else na, allowance_wait_ms=known(waits[ordinal]),
             provider_limit=None if ordinal else "allowance", observed=observed, calls=rows))
         # Only the accepted calls used tokens. No call reported the subsets.
         # Nobody knows what an open call or one with a broken reply used.
@@ -531,8 +535,8 @@ def subscription_run(bundle, setup, fixture):
     place = record["schedule"][0]
     rows = [dict(attempt="1" * 32, place=place, end="interrupted", provider_limit="allowance"),
             dict(attempt="2" * 32, place=place, end="exited", expected=dict(phase="failed")),
-            *(dict(attempt=name * 32, place=record["schedule"][cell], end="timeout", waited=waited,
-                   expected=dict(phase="failed")) for name, cell, waited in [("5", 1, False), ("6", 2, True)]),
+            *(dict(attempt=name * 32, place=record["schedule"][cell], end="timeout", excused=waits[cell + 1] > back,
+                   expected=dict(phase="failed")) for name, cell in [("5", 1), ("6", 2)]),
             dict(finished, attempt="9" * 32, place=record["schedule"][3], end="collected")]
     derive_grades(dict(fixture, trials=rows), result, regrade=False)
     # By hand: the 1 s wait is inside the first 2 s. Then 60 s away, then 3 s.
@@ -730,7 +734,7 @@ def derive_grades(fixture, run, regrade=True, pin=None):
                 reason = "verified" if all(r in met or not r["mandatory"] for r in required) else "requirement"
                 if regression == "major":
                     reason = "regression"
-        elif row.get("provider_limit") or row.get("waited"):
+        elif row.get("provider_limit") or row.get("excused"):
             reason = "infra"
         elif row["expected"]["phase"] == "failed":
             reason = "task_timeout" if row["end"] == "timeout" else "abandoned"
@@ -835,11 +839,16 @@ def validate(objects):
 portable = check(bundles["portable"], fixture, dict(request, config=dict(request["config"], repetitions=3)))
 declaration = dict(billing="subscription", provider_digest=sha("provider"), account_digest=sha("account"),
                    destination_digest=sha("destination"), harness_build_digest=sha("worker"),
-                   settings_digest=sha("settings"), repository="none", calls_per_attempt=3, max_retries=1)
+                   settings_digest=sha("settings"), repository="none", calls_per_attempt=3, max_retries=1,
+                   provider_wait_seconds=600)
 subscription_request = dict(request, expected=dict(request["expected"], effort="low"),
                             config=dict(request["config"], config_version="subscription-1",
                                         max_spend_usd_micros=None, subscription=declaration))
 assert check(bundles["subscription"], fixture, subscription_request) == portable
+# Earlier versions did not give back what an attempt had to wait for its provider.
+earlier = deepcopy(subscription_request)
+del earlier["config"]["subscription"]["provider_wait_seconds"]
+assert check(bundles["earlier"], fixture, earlier) == portable
 # A model without levels of effort. The provider decides, so nothing may claim a match.
 unset = dict(subscription_request, expected=dict(subscription_request["expected"], effort=None))
 assert check(bundles["unset_effort"], fixture, unset) == portable
@@ -924,7 +933,8 @@ for grade, actual in zip(pinned, bundles["pinned"], strict=True):
     named += broken
 assert named, "an example with a reason"
 
-subscribed = subscription_run(bundles["subscription"], setup, fixture)
+subscribed = subscription_run(bundles["subscription"], setup, fixture, [600_000, 600_001])
+earlier = subscription_run(bundles["earlier"], setup, fixture, [0, 1000])
 
 
 def is_valid(document):
@@ -944,18 +954,21 @@ for trial, end in zip(subscribed["trials"][2:], ["timeout", "timeout", "collecte
 unusable = dict(late, end="unusable", edit_digest=None, omitted_reason="no_capture")
 del unusable["omitted"]
 assert is_valid(unusable), "An edit that nobody can store is the worker's own as well"
-subscription_journal(subscribed)
-validate(subscribed["combined"]["objects"])
-for trial in subscribed["trials"]:
-    for grade in trial["grades"]:
-        validate(grade["objects"])
-        validate(grade["cell"]["objects"])
-for part, stored in zip([subscribed, *subscribed["trials"]],
-                        [bundles["subscription_run"], *bundles["subscription_run"]["trials"]], strict=True):
-    validate(part["objects"])
-    for id, text in part["objects"].items():
-        assert stored["objects"].get(id) == text, f"Rust did not store {text}"
-assert subscribed == bundles["subscription_run"]
+for derived, actual in [(subscribed, bundles["subscription_run"]), (earlier, bundles["earlier_run"])]:
+    subscription_journal(derived)
+    validate(derived["combined"]["objects"])
+    for trial in derived["trials"]:
+        for grade in trial["grades"]:
+            validate(grade["objects"])
+            validate(grade["cell"]["objects"])
+    for part, stored in zip([derived, *derived["trials"]], [actual, *actual["trials"]], strict=True):
+        validate(part["objects"])
+        for id, text in part["objects"].items():
+            assert stored["objects"].get(id) == text, f"Rust did not store {text}"
+    assert derived == actual
+    reasons = [json.loads(t["grades"][0]["objects"][t["grades"][0]["digest"]])["outcome"]["reason"]
+               for t in derived["trials"][2:4]]
+    assert reasons == ["task_timeout", "infra"]
 
 # Every private format has an example. These changes make each one invalid.
 samples["edit-2"] = dict(format="edit-2", files={"rates": "link " + sha("./src/parcel.c"),
@@ -975,6 +988,13 @@ previous["generated_dirs"]["names"] = [".cache", ".dart_tool", ".mypy_cache", ".
 private.validate(previous)
 private.validate(dict(early, omitted_reason="legacy_plan"))
 private.validate(samples["trial-1"])
+# With the usual minute, the longest attempt fills a day. Without the wait it has more time of its own.
+longest = deepcopy(samples["plan-policy-2"])
+longest["config"]["timeout_seconds"] = 85_740
+private.validate(longest)
+longest["config"]["timeout_seconds"] = 86_340
+del longest["config"]["subscription"]["provider_wait_seconds"]
+private.validate(longest)
 private.validate(dict(samples["verifier-1"], recipe="rewards"))
 private.validate(dict(samples["isolated-grade-evidence-1"], calls=None))
 private.validate(dict(samples["isolated-grade-evidence-1"], calls=[]))
@@ -1064,6 +1084,9 @@ invalid = {
         lambda d: d["config"]["subscription"].update(repository="commit"),
         lambda d: d["config"]["subscription"].update(billing="metered"),
         lambda d: d["config"]["subscription"].update(calls_per_attempt=10001),
+        lambda d: d["config"]["subscription"].update(provider_wait_seconds=601),
+        lambda d: d["config"]["subscription"].update(provider_wait_seconds=None),
+        lambda d: d["config"].update(timeout_seconds=85_741),
         lambda d: d["config"]["subscription"].update(max_retries=2)],
     "locked-plan-3": [
         lambda d: d.pop("activity_rules_digest"), lambda d: d.update(format="locked-plan-2"),

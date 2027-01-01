@@ -1495,6 +1495,34 @@ fn new_locks_require_settings_the_runner_can_honor() {
 }
 
 #[test]
+fn a_new_subscription_plan_leaves_room_for_the_wait() {
+    let propose = |timeout, wait| {
+        let mut request = subscription_request();
+        request.config.timeout_seconds = timeout;
+        request
+            .config
+            .subscription
+            .as_mut()
+            .unwrap()
+            .provider_wait_seconds = wait;
+        propose(&alone("heavy"), request)
+    };
+    let lock = |timeout| {
+        let draft = propose(timeout, Some(600)).unwrap();
+        let digest = draft.digest().to_owned();
+        draft.lock(&digest)
+    };
+    assert_eq!(lock(85_740).unwrap().longest_seconds(), 86_340);
+    let too_long = Some(Refusal::Config("timeout_seconds"));
+    assert_eq!(lock(85_741).err(), too_long);
+    // Only plans of earlier versions do not say it.
+    let refused = Some(Refusal::Config("provider_wait_seconds"));
+    for wait in [None, Some(0), Some(599), Some(601)] {
+        assert_eq!(propose(900, wait).err(), refused, "{wait:?}");
+    }
+}
+
+#[test]
 fn a_matrix_larger_than_the_contract_is_refused_before_any_preflight() {
     let fixture = repeated(167);
     let components = fixture.0["components"].to_string();

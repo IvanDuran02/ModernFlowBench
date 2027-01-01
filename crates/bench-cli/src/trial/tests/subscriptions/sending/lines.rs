@@ -1,0 +1,374 @@
+//! Long answers, unfinished lines and closed connections next to a call. A
+//! script and an installed program have to get the same verdict, except for one
+//! that closes its connection and goes on.
+use super::early::{RATES, ended, solution};
+use super::*;
+use CallOutcome::{Accepted, Broken, Refused, Uncertain};
+use std::{net::Shutdown, thread::scope};
+
+/// A worker with a passing edit, and what it writes.
+struct Speaker<'a> {
+    worker: &'a mut Inside,
+    installed: bool,
+}
+
+impl Speaker<'_> {
+    fn ask(&mut self) {
+        let line = match self.installed {
+            true => installed::ask(&self.worker.session, "low", 1, "first"),
+            false => {
+                let ask = json!({"id":1,"input":"text"});
+                json!({"version":2,"session":self.worker.session,"infer":ask}).to_string() + "\n"
+            }
+        };
+        self.worker.write(line.as_bytes());
+    }
+
+    /// An answer whose line has this length.
+    fn answer(&self, length: usize) -> String {
+        match self.installed {
+            true => installed::answer(&self.worker.session, length),
+            false => {
+                let line =
+                    |text: &str| json!({"version":2,"session":self.worker.session,"answer":text});
+                let least = line("").to_string().len() + 1;
+                line(&"x".repeat(length - least)).to_string() + "\n"
+            }
+        }
+    }
+
+    /// Nothing more comes, and nobody reads either.
+    fn rest(&mut self) {
+        while self.worker.stream.write(&[]).is_ok() {
+            sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// What one attempt has to end with.
+struct Expected<'a> {
+    name: &'a str,
+    end: End,
+    grade: &'a str,
+    calls: &'a [CallOutcome],
+}
+
+/// One attempt with this time. A worker without an exit status goes on.
+fn check(
+    (installed, seconds, exit): (bool, u64, Option<u64>),
+    work: impl Fn(&mut Speaker<'_>) + Send + Sync + 'static,
+    send: impl FnMut(&Call<'_>) -> Outcome,
+    on_wait: impl FnMut(Wait),
+    expected: &Expected<'_>,
+) -> Trial {
+    let program = Path::new("/usr/bin/true");
+    let plan = match installed {
+        true => pinned_for(program, seconds),
+        false => plan(seconds, 3),
+    };
+    let edit = solution(&plan);
+    let fake = Fake::new(move |worker, _| {
+        fs::write(worker.project.join(RATES), &edit).unwrap();
+        work(&mut Speaker { worker, installed });
+    });
+    *fake.0.exit.lock().unwrap() = (exit, Some(0));
+    fake.0.lasting.store(exit.is_none(), Ordering::Relaxed);
+    let runner = if installed {
+        let agent = Installed::labelled(program, plan.expected(), None).unwrap();
+        start_installed(&fake, &plan, agent, quota(&plan))
+    } else {
+        fake.create_with(&plan, WORKER, quota(&plan)).unwrap()
+    };
+    let (mut runner, _dir, broker, _) = signed_in(runner);
+    let mut provider = Counting(vec![], send);
+    let turn = runner.turn().unwrap().unwrap();
+    let stay = never();
+    let trial = runner.run_subscription(turn, &broker, principal(), &mut provider, &stay, on_wait);
+    let trial = trial.unwrap();
+    let name = format!("{} {installed}", expected.name);
+    assert_eq!(ended(&trial).0, expected.end, "{name}: {:?}", ended(&trial));
+    assert_eq!(outcomes(&trial), expected.calls, "{name}");
+    let limited = trial.provider().unwrap().provider_limit.is_some();
+    let next = runner.turn().unwrap().unwrap();
+    assert_eq!(next.cell, usize::from(!limited), "{name}");
+    check_grade(runner, &fake, &plan, expected.grade);
+    trial
+}
+
+fn refusal() -> Outcome {
+    Outcome::Refused(Declined::Allowance {
+        reset_boot_ms: Some(boot_ms() + 60_000),
+    })
+}
+
+/// No socket holds it, so the worker has to wait until somebody reads. It comes
+/// in pieces, with one big write, or from a worker that does not want to read
+/// any more.
+#[test]
+fn an_answer_larger_than_a_socket_counts_however_its_call_ends() {
+    type Said = fn() -> Outcome;
+    let cases: [(&str, &str, bool, Said, CallOutcome); 9] = [
+        ("refused", "pieces", false, refusal, Refused),
+        ("refused", "pieces", true, refusal, Refused),
+        ("refused", "whole", true, refusal, Refused),
+        ("refused", "shut", false, refusal, Refused),
+        ("replied", "pieces", true, || reply(1), Accepted),
+        ("replied", "shut", false, || reply(1), Accepted),
+        ("broken", "whole", false, || broke(None), Broken),
+        ("open", "whole", false, unclear, Uncertain),
+        ("open", "shut", true, unclear, Uncertain),
+    ];
+    let run = |&(name, shape, installed, said, outcome): &(&str, &'static str, bool, Said, _)| {
+        let work = move |speaker: &mut Speaker<'_>| {
+            speaker.ask();
+            let whole = shape != "pieces";
+            let answer = speaker.answer(if whole { 480_000 } else { 300_000 });
+            if shape == "shut" {
+                speaker.worker.stream.shutdown(Shutdown::Read).unwrap();
+            }
+            let pieces = if whole { 1 } else { 8 };
+            for piece in answer.as_bytes().chunks(answer.len().div_ceil(pieces)) {
+                speaker.worker.write(piece);
+                sleep(Duration::from_millis(40));
+            }
+            speaker.rest();
+        };
+        let told = std::cell::Cell::new(false);
+        let send = |call: &Call<'_>| {
+            // Nobody can say when an open call would end.
+            while name == "open" && !told.get() {
+                assert!(call.left().is_some());
+                sleep(Duration::from_millis(5));
+            }
+            said()
+        };
+        let expected = Expected {
+            name: &format!("{name} {shape}"),
+            end: End::Collected,
+            grade: "verified",
+            calls: &[outcome],
+        };
+        let on_wait = |_| told.set(true);
+        check((installed, 1_800, None), work, send, on_wait, &expected);
+    };
+    for some in cases.chunks(5) {
+        scope(|scope| {
+            for case in some {
+                scope.spawn(|| run(case));
+            }
+        });
+    }
+}
+
+/// After a limit the coordinator waits for the rest of a line, but not for ever
+/// and never past the deadline.
+#[test]
+fn an_unfinished_line_delays_the_end_only_for_a_moment() {
+    scope(|scope| {
+        for installed in [false, true] {
+            for (name, line, seconds, after, least, most) in [
+                ("no line", "", 60, 0, 0, 20_000),
+                ("a beginning", "{", 60, 0, 1_500, 20_000),
+                ("the deadline", "{", 5, 3_800, 5_000, 5_250),
+            ] {
+                scope.spawn(move || {
+                    let work = move |speaker: &mut Speaker<'_>| {
+                        speaker.ask();
+                        speaker.worker.write(line.as_bytes());
+                        speaker.rest();
+                    };
+                    let send = |_: &Call<'_>| {
+                        sleep(Duration::from_millis(after));
+                        refusal()
+                    };
+                    // A beginning is no mistake and no answer, so the limit
+                    // stays the reason.
+                    let expected = Expected {
+                        name,
+                        end: End::Interrupted,
+                        grade: "infra",
+                        calls: &[Refused],
+                    };
+                    let case = (installed, seconds, None);
+                    let trial = check(case, work, send, |_| (), &expected);
+                    let evidence = trial.provider().unwrap();
+                    assert_eq!(evidence.provider_limit, Some(ProviderLimit::Allowance));
+                    let ms = trial.report().duration_ms.unwrap();
+                    assert!((least..most).contains(&ms), "{name} {installed}: {ms}");
+                });
+            }
+        }
+    });
+}
+
+/// The worker reads only the beginning of the reply, and then it is done.
+#[test]
+fn nobody_waits_until_a_finished_worker_has_read_its_reply() {
+    scope(|scope| {
+        for installed in [false, true] {
+            for finished in [true, false] {
+                scope.spawn(move || {
+                    let work = move |speaker: &mut Speaker<'_>| {
+                        speaker.ask();
+                        speaker.worker.stream.read_exact(&mut [0; 9]).unwrap();
+                        if finished {
+                            let answer = speaker.answer(200);
+                            speaker.worker.write(answer.as_bytes());
+                        }
+                        speaker.rest();
+                    };
+                    let send = |_: &Call<'_>| Outcome::Accepted {
+                        provider_key: Id::of(b"long"),
+                        units: None,
+                        reply: match installed {
+                            true => tests::installed::long_reply(),
+                            false => "x".repeat(300_000),
+                        },
+                    };
+                    let (end, grade) = match finished {
+                        true => (End::Collected, "verified"),
+                        false => (End::Timeout, "task_timeout"),
+                    };
+                    let expected = Expected {
+                        name: "a long reply",
+                        end,
+                        grade,
+                        calls: &[Accepted],
+                    };
+                    let trial = check((installed, 4, None), work, send, |_| (), &expected);
+                    let ms = trial.report().duration_ms.unwrap();
+                    assert_eq!(ms < 3_000, finished, "{installed} {ms}");
+                });
+            }
+        }
+    });
+}
+
+/// A connection that was closed in time says enough. A reply after the deadline
+/// or an earlier pause of the provider cannot turn it into a timeout.
+#[test]
+fn a_closed_connection_is_judged_as_if_there_were_no_deadline() {
+    let run = |installed: bool, paused: bool, exit: Option<u64>| {
+        let (asked, last) = mpsc::channel();
+        let last = Mutex::new(last);
+        let work = move |speaker: &mut Speaker<'_>| {
+            speaker.ask();
+            let _ = last.lock().unwrap().recv();
+            speaker.worker.stream.shutdown(Shutdown::Both).unwrap();
+        };
+        let mut pause = paused;
+        let send = |call: &Call<'_>| {
+            if std::mem::take(&mut pause) {
+                return Outcome::Refused(Declined::Rate {
+                    retry_at_boot_ms: Some(boot_ms() + 200),
+                });
+            }
+            asked.send(()).unwrap();
+            sending_ends(call);
+            reply(1)
+        };
+        let (end, grade) = match (exit, installed) {
+            (None, false) => (End::Protocol, "abandoned"),
+            (None, true) => (End::Interrupted, "uncertain"),
+            (Some(3), _) => (End::Exited, "abandoned"),
+            _ => (End::Interrupted, "uncertain"),
+        };
+        let expected = Expected {
+            name: &format!("{paused} {exit:?}"),
+            end,
+            grade,
+            calls: &[Refused, Accepted][usize::from(!paused)..],
+        };
+        let trial = check((installed, 4, exit), work, send, |_| (), &expected);
+        let waited = &trial.provider().unwrap().allowance_wait_ms;
+        assert_eq!(*waited.value().unwrap() > 0, paused);
+        if exit.is_none() && installed {
+            assert_eq!(ended(&trial).1, harness::broken_exchange().1);
+        }
+    };
+    scope(|scope| {
+        for installed in [false, true] {
+            for (paused, exit) in [
+                (false, None),
+                (true, None),
+                (true, Some(3)),
+                // Nobody knows who sent the signal.
+                (false, Some(137)),
+            ] {
+                scope.spawn(move || run(installed, paused, exit));
+            }
+        }
+    });
+}
+
+/// A mistake ends nothing early. What it means still depends on how the call
+/// ends, as if the mistake had come after the reply.
+#[test]
+fn a_mistake_during_a_call_is_judged_when_the_call_has_ended() {
+    type Said = fn(&Call<'_>) -> Outcome;
+    let cases: [(&str, Said, CallOutcome, End, &str); 5] = [
+        (
+            "a slow model",
+            |call| {
+                sending_ends(call);
+                Outcome::Late
+            },
+            Uncertain,
+            End::Timeout,
+            "task_timeout",
+        ),
+        (
+            "no outcome",
+            |_| unclear(),
+            Uncertain,
+            End::Unsettled,
+            "uncertain",
+        ),
+        (
+            "a reply",
+            |_| reply(1),
+            Accepted,
+            End::Protocol,
+            "abandoned",
+        ),
+        (
+            "a late reply",
+            |call| {
+                sending_ends(call);
+                reply(1)
+            },
+            Accepted,
+            End::Protocol,
+            "abandoned",
+        ),
+        (
+            "a limit",
+            |_| refusal(),
+            Refused,
+            End::Protocol,
+            "abandoned",
+        ),
+    ];
+    scope(|scope| {
+        for (name, said, outcome, end, grade) in cases {
+            scope.spawn(move || {
+                let work = |speaker: &mut Speaker<'_>| {
+                    speaker.ask();
+                    speaker.worker.write(b"nonsense\n");
+                    speaker.rest();
+                };
+                let send = |call: &Call<'_>| {
+                    sleep(Duration::from_millis(300));
+                    said(call)
+                };
+                let expected = Expected {
+                    name,
+                    end,
+                    grade,
+                    calls: &[outcome],
+                };
+                check((false, 3, None), work, send, |_| (), &expected);
+            });
+        }
+    });
+}

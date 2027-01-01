@@ -159,7 +159,11 @@ impl Recorder {
 
     fn observations(&self, report: &Report, watch: &Watch) -> Measurement<Observed> {
         let duration_ms = report.duration_ms.ok_or(Reason::Unavailable)?;
-        let model = self.model.borrow().clone();
+        let mut model = self.model.borrow().clone();
+        // The rest of an open call is only the wait for its bill.
+        for [_, end] in &mut model {
+            *end = self.offset(watch.within(self.began + *end as i64));
+        }
         if [self.provider.len(), self.between.len(), model.len()]
             .into_iter()
             .any(|n| n > LIMIT)

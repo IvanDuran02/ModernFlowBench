@@ -1165,6 +1165,7 @@ fn installed_rejects_changes_before_dispatch() {
                 data.push_str(&" ".repeat(wire::MAX_REQUEST - data.len()));
             }
             inside.write(format!("{data}\n").as_bytes());
+            assert_eq!(inside.line(), None);
         });
         let agent = Installed::labelled(Path::new("/usr/bin/true"), plan.expected(), None).unwrap();
         let mut runner = start(&fake, &plan, agent, account.limits());

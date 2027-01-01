@@ -10,6 +10,7 @@ mod files;
 pub mod grading;
 pub mod harness;
 mod journal;
+mod listen;
 mod pooled;
 mod recording;
 mod sandbox;
@@ -20,14 +21,15 @@ mod wire;
 #[cfg(test)]
 use crate::broker::Simulated;
 use crate::broker::{
-    self, Billing, Broker, Id, Left, Outcome, Provider, Purpose, Request, Route, Scope, Status,
-    boot_ms,
+    self, Billing, Broker, CallMonitor, Id, Left, Outcome, Provider, Purpose, Request, Route,
+    Scope, Status, boot_ms,
     storage::{DirectoryLock, is_at, lock},
 };
 use crate::prepare::{self, Installation, Tools};
 use extra::Extra;
 use files::Problem;
 use harness::Installed;
+use listen::{Approval, Calling, Halt, Heard, overfull};
 #[cfg(test)]
 use modernflowbench_core::suite::Tree;
 use modernflowbench_core::suite::{
@@ -47,7 +49,10 @@ use std::{
     ops::ControlFlow,
     os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use watch::{Reading, Watch};
@@ -209,9 +214,7 @@ impl Inference<'_> {
     }
 
     fn valid(&self) -> Ended<()> {
-        self.broker
-            .validate_active(&self.lease, self.request_cap)
-            .map_err(|error| (End::Interrupted, format!("{error:?}")))
+        self.approval().valid()
     }
 }
 
@@ -219,6 +222,16 @@ impl Drop for Inference<'_> {
     fn drop(&mut self) {
         let _ = self.broker.revoke(&self.lease);
     }
+}
+
+/// Something that an attempt waits for. Times are those of the boot clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// The provider accepts nothing before this time.
+    Pause(i64),
+    /// The worker is done and its edit is taken. Its last request still has no
+    /// reply, and only that says what it has used. Nobody waits after this time.
+    Bill(i64),
 }
 
 /// The coordinator of one run. It has the only handle to its journal.
@@ -236,6 +249,8 @@ pub struct Runner<'p> {
     #[cfg(test)]
     crash: Option<&'static str>,
     lock: DirectoryLock,
+    /// See [`Self::lost_a_reply`].
+    lost: std::cell::Cell<bool>,
 }
 
 impl<'p> Runner<'p> {
@@ -322,6 +337,7 @@ impl<'p> Runner<'p> {
         );
         Ok(Self {
             lock: lock.inspect_err(|_| journal::discard(dir))?,
+            lost: Default::default(),
             dir: dir.into(),
             plan,
             run,
@@ -382,6 +398,7 @@ impl<'p> Runner<'p> {
             #[cfg(test)]
             crash: None,
             lock,
+            lost: Default::default(),
         };
         // What an earlier coordinator left has to end and be recorded, even if
         // no other worker can start with the files of today.
@@ -496,6 +513,13 @@ impl<'p> Runner<'p> {
         Ok(found.ok_or(Refusal::Format("cell"))?)
     }
 
+    /// The last attempt has a result, but nobody knows how its last call ended,
+    /// or whether the connection was still there. The record alone cannot say
+    /// that, because a slow model leaves the same call open.
+    #[must_use]
+    pub fn lost_a_reply(&self) -> bool {
+        self.lost.get()
+    }
     /// Receipts of all attempts so far, in order.
     pub fn receipts(&self) -> Result<Vec<Receipt>> {
         journal::receipts(&self.database()?)
@@ -543,7 +567,7 @@ impl<'p> Runner<'p> {
         turn: Turn,
         mut inference: Option<Inference<'_>>,
         cancel: &AtomicBool,
-        on_wait: &mut dyn FnMut(i64),
+        on_wait: &mut dyn FnMut(Wait),
     ) -> Result<Trial> {
         let mut result = self.carry_out(&turn, inference.as_mut(), cancel, on_wait);
         if let Some(pool) = self.host.pool()
@@ -565,8 +589,9 @@ impl<'p> Runner<'p> {
         turn: &Turn,
         mut inference: Option<&mut Inference<'_>>,
         cancel: &AtomicBool,
-        on_wait: &mut dyn FnMut(i64),
+        on_wait: &mut dyn FnMut(Wait),
     ) -> Result<Trial> {
+        self.lost.set(false);
         self.recover()?;
         self.plan.check_controls()?;
         clean(self.plan, &self.worker)?;
@@ -767,14 +792,29 @@ impl<'p> Runner<'p> {
         } else {
             None
         };
+        let plan = self.plan;
+        let edit = |project: &File| files::capture(project, &start.source, Some(plan));
+        let edited = Mutex::new(None);
+        // Nothing may change after the answer, however long the last call takes.
+        let halt = |watch: &Watch| {
+            let Some(at) = room.halt(watch) else {
+                return false;
+            };
+            watch.end(at);
+            if at < deadline {
+                *edited.lock().unwrap() = room.sample_root().as_ref().map(edit);
+            }
+            true
+        };
         let mut talk = Talk {
             program: self.program.as_ref(),
             pool,
             db: &db,
             plan: self.plan,
             stream: room.stream(),
+            halt: &halt,
             session: &turn.attempt,
-            received: Vec::new(),
+            heard: Mutex::default(),
             deadline,
             last_reply,
             offline: None,
@@ -782,7 +822,7 @@ impl<'p> Runner<'p> {
             cancel,
             watch: Watch::new(start_time),
             timing: Default::default(),
-            on_wait,
+            on_wait: RefCell::new(on_wait),
             pending: None,
             operations: 0,
             remaining: self.plan.schedule().len()
@@ -804,33 +844,25 @@ impl<'p> Runner<'p> {
             talk.breaks.all = tests::BROKEN.take();
         }
         let mut ended = talk.run(&task, inference.as_deref_mut());
+        // A provider limit only ends an attempt that could still have gone on.
+        let closed = matches!(ended, Err((End::Exited, _)))
+            || (talk.timing.limit.is_some() && sandbox::shut(room.stream()));
+        // A worker can close the conversation and go on. If its answer is
+        // here already, nobody has to wait and see.
+        let approval = inference.as_deref().map(Inference::approval);
+        let left_early = closed && talk.goes_on(approval, |watch| room.ended(watch));
         let mut timing = talk.timing;
         let recorder = talk.recorder;
         let watch = talk.watch;
         let absent = watch.absent();
         let pending = talk.pending;
-        let mut received = talk.received;
+        let mut heard = talk.heard.into_inner().unwrap();
         self.point("answered")?;
-        // A provider limit only ends an attempt that could still have gone on.
-        let closed = matches!(ended, Err((End::Exited, _)))
-            || (timing.limit.is_some() && sandbox::shut(room.stream()));
-        // It may still write, so take only what is queued and never wait for
-        // more. What comes later is read after the stop.
-        if closed && room.stream().set_nonblocking(true).is_ok() {
-            received.extend(sandbox::unread(room.stream()).0);
+        // Any other end knew of it already.
+        if closed && let Some(end) = heard.end.take() {
+            timing.limit = None;
+            ended = end;
         }
-        let settled = |bytes: &[u8]| {
-            queued(
-                self.program.as_ref(),
-                self.plan,
-                &turn.attempt,
-                pending?,
-                bytes,
-            )
-        };
-        // A worker can close the conversation and go on. If its answer is
-        // here already, nobody has to wait and see.
-        let left_early = closed && settled(&received).is_none() && !room.ended(&watch);
         // Everything else can take time, so it has to wait.
         let stopped = room.stop(Some(&watch))?;
         let unclear = stopped.oom_kills != Some(0) || absent;
@@ -842,13 +874,15 @@ impl<'p> Runner<'p> {
                 Err((End::Exited | End::Protocol | End::Refused | End::Timeout, _))
             )
         {
-            received.extend(stopped.unread);
+            heard.received.extend(stopped.unread);
             // An answer may precede both a refusal and the worker's own
             // exit. Even an accepted reply may have found a closed socket.
             if !unclear
                 && (timing.limit.is_some() || matches!(ended, Err((End::Exited, _))))
-                && pending.is_some()
-                && let Some(result) = settled(&received).or_else(|| stopped.more.then(overfull))
+                && let Some((_, cap)) = pending
+                && let Some(result) = heard
+                    .next(self.program.as_ref(), self.plan, &turn.attempt, cap)
+                    .or_else(|| (stopped.more || heard.full).then(overfull))
             {
                 timing.limit = None;
                 ended = match result {
@@ -860,7 +894,7 @@ impl<'p> Runner<'p> {
                     other => other,
                 };
             }
-            if ended.is_err() && self.plan.leaks(&received) {
+            if ended.is_err() && self.plan.leaks(&heard.received) {
                 timing.limit = None;
                 ended = Err(marked("request"));
             }
@@ -879,8 +913,12 @@ impl<'p> Runner<'p> {
                 Ok(_) | Err((End::Exited | End::Timeout | End::Protocol | End::Refused, _))
             )
         {
+            // All of this was decided when the sandbox stopped, if that was
+            // earlier. The wait for a bill cannot take the result back.
+            let decided = heard.halted;
+            let pool = pool.filter(|_| !decided);
             let checked = pool.map(|p| p.check(pooled::Phase::Stopped));
-            if cancel.load(Ordering::Relaxed) {
+            if !decided && cancel.load(Ordering::Relaxed) {
                 ended = Err((End::Cancelled, "cancelled".into()));
             } else if let Some(Err(pressure)) = checked {
                 ended = Err(pressure);
@@ -889,7 +927,8 @@ impl<'p> Runner<'p> {
             } else if let Err(error) = self.unchanged() {
                 // Nobody knows which bytes the worker saw in between.
                 ended = Err((End::Interrupted, extra::changed(&error)));
-            } else if let Some(approval) = inference
+            } else if !decided
+                && let Some(approval) = inference
                 && let Err(reason) = approval.valid()
             {
                 ended = Err(reason);
@@ -910,8 +949,10 @@ impl<'p> Runner<'p> {
             Ok(answer) => {
                 report.answer = Some(answer);
                 // The worker may have used the time for more changes.
+                self.lost.set(timing.lost);
                 let files = if stopped.at < deadline {
-                    files::capture(&project, &start.source, Some(self.plan))
+                    let edited = edited.into_inner().unwrap();
+                    edited.unwrap_or_else(|| edit(&project))
                 } else {
                     Err(Problem::Host("stopped after the deadline".into()))
                 };
@@ -937,6 +978,7 @@ impl<'p> Runner<'p> {
                     _ if killed && timing.late => (End::Unsettled, detail),
                     _ if killed => (End::OutOfMemory, detail),
                     _ if absent => other("nobody listened for a while"),
+                    _ if left_early && self.program.is_some() => harness::broken_exchange(),
                     _ if left_early => (End::Protocol, "closed the conversation".into()),
                     (End::Exited, None) => other("ended from outside"),
                     _ if report.oom_kills.is_none() => other("may have lacked memory"),
@@ -1134,8 +1176,9 @@ struct Talk<'a> {
     db: &'a Connection,
     plan: &'a Locked,
     stream: &'a UnixStream,
+    halt: &'a Halt<'a>,
     session: &'a str,
-    received: Vec<u8>,
+    heard: Mutex<Heard>,
     /// Worker request number and cap until its reply has been delivered.
     pending: Option<(u64, u64)>,
     deadline: i64,
@@ -1148,7 +1191,7 @@ struct Talk<'a> {
     watch: Watch,
     recorder: Option<Recorder>,
     timing: journal::provider::Timing,
-    on_wait: &'a mut dyn FnMut(i64),
+    on_wait: RefCell<&'a mut dyn FnMut(Wait)>,
     remaining: usize,
     operations: u64,
 }
@@ -1174,12 +1217,6 @@ fn marked(what: &str) -> (End, String) {
 fn no_connection() -> (End, String) {
     let detail = "No connection to the provider. The last request was not sent.";
     (End::Interrupted, detail.into())
-}
-
-/// An answer or a mistake could lie in the part that was not read.
-fn overfull() -> Ended<String> {
-    let detail = "more messages were waiting than can be checked";
-    Err((End::Interrupted, detail.into()))
 }
 
 /// Apply the same protocol checks to live and queued messages. Continue with
@@ -1213,42 +1250,7 @@ fn decode(
     }
 }
 
-/// After stopping the sandbox, keep the first conclusive message if
-/// there is one. No more requests may be dispatched.
-fn queued(
-    program: Option<&Installed>,
-    plan: &Locked,
-    session: &str,
-    (pending, cap): (u64, u64),
-    bytes: &[u8],
-) -> Option<Ended<String>> {
-    for (number, frame) in (pending + 1..).zip(bytes.split_inclusive(|&b| b == b'\n')) {
-        let line = frame.strip_suffix(b"\n");
-        // An unfinished line must still have room for its line feed.
-        if let Some(reason) = harness::oversized(program, line.unwrap_or(frame).len() + 1) {
-            return Some(Err(reason));
-        }
-        match decode(program, plan, session, number, line?) {
-            Err(reason) => return Some(Err(reason)),
-            Ok(ControlFlow::Break(answer)) => return Some(Ok(answer)),
-            Ok(ControlFlow::Continue(_)) if number > cap => {
-                return Some(Err((End::Refused, "too many requests".into())));
-            }
-            Ok(ControlFlow::Continue(input)) => {
-                if let Err(reason) = harness::approved(program, plan, input) {
-                    return Some(Err(reason));
-                }
-            }
-        }
-    }
-    None
-}
-
-impl broker::CallMonitor for Talk<'_> {
-    fn allowed(&self) -> bool {
-        self.valid().is_ok()
-    }
-
+impl Talk<'_> {
     /// A late reply cannot help the worker any more. But only with it is there
     /// proof that the model was too slow, and not the connection.
     fn left(&self) -> Option<Left> {
@@ -1268,19 +1270,16 @@ impl broker::CallMonitor for Talk<'_> {
         (left.reply > Duration::ZERO).then_some(left)
     }
 
-    fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
-        let wait = || match &self.recorder {
-            Some(recorder) => recorder.model(reply),
-            None => reply(),
-        };
-        self.watch.during(wait)
-    }
-}
-
-impl Talk<'_> {
     /// Returns the answer of the worker, or why there is none.
-    fn run(&mut self, task: &[u8], inference: Option<&mut Inference<'_>>) -> Ended<String> {
-        let ended = self.converse(task, inference);
+    fn run(&mut self, task: &[u8], mut inference: Option<&mut Inference<'_>>) -> Ended<String> {
+        let mut ended = self.converse(task, inference.as_deref_mut());
+        let approval = inference.as_deref().map(Inference::approval);
+        if self.timing.limit.is_some()
+            && let Some(end) = self.rest_of_line(approval)
+        {
+            self.timing.limit = None;
+            ended = end;
+        }
         // It can also end right after a pause.
         self.watch.look();
         ended
@@ -1318,7 +1317,11 @@ impl Talk<'_> {
             }
             let input = harness::approved(self.program, self.plan, input)?;
             self.pending = Some((number, cap));
-            let text = self.infer(inference, number, &input)?;
+            self.heard.get_mut().unwrap().after(number);
+            let text = match self.infer(inference, number, &input)? {
+                ControlFlow::Break(answer) => return Ok(answer),
+                ControlFlow::Continue(text) => text,
+            };
             // After the deadline no reply can help the worker, whatever it says.
             self.valid()?;
             let output = wire::output(version, self.session, number, &text);
@@ -1334,6 +1337,12 @@ impl Talk<'_> {
                 harness::check_reply(self.plan, &text)?;
             }
             self.send(&output, Some(inference))?;
+            // It has finished without reading all of this.
+            if self.heard.get_mut().unwrap().over()
+                && let Some(end) = self.over(Some(inference.approval()))
+            {
+                return end;
+            }
             self.pending = None;
             if let Some(recorder) = &mut self.recorder {
                 recorder.delivered(boot_ms());
@@ -1342,7 +1351,13 @@ impl Talk<'_> {
         unreachable!("the loop only returns")
     }
 
-    fn infer(&mut self, to: &mut Inference<'_>, number: u64, input: &str) -> Ended<String> {
+    /// The reply, or the answer if the worker has given it in the meantime.
+    fn infer(
+        &mut self,
+        to: &mut Inference<'_>,
+        number: u64,
+        input: &str,
+    ) -> Ended<ControlFlow<String, String>> {
         if self.plan.subscription().is_some() {
             return self.subscribed(to, number, input);
         }
@@ -1352,20 +1367,27 @@ impl Talk<'_> {
             request_cap: to.request_cap,
         };
         let Exchange { result, text, .. } = self.dispatch(to, request, input)?;
-        let Err(error) = result else {
-            return match self.plan.leaks(text.as_bytes()) {
-                true => Err(marked("reply")),
-                false => Ok(text),
-            };
-        };
-        let detail = format!("{error:?}");
         // Only the journal of the broker knows whether anything was sent.
         let entry = to.broker.entry(request.operation());
         let sent = !matches!(entry, Err(broker::Error::Denied));
         let settled = entry.is_ok_and(|entry| matches!(entry.status, Status::Settled(_)));
-        if sent && !settled {
-            return Err((End::Unsettled, detail));
+        // This record has no place for the outcome of a single call.
+        if let Err(error) = &result
+            && sent
+            && !settled
+        {
+            return Err((End::Unsettled, format!("{error:?}")));
         }
+        if let Some(end) = self.over(Some(to.approval())) {
+            return end.map(ControlFlow::Break);
+        }
+        let Err(error) = result else {
+            return match self.plan.leaks(text.as_bytes()) {
+                true => Err(marked("reply")),
+                false => Ok(ControlFlow::Continue(text)),
+            };
+        };
+        let detail = format!("{error:?}");
         match error {
             // Nothing but the number of its requests is up to the worker.
             broker::Error::Exhausted => return Err((End::Refused, detail)),
@@ -1407,7 +1429,15 @@ impl Talk<'_> {
         #[cfg(test)]
         tests::recorded();
         // Both journals can take time, so the broker asks once more.
-        let result = to.broker.infer_while(&to.lease, request, self, send);
+        let monitor = Calling {
+            talk: self,
+            approval: Some(Approval {
+                broker: to.broker,
+                lease: &to.lease,
+                cap: to.request_cap,
+            }),
+        };
+        let result = to.broker.infer_while(&to.lease, request, &monitor, send);
         Ok(Exchange {
             result,
             text,
@@ -1436,24 +1466,26 @@ impl Talk<'_> {
         let mut part = [0; 1 << 14];
         let mut searched = 0;
         loop {
-            let end = self.received[searched..].iter().position(|b| *b == b'\n');
+            let received = &mut self.heard.get_mut().unwrap().received;
+            let end = received[searched..].iter().position(|b| *b == b'\n');
             // An answer that comes too late does not count.
             self.check(inference)?;
             let end = end.map(|end| end + searched);
-            let size = end.unwrap_or(self.received.len()) + 1;
+            let received = &mut self.heard.get_mut().unwrap().received;
+            let size = end.unwrap_or(received.len()) + 1;
             if let Some(reason) = harness::oversized(self.program, size) {
                 return Err(reason);
             }
             if let Some(end) = end {
-                let rest = self.received.split_off(end + 1);
-                let mut line = std::mem::replace(&mut self.received, rest);
+                let rest = received.split_off(end + 1);
+                let mut line = std::mem::replace(received, rest);
                 line.pop();
                 return Ok(line);
             }
-            searched = self.received.len();
+            searched = received.len();
             match self.stream.read(&mut part) {
                 Ok(0) => return Err((End::Exited, "no answer".into())),
-                Ok(n) => self.received.extend(&part[..n]),
+                Ok(n) => received.extend(&part[..n]),
                 Err(error) if again(&error) => (),
                 Err(_) => return Err((End::Exited, "no answer".into())),
             }
@@ -1472,13 +1504,19 @@ impl Talk<'_> {
         self.valid()
     }
 
-    /// A worker that does not read cannot hold this up.
+    /// A worker that does not read cannot hold this up. One that is over after
+    /// an open request does not have to get all of it.
     fn send(&mut self, mut bytes: &[u8], inference: Option<&Inference<'_>>) -> Ended<()> {
         while !bytes.is_empty() {
             self.check(inference)?;
             match self.stream.write(bytes) {
                 Ok(n) => bytes = &bytes[n..],
-                Err(error) if again(&error) => (),
+                Err(error) if again(&error) => {
+                    let approval = inference.map(Inference::approval);
+                    if self.pending.is_some() && self.is_over(approval) {
+                        return Ok(());
+                    }
+                }
                 Err(_) => return Err((End::Exited, "does not read".into())),
             }
         }

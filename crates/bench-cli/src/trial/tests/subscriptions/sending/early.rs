@@ -1,0 +1,475 @@
+//! A worker can answer while its last request is still open. Its edit counts
+//! from then on, whatever the call costs or says.
+use super::*;
+use CallOutcome::{Accepted, Broken, Refused, Uncertain, Unsent};
+use std::net::Shutdown;
+
+pub(super) const RATES: &str = "src/rates.def";
+
+/// An edit that passes all checks of the first place.
+pub(super) fn solution(plan: &Locked) -> String {
+    let solutions = Fixture::load()
+        .case(&plan.schedule()[0].task_id, "solutions")
+        .clone();
+    let data = &solutions["reference"][RATES]["data"];
+    data.as_str().unwrap().to_owned()
+}
+
+/// Writes this, asks, answers after some time and waits for its end.
+fn finishing(edit: String, after: Duration) -> Fake {
+    Fake::new(move |worker, _| {
+        fs::write(worker.project.join(RATES), &edit).unwrap();
+        worker.send("infer", &json!({"id":1,"input":"question"}));
+        sleep(after);
+        worker.answer();
+        assert_eq!(worker.line(), None, "a reply after the answer");
+    })
+}
+
+/// Whether the only sandbox has been stopped.
+fn stopped(fake: &Fake) -> bool {
+    let events = fake.0.events.lock().unwrap();
+    events.iter().any(|event| event.starts_with("stop"))
+}
+
+/// The provider is busy until the sandbox has been stopped.
+fn until_stopped(fake: &Fake) {
+    let start = Instant::now();
+    while !stopped(fake) {
+        assert!(start.elapsed() < Duration::from_secs(20), "nobody listened");
+        sleep(Duration::from_millis(2));
+    }
+}
+
+type Waits = RefCell<Vec<Wait>>;
+
+/// The provider is busy until the coordinator says that only the bill is
+/// missing.
+fn until_told(call: &Call<'_>, waits: &Waits) {
+    let start = Instant::now();
+    while waits.borrow().is_empty() {
+        assert!(call.left().is_some());
+        assert!(start.elapsed() < Duration::from_secs(20), "nobody listened");
+        sleep(Duration::from_millis(2));
+    }
+    assert!(matches!(waits.borrow()[..], [Wait::Bill(_)]));
+}
+
+/// One attempt with this provider. Each wait is noted.
+fn attempt(
+    runner: &mut Runner<'_>,
+    broker: &Broker,
+    provider: &mut dyn Provider,
+    cancel: &AtomicBool,
+    waits: &Waits,
+) -> Trial {
+    let turn = runner.turn().unwrap().unwrap();
+    let wait = |wait| waits.borrow_mut().push(wait);
+    let trial = runner.run_subscription(turn, broker, principal(), provider, cancel, wait);
+    trial.unwrap()
+}
+
+pub(super) fn ended(trial: &Trial) -> (End, &str) {
+    let report = trial.report();
+    (report.end, report.detail.as_deref().unwrap_or_default())
+}
+
+/// The provider needs longer than the time that is left. The task is done
+/// before that, or a moment too late.
+#[test]
+fn an_answer_in_time_is_graded_however_long_the_call_takes() {
+    let plan = plan(3, 3);
+    let pass = solution(&plan);
+    let wrong = pass.replacen("refused", "4", 1);
+    assert_ne!(pass, wrong);
+    let (soon, late) = (Duration::from_millis(200), Duration::from_millis(3300));
+    let cases = [
+        (&pass, soon, true, End::Collected, "verified"),
+        (&wrong, soon, true, End::Collected, "requirement"),
+        (&pass, soon, false, End::Collected, "verified"),
+        // Nobody reads it, because it may have come too late.
+        (&pass, late, true, End::Timeout, "task_timeout"),
+        (&pass, late, false, End::Timeout, "task_timeout"),
+    ];
+    std::thread::scope(|scope| {
+        for (edit, after, complete, end, grade) in cases {
+            let plan = &plan;
+            scope.spawn(move || {
+                let fake = finishing(edit.clone(), after);
+                let (mut runner, _dir, broker, _) = start(&fake, plan);
+                let began = boot_ms();
+                let mut provider = Counting(vec![], |call: &Call<'_>| {
+                    sending_ends(call);
+                    sleep(Duration::from_millis(700));
+                    if end == End::Collected {
+                        // The edit was taken before that.
+                        for entry in fs::read_dir(&fake.0.scratch.0).unwrap() {
+                            let file = entry.unwrap().path().join("work").join(RATES);
+                            if file.exists() {
+                                fs::write(file, "#error too late\n").unwrap();
+                            }
+                        }
+                    }
+                    match complete {
+                        true => reply(1),
+                        false => Outcome::Late,
+                    }
+                });
+                let waits = Waits::default();
+                let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
+                let waits = waits.into_inner();
+                assert!(boot_ms() - began >= 3_700);
+                let name = format!("{after:?} {complete} {grade}");
+                assert_eq!(ended(&trial).0, end, "{name}");
+                assert_eq!(provider.0.len(), 1, "{name}");
+                let call = if complete { Accepted } else { Uncertain };
+                assert_eq!(outcomes(&trial), [call], "{name}");
+                assert!(!runner.lost_a_reply(), "{name}");
+                // The rest of the call was no time of the worker.
+                let ms = trial.report().duration_ms.unwrap();
+                let receipt = runner.receipts().unwrap().remove(0);
+                let activity = runner.activity(&receipt).unwrap().unwrap();
+                let observed = activity.observed().get().unwrap();
+                let busy = &observed.model;
+                assert_eq!(busy.len(), 1, "{name}");
+                assert!(busy[0][1] <= ms, "{name}: {busy:?} {ms}");
+                assert_eq!(
+                    trial.provider().unwrap().allowance_wait_ms,
+                    Measure::known(0)
+                );
+                assert_eq!(trial.report().paused_ms, Some(0), "{name}");
+                if end == End::Collected {
+                    assert!(ms < 3_000, "{name}: {ms}");
+                    let [Wait::Bill(until)] = waits[..] else {
+                        panic!("{name}: {waits:?}")
+                    };
+                    assert!(until > began + 3_000, "{name}");
+                } else {
+                    assert!(ms >= 3_000, "{name}: {ms}");
+                    assert_eq!(waits, [], "{name}");
+                }
+                assert_eq!(runner.turn().unwrap().unwrap().cell, 1, "{name}");
+                check_grade(runner, &fake, plan, grade);
+            });
+        }
+    });
+}
+
+/// The sandbox needs longer to stop than the time that is left.
+#[test]
+fn an_answer_does_not_count_if_its_sandbox_was_stopped_too_late() {
+    let plan = plan(4, 3);
+    let fake = finishing(solution(&plan), Duration::from_millis(2_000));
+    let slow = || sleep(Duration::from_millis(2_100));
+    *fake.0.stopping.lock().unwrap() = Some(Box::new(slow));
+    let (mut runner, _dir, broker, _) = start(&fake, &plan);
+    let mut provider = Counting(vec![], |call: &Call<'_>| {
+        sending_ends(call);
+        Outcome::Late
+    });
+    let waits = Waits::default();
+    let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
+    let expected = (End::Interrupted, "stopped after the deadline");
+    assert_eq!(ended(&trial), expected);
+    assert_eq!(outcomes(&trial), [Uncertain]);
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+    check_grade(runner, &fake, &plan, "uncertain");
+}
+
+/// The time of the worker is over, so nobody took anything from it.
+#[test]
+fn a_sleep_while_only_the_bill_is_missing_changes_nothing() {
+    const CHILD: &str = "MFB_TEST_BILL_PAUSE";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let name = "trial::tests::subscriptions::sending::early::a_sleep_while_only_the_bill_is_missing_changes_nothing";
+        crate::suite::tests::ran_one_test(child.args(["--exact", name]).env(CHILD, "1"));
+        return;
+    }
+    let plan = plan(60, 3);
+    let fake = finishing(solution(&plan), Duration::ZERO);
+    let (mut runner, _dir, broker, _) = start(&fake, &plan);
+    let waits = Waits::default();
+    let mut provider = Counting(vec![], |call: &Call<'_>| {
+        until_told(call, &waits);
+        tests::stand_still();
+        reply(1)
+    });
+    let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
+    assert_eq!(ended(&trial).0, End::Collected);
+    assert_eq!(trial.report().paused_ms, Some(0));
+    assert!(trial.report().duration_ms < Some(1_300));
+    check_grade(runner, &fake, &plan, "verified");
+}
+
+/// It can change the bill and stop the run, but the worker has never got it.
+#[test]
+fn what_a_reply_says_after_the_answer_never_changes_the_verdict() {
+    let text = |text: String| Outcome::Accepted {
+        provider_key: Id::of(b"reply"),
+        units: None,
+        reply: text,
+    };
+    type Said = Box<dyn Fn() -> Outcome + Sync>;
+    let rate = |ms: i64| {
+        Outcome::Refused(Declined::Rate {
+            retry_at_boot_ms: Some(boot_ms() + ms),
+        })
+    };
+    // Whether nobody knows if the connection was still there.
+    let cases: [(&str, CallOutcome, bool, Said); 14] = [
+        ("a reply", Accepted, false, Box::new(|| reply(1))),
+        (
+            "nothing",
+            Accepted,
+            false,
+            Box::new(move || text(String::new())),
+        ),
+        (
+            "a NUL",
+            Accepted,
+            false,
+            Box::new(move || text("a\0b".into())),
+        ),
+        (
+            "a marker",
+            Accepted,
+            false,
+            Box::new(move || text(canary())),
+        ),
+        (
+            "too much",
+            Accepted,
+            false,
+            Box::new(move || text("x".repeat(wire::MAX_FRAME))),
+        ),
+        (
+            "another bill",
+            Accepted,
+            false,
+            Box::new(|| Outcome::Billed {
+                provider_key: Id::of(b"paid"),
+                usd_micros: 5,
+                reply: "answer".into(),
+            }),
+        ),
+        ("a broken reply", Broken, false, Box::new(|| broke(None))),
+        (
+            "a broken reply and a long pause",
+            Broken,
+            false,
+            Box::new(|| broke(Some(boot_ms() + 9_000_000))),
+        ),
+        ("no connection", Unsent, false, Box::new(|| Outcome::Unsent)),
+        (
+            "an empty allowance",
+            Refused,
+            false,
+            Box::new(|| {
+                Outcome::Refused(Declined::Allowance {
+                    reset_boot_ms: Some(boot_ms() + 60_000),
+                })
+            }),
+        ),
+        (
+            "a short pause",
+            Refused,
+            false,
+            Box::new(move || rate(1_000)),
+        ),
+        (
+            "a long pause",
+            Refused,
+            false,
+            Box::new(move || rate(9_000_000)),
+        ),
+        ("no outcome", Uncertain, true, Box::new(unclear)),
+        // Before the deadline this proves nothing.
+        (
+            "a model at work",
+            Uncertain,
+            true,
+            Box::new(|| Outcome::Late),
+        ),
+    ];
+    let run = |(name, outcome, lost, said): &(&str, CallOutcome, bool, Said)| {
+        let (name, lost) = (*name, *lost);
+        let plan = plan(120, 3);
+        let fake = finishing(solution(&plan), Duration::ZERO);
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        let waits = Waits::default();
+        let mut provider = Counting(vec![], |call: &Call<'_>| {
+            until_told(call, &waits);
+            said()
+        });
+        let began = Instant::now();
+        let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
+        assert!(began.elapsed() < Duration::from_secs(40), "{name}");
+        assert_eq!(ended(&trial), (End::Collected, ""), "{name}");
+        assert_eq!(provider.0.len(), 1, "{name}");
+        assert_eq!(outcomes(&trial), [*outcome], "{name}");
+        // Nothing more is sent, so nobody waits for the provider either.
+        assert_eq!(waits.borrow().len(), 1, "{name}");
+        let evidence = trial.provider().unwrap();
+        assert_eq!(evidence.provider_limit, None, "{name}");
+        assert_eq!(evidence.allowance_wait_ms, Measure::known(0), "{name}");
+        assert_eq!(trial.paid_outside(), name == "another bill", "{name}");
+        assert_eq!(runner.lost_a_reply(), lost, "{name}");
+        let next = runner.turn().unwrap().unwrap();
+        assert_eq!((next.cell, next.retry_of.is_some()), (1, false), "{name}");
+        // The account says the same as without the answer.
+        let again = attempt_error(&mut runner, &broker, next);
+        let stops = matches!(name, "an empty allowance" | "a long pause" | "another bill");
+        assert_eq!(again.is_some(), stops, "{name}: {again:?}");
+        check_grade(runner, &fake, &plan, "verified");
+    };
+    for some in cases.chunks(7) {
+        std::thread::scope(|scope| {
+            for case in some {
+                let run = &run;
+                scope.spawn(move || run(case));
+            }
+        });
+    }
+}
+
+/// Why the next place cannot start.
+fn attempt_error(runner: &mut Runner<'_>, broker: &Broker, turn: Turn) -> Option<Error> {
+    let provider = &mut Counting(vec![], |_: &Call<'_>| reply(2));
+    // A pause of the account is not what this is about.
+    let cancel = never();
+    let wait = |_| cancel.store(true, Ordering::Relaxed);
+    let result = runner.run_subscription(turn, broker, principal(), provider, &cancel, wait);
+    match result {
+        Err(Error::Cancelled) | Ok(_) => None,
+        Err(error) => Some(error),
+    }
+}
+
+/// Before the answer the user ends the attempt, afterwards only the wait.
+#[test]
+fn ctrl_c_and_a_withdrawal_end_an_attempt_only_before_its_answer() {
+    for (cancels, before) in [(true, true), (true, false), (false, true), (false, false)] {
+        let plan = plan(60, 3);
+        let (go, ready) = mpsc::channel::<()>();
+        let ready = Mutex::new(ready);
+        let edit = solution(&plan);
+        let fake = Fake::new(move |worker, _| {
+            fs::write(worker.project.join(RATES), &edit).unwrap();
+            worker.send("infer", &json!({"id":1,"input":"question"}));
+            let _ = ready.lock().unwrap().recv();
+            worker.answer();
+            assert_eq!(worker.line(), None);
+        });
+        let (mut runner, _dir, broker, terms) = start(&fake, &plan);
+        let cancel = never();
+        let mut go = Some(go);
+        let (mut left, waits) = (None, Waits::default());
+        let mut provider = Counting(vec![], |call: &Call<'_>| {
+            let end = || match cancels {
+                true => cancel.store(true, Ordering::Relaxed),
+                false => broker.withdraw_subscription(terms.plan).unwrap(),
+            };
+            if before {
+                end();
+                drop(go.take());
+                until_stopped(&fake);
+            } else {
+                drop(go.take());
+                until_told(call, &waits);
+                end();
+            }
+            left = Some(call.left());
+            unclear()
+        });
+        let trial = attempt(&mut runner, &broker, &mut provider, &cancel, &waits);
+        assert_eq!(provider.0.len(), 1);
+        let name = format!("{cancels} {before}");
+        let end = match (cancels, before) {
+            (_, false) => End::Collected,
+            (true, true) => End::Cancelled,
+            (false, true) => End::Interrupted,
+        };
+        assert_eq!(ended(&trial).0, end, "{name}");
+        // Only the user can skip the bill.
+        assert_eq!(left.unwrap().is_none(), cancels, "{name}");
+        assert_eq!(outcomes(&trial), [Uncertain], "{name}");
+        assert_eq!(runner.lost_a_reply(), !before, "{name}");
+        let entry = &broker.journal(None).unwrap()[0];
+        assert_eq!(entry.status, Status::Uncertain, "{name}");
+        let grade = if before { "uncertain" } else { "verified" };
+        check_grade(runner, &fake, &plan, grade);
+    }
+}
+
+/// Nobody needs the next request any more, whatever the coordinator waits for.
+#[test]
+fn an_answer_ends_every_wait_before_another_request() {
+    type Said = fn() -> Outcome;
+    let cases: [(&str, CallOutcome, Said); 4] = [
+        ("rate", Refused, || {
+            Outcome::Refused(Declined::Rate {
+                retry_at_boot_ms: Some(boot_ms() + 50_000),
+            })
+        }),
+        ("broken", Broken, || broke(None)),
+        ("broken with a time", Broken, || {
+            broke(Some(boot_ms() + 50_000))
+        }),
+        ("offline", Unsent, || Outcome::Unsent),
+    ];
+    let run = |(name, outcome, said): &(&str, CallOutcome, Said), shuts: bool| {
+        let plan = plan(120, 3);
+        let edit = solution(&plan);
+        let (said_it, heard) = mpsc::channel();
+        let heard = Mutex::new(heard);
+        let fake = Fake::new(move |worker, _| {
+            fs::write(worker.project.join(RATES), &edit).unwrap();
+            worker.send("infer", &json!({"id":1,"input":"question"}));
+            let _ = heard.lock().unwrap().recv();
+            sleep(Duration::from_millis(1_000));
+            match shuts {
+                true => worker.stream.shutdown(Shutdown::Both).unwrap(),
+                false => worker.answer(),
+            }
+        });
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        if shuts {
+            *fake.0.exit.lock().unwrap() = (Some(3), Some(0));
+        }
+        let mut provider = Counting(vec![], |_: &Call<'_>| {
+            said_it.send(()).unwrap();
+            said()
+        });
+        let began = Instant::now();
+        let waits = Waits::default();
+        let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
+        assert!(began.elapsed() < Duration::from_secs(40), "{name}");
+        let (end, grade) = match shuts {
+            true => (End::Exited, "abandoned"),
+            false => (End::Collected, "verified"),
+        };
+        assert_eq!(ended(&trial).0, end, "{name} {shuts}");
+        assert_eq!(outcomes(&trial), [*outcome], "{name} {shuts}");
+        let evidence = trial.provider().unwrap();
+        assert_eq!(evidence.provider_limit, None, "{name} {shuts}");
+        let waited = *evidence.allowance_wait_ms.value().unwrap();
+        let ms = trial.report().duration_ms.unwrap();
+        assert!((1..=ms).contains(&waited), "{name} {shuts}: {waited} {ms}");
+        let receipt = runner.receipts().unwrap().remove(0);
+        let activity = runner.activity(&receipt).unwrap().unwrap();
+        let waits = &activity.observed().get().unwrap().provider_limit;
+        assert_eq!(waits.len(), 1, "{name} {shuts}");
+        assert_eq!(waits[0][1] - waits[0][0], waited, "{name} {shuts}");
+        assert!(waits[0][1] <= ms, "{name} {shuts}");
+        check_grade(runner, &fake, &plan, grade);
+    };
+    std::thread::scope(|scope| {
+        for case in &cases {
+            for shuts in [false, true] {
+                let run = &run;
+                scope.spawn(move || run(case, shuts));
+            }
+        }
+    });
+}

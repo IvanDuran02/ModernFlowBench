@@ -389,7 +389,7 @@ fn a_peer_pause_before_launch_keeps_the_place_free() {
             &never(),
             |at| {
                 notices.push(at);
-                broker::tests::set_time(&broker, at);
+                broker::tests::set_time(&broker, pause_until(at));
             },
         )
         .unwrap();
@@ -1000,7 +1000,7 @@ fn a_peer_pause_after_launch_waits_only_for_the_next_call() {
                 |at| {
                     waits.push(at);
                     sleep(Duration::from_millis(2));
-                    broker::tests::set_time(&broker, at);
+                    broker::tests::set_time(&broker, pause_until(at));
                 },
             )
             .unwrap();
@@ -1122,7 +1122,7 @@ fn a_full_journal_stops_before_the_next_send() {
             principal(),
             &mut |_: &str| script.take().unwrap(),
             &never(),
-            |at| broker::tests::set_time(&broker, at),
+            |at| broker::tests::set_time(&broker, pause_until(at)),
         )
         .unwrap();
     assert_eq!(done.report().end, End::Interrupted);
@@ -1187,7 +1187,7 @@ fn a_single_call_can_survive_an_unsent_race_and_three_refusals() {
             |at| {
                 waits += 1;
                 sleep(Duration::from_millis(5));
-                broker::tests::set_time(&broker, at)
+                broker::tests::set_time(&broker, pause_until(at))
             },
         )
         .unwrap();

@@ -94,3 +94,100 @@ fn a_lost_answer_in_the_last_place_still_closes_the_run() {
     assert_eq!((shown.halt, shown.code), (None, Some(3)));
     assert_eq!((places(shown.progress), visit.events()), ((6, 6), until(6)));
 }
+
+/// An agent that is done before the reply to its only request is there.
+pub(super) fn hasty(worker: &mut Worker<'_>, _: &str) {
+    worker.write("src/lib.rs", SOLVED);
+    worker.request(1, &body());
+    worker.answer();
+    worker.stay();
+}
+
+fn early(seconds: Option<u64>) -> Option<Bench> {
+    let mut desk = Desk::new()?;
+    if let Some(seconds) = seconds {
+        desk.selection.timeout_seconds = seconds;
+    }
+    Bench::at(desk, hasty)
+}
+
+/// Each launch with the message that only the bill is missing.
+fn billed(places: std::ops::RangeInclusive<usize>) -> Vec<String> {
+    let mut events = vec!["controls".to_owned(), "checked".into()];
+    for place in places {
+        let [launch, graded] = turn(place);
+        events.extend([launch, "bill".into(), graded]);
+    }
+    events
+}
+
+/// The work of this agent is graded in any case, so every place gets its
+/// verdict and passes.
+fn goes_on(seconds: Option<u64>, change: impl FnOnce(&mut Model)) {
+    let Some(bench) = early(seconds) else { return };
+    let mut visit = Visit::saying(true);
+    visit.model.after = true;
+    change(&mut visit.model);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!(places(shown.progress), (6, 6));
+    assert_eq!((visit.events(), visit.model.calls), (billed(1..=6), 6));
+}
+
+#[test]
+fn an_agent_that_was_done_before_a_reply_keeps_its_work() {
+    goes_on(None, |_| ());
+}
+
+#[test]
+fn an_agent_that_was_done_before_a_reply_broke_off_keeps_its_work() {
+    goes_on(None, |model| model.breaks = vec![1]);
+}
+
+#[test]
+fn an_agent_that_was_done_before_a_slow_reply_keeps_its_work() {
+    goes_on(Some(3), |model| model.slow = Some(1));
+}
+
+/// Nobody knows whether the connection was still there, so the run stops as
+/// after every lost answer.
+#[test]
+fn an_agent_that_was_done_before_a_lost_reply_keeps_its_work() {
+    let Some(bench) = early(None) else { return };
+    let mut visit = without(&[1]);
+    visit.model.after = true;
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (Some(Halt::Lost), None));
+    assert_eq!(places(shown.progress), (1, 1));
+    assert_eq!((visit.events(), visit.model.calls), (billed(1..=1), 1));
+
+    let mut visit = Visit::alone();
+    visit.model.after = true;
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!((visit.events(), visit.model.calls), (billed(2..=6), 5));
+}
+
+#[test]
+fn ctrl_c_while_only_the_bill_is_missing_keeps_the_work() {
+    let Some(bench) = early(None) else { return };
+    let mut visit = without(&[1]);
+    visit.model.after = true;
+    let cancel = visit.cancel.clone();
+    let mut lost = visit.model.reply;
+    visit.model.reply = Box::new(move |n| {
+        cancel.store(true, Ordering::Relaxed);
+        lost(n)
+    });
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(shown.halt, Some(Halt::Cancelled));
+    assert_eq!(places(shown.progress).0, 1);
+    assert_eq!(visit.model.calls, 1);
+
+    let mut visit = Visit::alone();
+    visit.model.after = true;
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!((places(shown.progress), visit.model.calls), ((6, 6), 5));
+    assert!(!visit.events().contains(&"launch 1/6".to_owned()));
+}

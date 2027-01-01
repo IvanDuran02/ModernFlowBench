@@ -36,6 +36,7 @@ use std::{
     },
     path::Path,
     process::{Child, Command, Stdio},
+    sync::OnceLock,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -96,7 +97,7 @@ pub(super) trait Host {
 }
 
 /// One sandbox. Dropping it ends everything in it.
-pub(super) trait Room {
+pub(super) trait Room: Sync {
     /// A separate descriptor for read-only observations during model replies.
     fn sample_root(&self) -> Option<File>;
     /// Leads to standard input and output of the worker.
@@ -104,6 +105,9 @@ pub(super) trait Room {
     /// Whether nothing in it runs any more. After the stream has ended this
     /// waits a while, because processes close their handles before they end.
     fn ended(&self, watch: &Watch) -> bool;
+    /// Stop everything in it, and say when nothing ran any more. Its files and
+    /// its socket stay until [`Self::stop`], which keeps this time.
+    fn halt(&self, watch: &Watch) -> Option<i64>;
     /// Only the stopped project can supply the edit.
     fn stop(self: Box<Self>, watch: Option<&Watch>) -> Result<Stopped>;
 }
@@ -134,6 +138,16 @@ pub(super) fn unread(stream: impl Read) -> (Vec<u8>, bool) {
     let _ = stream.take(bound as u64 + 1).read_to_end(&mut bytes);
     let more = bytes.len() > bound;
     (bytes, more)
+}
+
+/// Read only what is there already. Zero bytes mean that nothing can come any
+/// more.
+pub(super) fn queued(mut stream: &UnixStream, part: &mut [u8]) -> std::io::Result<usize> {
+    let mut ready = [PollFd::new(stream, PollFlags::IN)];
+    match poll(&mut ready, Some(&Timespec::default()))? {
+        0 => Err(std::io::ErrorKind::WouldBlock.into()),
+        _ => stream.read(part),
+    }
 }
 
 /// Whether the worker has shut the connection in one direction or both. It may
@@ -578,6 +592,7 @@ impl Systemd {
             scratch,
             client,
             status,
+            halted: OnceLock::new(),
         });
         Ok((room, worker, allocated))
     }
@@ -851,9 +866,35 @@ struct Unit {
     client: Client,
     /// Gets a report when the worker ends.
     status: UnixStream,
+    halted: OnceLock<Halted>,
+}
+
+/// What is known from the moment when everything in a sandbox was stopped.
+struct Halted {
+    at: i64,
+    /// The service manager can remove the group right after that.
+    memory: Option<Vec<u8>>,
 }
 
 impl Unit {
+    /// Only the first time counts. `None` if something still runs.
+    fn end(&self, watch: Option<&Watch>) -> Option<&Halted> {
+        if self.halted.get().is_none() {
+            let mut events = [0; 1 << 10];
+            let events = self
+                .group
+                .memory
+                .read_at(&mut events, 0)
+                .map(|n| events[..n].to_vec());
+            if !self.group.end(Instant::now() + PATIENCE, watch) {
+                return None;
+            }
+            let at = watch.map_or_else(boot_ms, Watch::look);
+            let memory = events.ok();
+            let _ = self.halted.set(Halted { at, memory });
+        }
+        self.halted.get()
+    }
     /// Read the report after everything has stopped. `None` for whatever did
     /// not happen, because something ended the sandbox first.
     fn report(&mut self) -> (Option<u64>, Option<u64>) {
@@ -877,20 +918,17 @@ impl Room for Unit {
     fn ended(&self, watch: &Watch) -> bool {
         self.group.empty(Instant::now() + LINGER, Some(watch))
     }
+    fn halt(&self, watch: &Watch) -> Option<i64> {
+        self.end(Some(watch)).map(|halted| halted.at)
+    }
     fn stop(mut self: Box<Self>, watch: Option<&Watch>) -> Result<Stopped> {
         let end = Instant::now() + PATIENCE;
         let name = self.name.clone();
         let stuck = || Error::Stuck(name.clone());
-        let mut events = [0; 1 << 10];
-        let events = self
-            .group
-            .memory
-            .read_at(&mut events, 0)
-            .map(|n| events[..n].to_vec());
-        if !self.group.end(end, watch) {
-            return Err(stuck());
-        }
-        let at = watch.map_or_else(boot_ms, Watch::look);
+        let halted = self.end(watch).ok_or_else(stuck)?;
+        let at = halted.at;
+        let seen = halted.memory.as_ref();
+        let seen = seen.and_then(|text| count(text, "oom_kill"));
         // The service manager has seen it as well when this ends.
         while self.client.0.try_wait()?.is_none() {
             if Instant::now() >= end {
@@ -900,7 +938,6 @@ impl Room for Unit {
         }
         let project = self.project.take().ok_or_else(stuck)?;
         let (exit_code, reported) = self.report();
-        let seen = events.ok().and_then(|text| count(&text, "oom_kill"));
         let (unread, more) = unread(&self.stream);
         Ok(Stopped {
             proof: Proof::Emptied,
@@ -942,6 +979,7 @@ fn test_unit(folder: &Path, state: &str) -> Box<Unit> {
         project: Some(File::open(folder).unwrap()),
         scratch: None,
         client: Client(Command::new("/usr/bin/true").env_clear().spawn().unwrap()),
+        halted: OnceLock::new(),
     })
 }
 
@@ -954,6 +992,29 @@ fn a_pause_after_the_last_poll_counts_until_the_stop() {
     let stopped = unit.stop(Some(&watch)).unwrap();
     assert_eq!(stopped.at, 1_105);
     assert_eq!(watch.paused_ms(stopped.at as u64), 1_100);
+}
+
+#[test]
+fn a_sandbox_that_was_halted_keeps_its_time_and_its_counts() {
+    let scratch = crate::broker::tests::Scratch::new();
+    let unit = test_unit(&scratch.0, "populated 1\noom_kill 1\n");
+    // Something still runs in it, so nobody may say that it has ended.
+    let begun = Watch::new(super::Reading::now());
+    let ended = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            sleep(Duration::from_millis(300));
+            let events = scratch.0.join("cgroup.events");
+            fs::write(events, "populated 0\noom_kill 1\n").unwrap();
+        });
+        unit.halt(&begun).unwrap()
+    });
+    assert!(ended - begun.start_ms() >= 300);
+    assert_eq!(unit.halt(&begun), Some(ended));
+    // The service manager takes the group away, and then somebody waits.
+    fs::write(scratch.0.join("cgroup.events"), "").unwrap();
+    sleep(Duration::from_millis(50));
+    let stopped = unit.stop(Some(&begun)).unwrap();
+    assert_eq!((stopped.at, stopped.oom_kills), (ended, Some(1)));
 }
 
 #[test]

@@ -82,7 +82,7 @@ impl Runner<'_> {
     }
 
     /// Use the existing approvals for this plan. Notify the caller at the
-    /// start of each wait with the boot-clock retry time in milliseconds.
+    /// start of each wait.
     pub fn run_subscription(
         &mut self,
         turn: Turn,
@@ -90,7 +90,7 @@ impl Runner<'_> {
         principal: Id,
         provider: &mut dyn Provider,
         cancel: &AtomicBool,
-        mut on_wait: impl FnMut(i64),
+        mut on_wait: impl FnMut(Wait),
     ) -> Result<Trial> {
         self.recover()?;
         if self
@@ -111,7 +111,7 @@ impl Runner<'_> {
                 Ok(lease) => break lease,
                 Err(Limit::Throttled(until)) => {
                     if announced != Some(until) {
-                        on_wait(until);
+                        on_wait(Wait::Pause(until));
                         announced = Some(until);
                     }
                     sleep_until(until);
@@ -172,7 +172,8 @@ impl Talk<'_> {
     }
 
     /// The wait is inside the deadline. Count the part that actually elapsed,
-    /// including a wait interrupted by the user or by withdrawal of consent.
+    /// including a wait interrupted by the user or by withdrawal of consent. It
+    /// also ends as soon as the worker needs no reply any more.
     fn wait_for_provider(&mut self, to: &Inference<'_>, until: i64) -> Ended<()> {
         if until >= self.deadline {
             return Err(self.limited(Limit::RetryTooLate(until)));
@@ -181,8 +182,11 @@ impl Talk<'_> {
         if from >= until {
             return Ok(());
         }
-        (self.on_wait)(until);
+        (self.on_wait.get_mut())(Wait::Pause(until));
         let result = loop {
+            if self.is_over(Some(to.approval())) {
+                break Ok(());
+            }
             if let Err(reason) = self.check(Some(to)) {
                 // This pause would have ended before the deadline. A late
                 // wakeup cannot turn it into a terminal provider limit.
@@ -208,7 +212,8 @@ impl Talk<'_> {
     fn reconnect(&mut self, to: &Inference<'_>, from: i64) -> Ended<()> {
         let since = *self.offline.get_or_insert(from);
         self.rest(to, from, boot_ms() + RECONNECT_MS)?;
-        if boot_ms() - since >= OFFLINE_MS {
+        let over = self.heard.get_mut().unwrap().over();
+        if !over && boot_ms() - since >= OFFLINE_MS {
             return Err(no_connection());
         }
         Ok(())
@@ -231,14 +236,18 @@ impl Talk<'_> {
             return Err(broke_off(too_often));
         }
         if retry_at.is_some() {
-            (self.on_wait)(until);
+            (self.on_wait.get_mut())(Wait::Pause(until));
         }
         self.rest(to, from, until)
     }
 
-    /// Nothing is sent before `until`. All time since `from` was lost.
+    /// Nothing is sent before `until`. All time since `from` was lost. Like any
+    /// wait it ends as soon as the worker needs no reply any more.
     fn rest(&mut self, to: &Inference<'_>, from: i64, until: i64) -> Ended<()> {
         let result = loop {
+            if self.is_over(Some(to.approval())) {
+                break Ok(());
+            }
             if let Err(reason) = self.check(Some(to)) {
                 break Err(reason);
             }
@@ -252,19 +261,24 @@ impl Talk<'_> {
     }
 
     fn waited(&mut self, from: i64, end: i64) {
+        let end = self.watch.within(end);
         self.timing.wait_ms += (end - from).max(0) as u64;
         if let Some(recorder) = &mut self.recorder {
             recorder.allowance_wait(from, end);
         }
     }
 
-    fn provider_ready(&mut self, to: &Inference<'_>) -> Ended<()> {
+    /// Returns whether the worker still needs the next request.
+    fn provider_ready(&mut self, to: &Inference<'_>) -> Ended<bool> {
         loop {
             self.check(Some(to))?;
             match to.broker.subscription_ready(&to.lease) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(true),
                 Err(Limit::Throttled(until)) => self.wait_for_provider(to, until)?,
                 Err(reason) => return Err(self.limited(reason)),
+            }
+            if self.heard.get_mut().unwrap().over() {
+                return Ok(false);
             }
         }
     }
@@ -274,7 +288,7 @@ impl Talk<'_> {
         to: &mut Inference<'_>,
         number: u64,
         input: &str,
-    ) -> Ended<String> {
+    ) -> Ended<ControlFlow<String, String>> {
         let reply = self.ask(to, number, input);
         reply.map_err(|reason| match reason {
             (End::Timeout, _) if self.breaks.last => broke_off(false),
@@ -282,7 +296,12 @@ impl Talk<'_> {
         })
     }
 
-    fn ask(&mut self, to: &mut Inference<'_>, number: u64, input: &str) -> Ended<String> {
+    fn ask(
+        &mut self,
+        to: &mut Inference<'_>,
+        number: u64,
+        input: &str,
+    ) -> Ended<ControlFlow<String, String>> {
         let storage = |error: Error| (End::Interrupted, format!("{error:?}"));
         let limit = self
             .plan
@@ -293,7 +312,11 @@ impl Talk<'_> {
             if self.operations >= limit {
                 return Err((End::Interrupted, "Provider operation journal full".into()));
             }
-            self.provider_ready(to)?;
+            if !self.provider_ready(to)?
+                && let Some(end) = self.over(Some(to.approval()))
+            {
+                return end.map(ControlFlow::Break);
+            }
             // A new broker operation for every proven refusal and every reply
             // that broke off. Do not consume another worker request number on
             // the wire.
@@ -358,7 +381,15 @@ impl Talk<'_> {
             if outcome != CallOutcome::Unsent {
                 self.breaks.last = outcome == CallOutcome::Broken;
             }
+            // Whatever the reply says, the worker has never got it.
+            let over = self.over(Some(to.approval()));
             if outcome == CallOutcome::Uncertain {
+                // The open call belongs to the bill, not to the answer. Without
+                // one, only a worker that is still waiting can be too slow.
+                if let Some(end @ (Ok(_) | Err((End::Cancelled | End::Interrupted, _)))) = over {
+                    self.timing.lost = !late;
+                    return end.map(ControlFlow::Break);
+                }
                 // What the call has used stays open in each case. Only a proof
                 // that the model was too slow can count against this attempt.
                 self.timing.late = late;
@@ -374,6 +405,9 @@ impl Talk<'_> {
                     ),
                 });
             }
+            if let Some(end) = over {
+                return end.map(ControlFlow::Break);
+            }
             if unknown == Some(Missing::Disputed) {
                 return Err((End::Interrupted, notice(Limit::Quarantined, self.remaining)));
             }
@@ -383,7 +417,7 @@ impl Talk<'_> {
                     return if self.plan.leaks(text.as_bytes()) {
                         Err(marked("reply"))
                     } else {
-                        Ok(text)
+                        Ok(ControlFlow::Continue(text))
                     };
                 }
                 Err(Limit::Exhausted) => return Err((End::Refused, "too many requests".into())),
@@ -398,6 +432,10 @@ impl Talk<'_> {
                 }
                 Err(reason) => return Err(self.limited(reason)),
                 Ok(_) => return Err((End::Interrupted, "Contradictory broker receipt".into())),
+            }
+            // It can also have finished during the wait.
+            if let Some(end) = self.over(Some(to.approval())) {
+                return end.map(ControlFlow::Break);
             }
         }
     }

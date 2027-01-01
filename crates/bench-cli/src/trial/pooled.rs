@@ -513,6 +513,7 @@ mod tests {
         // socket write cannot turn an unstarted worker into a failed answer.
         let (stream, mut worker) = UnixStream::pair().unwrap();
         worker.set_nonblocking(true).unwrap();
+        let mut quiet = |_| {};
         let mut talk = Talk {
             program: None,
             pool: None,
@@ -520,7 +521,8 @@ mod tests {
             plan: &plan,
             stream: &stream,
             session: "one",
-            received: Vec::new(),
+            heard: Default::default(),
+            halt: &|_| true,
             deadline: 10,
             last_reply: 10,
             offline: None,
@@ -528,7 +530,7 @@ mod tests {
             cancel: &AtomicBool::new(false),
             watch: Watch::scripted(&[(10, 10)]),
             timing: Default::default(),
-            on_wait: &mut |_| {},
+            on_wait: RefCell::new(&mut quiet),
             remaining: 0,
             pending: None,
             operations: 0,
@@ -543,7 +545,7 @@ mod tests {
 
     #[test]
     fn nobody_waits_for_a_reply_without_time_or_memory() {
-        use crate::broker::{CallMonitor, Left};
+        use crate::broker::Left;
         let (dir, pool) = waiting();
         let cancel = AtomicBool::new(false);
         let plan = modernflowbench_core::suite::fixture::locked();
@@ -551,6 +553,7 @@ mod tests {
         let (stream, _worker) = UnixStream::pair().unwrap();
         let now = boot_ms();
         let left = |pool, deadline, last_reply| {
+            let mut quiet = |_| {};
             let talk = Talk {
                 program: None,
                 pool,
@@ -558,7 +561,8 @@ mod tests {
                 plan: &plan,
                 stream: &stream,
                 session: "one",
-                received: Vec::new(),
+                heard: Default::default(),
+                halt: &|_| true,
                 deadline,
                 last_reply,
                 offline: None,
@@ -566,7 +570,7 @@ mod tests {
                 cancel: &cancel,
                 watch: Watch::new(Reading::now()),
                 timing: Default::default(),
-                on_wait: &mut |_| {},
+                on_wait: RefCell::new(&mut quiet),
                 remaining: 0,
                 pending: None,
                 operations: 0,

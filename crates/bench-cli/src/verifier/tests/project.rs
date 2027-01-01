@@ -470,8 +470,9 @@ fn threads_cost_a_correct_edit_nothing_until_it_uses_up_all_of_them() {
         (LIB, library(&body))
     };
     let script = |count: &str| ("build.rs", format!("fn main() {{ {} }}", threads(count)));
+    // No check asks for as much, so this never ends by itself.
     let endless = format!(
-        "loop {{ std::thread::spawn(|| std::thread::park()); }} #[allow(unreachable_code)] {REFERENCE}"
+        "while n < 1_000_000 {{ std::thread::spawn(|| std::thread::park()); }} {REFERENCE}"
     );
     let all = "std::thread::available_parallelism().unwrap().get()";
     let used_up = |tasks: u64, missing: &str| {

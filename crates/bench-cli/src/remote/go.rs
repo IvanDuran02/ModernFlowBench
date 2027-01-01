@@ -51,6 +51,7 @@ pub enum Case {
     Closed,
     CutOff,
     Failed,
+    StillWriting,
     Slow,
     PaidOutside,
     NoBill,
@@ -77,6 +78,7 @@ impl Case {
             Self::Closed => "connection closed before the reply was complete",
             Self::CutOff => "reply ended in the middle",
             Self::Failed => "provider reported an error in the middle of the reply",
+            Self::StillWriting => "not complete in time, the model was still writing",
             Self::Slow => "no complete reply until the wait was over",
             Self::PaidOutside => "paid by something other than the subscription",
             Self::NoBill => "reply did not say clearly who paid",
@@ -180,10 +182,11 @@ pub(super) fn streamed(input: &str) -> Option<String> {
 pub(super) fn judge(sent: Sent, key: &Key, operation: Id, now: i64) -> (End, Outcome) {
     let provider_key = Id::bind(("opencode-go-1", operation));
     let came = match &sent {
-        Sent::Reply { body, .. } | Sent::Unknown(_, body) => &body[..],
+        Sent::Reply { body, .. } | Sent::Unknown(_, body) | Sent::Late { body, .. } => &body[..],
         Sent::Unsent(_) => &[],
     };
     let trace = reply::trace(came);
+    let leaked = reply::contains(came, key);
     // Whatever else is wrong with the reply, this has to be known.
     if let Trace::Outside(usd_micros, field) = trace {
         let detail = field.into();
@@ -196,9 +199,11 @@ pub(super) fn judge(sent: Sent, key: &Key, operation: Id, now: i64) -> (End, Out
         return (End { case, detail }, outcome);
     }
     let (end, outcome) = meaning(sent, key, provider_key, now);
+    let goes_on = (Case::RateLimit..=Case::Slow).contains(&end.case);
     match trace {
+        _ if goes_on && leaked => (Case::KeyReturned.into(), uncertain()),
         // Never go on past a bill that nobody can read.
-        Trace::Unclear(field) if (Case::RateLimit..=Case::Slow).contains(&end.case) => {
+        Trace::Unclear(field) if goes_on => {
             let (case, detail) = (Case::NoBill, field.into());
             (End { case, detail }, uncertain())
         }
@@ -240,6 +245,14 @@ fn meaning(sent: Sent, key: &Key, provider_key: Id, now: i64) -> (End, Outcome) 
             };
             let detail = code(reason);
             return (End { case, detail }, outcome);
+        }
+        // Only the beginning of a proper stream can be the work of the model.
+        Sent::Late { body, came } => {
+            let proper = reply::read(&body, key) == Told::CutOff;
+            return match proper && reply::still_writing(&body, &came) {
+                true => (Case::StillWriting.into(), Outcome::Late),
+                false => (Case::Slow.into(), uncertain()),
+            };
         }
     };
     if status == 200 {

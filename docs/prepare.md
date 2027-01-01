@@ -189,7 +189,7 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 | `tools` | Up to 4,096 absolute paths under `/usr` or `/tools`. Each names `sha256` of the exact contents, positive file size `bytes` and Boolean `executable`. A Rust toolchain takes about 100 of them and 20 KB of the record. |
 | `unpinned` | `["/usr"]`. The paths in `tools` are exceptions. |
 | `driver_digest` | SHA-256 of the launch and preparation code, helpers and limits. |
-| `limits` | `memory_bytes` 64 MiB to 64 GiB (default 512 MiB) including `scratch_bytes` 1 MiB to RAM (default 256 MiB). Both use multiples of 4,096 bytes. No swap. `tasks` 8–1,024 processes and threads (1,024). A record from before the higher limit has at most 128, usually 48, and keeps its bytes, its digest and its limit, `cpu_percent` 100–6,400 (100 for one core), `timeout_seconds` 1–3,600 (30 per build). |
+| `limits` | `memory_bytes` 64 MiB to 64 GiB (default 512 MiB) including `scratch_bytes` 1 MiB to RAM (default 256 MiB). Both use multiples of 4,096 bytes. No swap. `tasks` 8–1,024 processes and threads (1,024), `cpu_percent` 100–6,400 (100 for one core), `timeout_seconds` 1–3,600 (30 per build). A record from before the higher limit of `tasks` has at most 128, usually 48. It keeps its bytes, its digest and its limit. |
 
 ## Private http-sqlite-1
 

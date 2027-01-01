@@ -40,12 +40,10 @@ use recording::Recorder;
 use rusqlite::Connection;
 use sandbox::{Host, Spec, Systemd};
 use sha2::{Digest, Sha256};
-#[cfg(test)]
-use std::collections::BTreeSet;
 use std::{
     cell::RefCell,
     fs::{self, DirBuilder, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     ops::ControlFlow,
     os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::{Path, PathBuf},
@@ -55,6 +53,8 @@ use std::{
     },
     time::Duration,
 };
+#[cfg(test)]
+use std::{collections::BTreeSet, io::Write};
 use watch::{Mark, Reading, TimeLimit, Watch};
 
 pub use disks::{Visible, visible};
@@ -1004,6 +1004,9 @@ impl<'p> Runner<'p> {
                 let killed = report.oom_kills.is_some_and(|kills| kills > 0);
                 let other = |text: &str| (End::Interrupted, text.to_owned());
                 let (end, detail) = match (end, report.exit_code) {
+                    (End::Timeout, _) if heard.unheard => {
+                        other("nobody could listen during a call")
+                    }
                     // Nobody may blame the model for a worker without memory.
                     _ if killed && timing.late => (End::Unsettled, detail),
                     _ if killed => (End::OutOfMemory, detail),
@@ -1565,13 +1568,18 @@ impl Talk<'_> {
     fn send(&mut self, mut bytes: &[u8], inference: Option<&Inference<'_>>) -> Ended<()> {
         while !bytes.is_empty() {
             self.check(inference)?;
-            match self.stream.write(bytes) {
+            match sandbox::offered(self.stream, bytes) {
                 Ok(n) => bytes = &bytes[n..],
                 Err(error) if again(&error) => {
+                    // An answer can come at any moment of this wait.
                     let approval = inference.map(Inference::approval);
-                    if self.pending.is_some() && self.is_over(approval) {
+                    let listens = self.pending.is_some() && self.hear(approval);
+                    if self.heard.get_mut().unwrap().over() {
                         return Ok(());
                     }
+                    #[cfg(test)]
+                    tests::waiting();
+                    listen::writable(self.stream, listens);
                 }
                 Err(_) => return Err((End::Exited, "does not read".into())),
             }

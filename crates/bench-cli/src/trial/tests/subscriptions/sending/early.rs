@@ -1,8 +1,9 @@
 //! A worker can answer while its last request is still open. Its edit counts
 //! from then on, whatever the call costs or says.
+use super::lines::{long_reply, signal};
 use super::*;
 use CallOutcome::{Accepted, Broken, Refused, Uncertain, Unsent};
-use std::net::Shutdown;
+use std::{net::Shutdown, sync::atomic::AtomicI64};
 
 pub(super) const RATES: &str = "src/rates.def";
 
@@ -217,6 +218,134 @@ fn an_answer_does_not_count_if_its_sandbox_was_stopped_too_late() {
         for replied in [false, true] {
             let run = &run;
             scope.spawn(move || run(replied));
+        }
+    });
+}
+
+/// The worker answers while the coordinator waits for room in the socket. That
+/// wait takes 50 ms, so after it the time would be over.
+#[test]
+fn an_answer_right_before_the_deadline_is_heard_while_a_reply_is_written() {
+    let last_ms = 45;
+    let run = || {
+        let plan = plan(1, 3);
+        let needed = Arc::new(AtomicBool::new(false));
+        let answer = needed.clone();
+        let (answered, written) = signal();
+        let written = Arc::new(written);
+        let began = Arc::new(AtomicI64::new(0));
+        let start_ms = began.clone();
+        let fake = Fake::new(move |worker, _| {
+            start_ms.store(boot_ms(), Ordering::Relaxed);
+            worker.send("infer", &json!({"id":1,"input":"question"}));
+            // The time can be over before the coordinator has to wait.
+            while !needed.load(Ordering::Relaxed) {
+                if worker.stream.write(&[]).is_err() {
+                    return;
+                }
+                sleep(Duration::from_millis(1));
+            }
+            worker.answer();
+            answered();
+            while worker.stream.write(&[]).is_ok() {
+                sleep(Duration::from_millis(5));
+            }
+        });
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        let mut provider = Counting(vec![], |_: &Call<'_>| {
+            let (began, answer, written) = (began.clone(), answer.clone(), written.clone());
+            ON_PAUSE.set(Some(Box::new(move || {
+                let until = began.load(Ordering::Relaxed) + 1_000 - last_ms;
+                sleep(Duration::from_millis((until - boot_ms()).max(0) as u64));
+                answer.store(true, Ordering::Relaxed);
+                written();
+            })));
+            long_reply(false)
+        });
+        let waits = Waits::default();
+        let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
+        trial.report().end
+    };
+    // On a busy computer one try can be too late for everybody.
+    let heard = |_| [End::Collected, End::Interrupted].contains(&run());
+    assert!((0..10).any(heard));
+}
+
+/// This computer could not start a thread for it. The worker may have answered
+/// in time, unless somebody looked for an answer after the call.
+#[test]
+fn a_call_to_which_nobody_listened_is_never_the_fault_of_the_worker() {
+    type Case = (&'static str, u64, End, &'static str, &'static str);
+    let cases: [Case; 4] = [
+        (
+            "late",
+            1,
+            End::Interrupted,
+            "nobody could listen",
+            "uncertain",
+        ),
+        (
+            "replied late",
+            1,
+            End::Interrupted,
+            "nobody could listen",
+            "uncertain",
+        ),
+        ("replied", 1, End::Collected, "", "verified"),
+        (
+            "busy later",
+            2,
+            End::Timeout,
+            "At the deadline",
+            "task_timeout",
+        ),
+    ];
+    let run = |&(name, calls, end, detail, grade): &Case| {
+        let plan = plan(3, 3);
+        let edit = solution(&plan);
+        let (wrote, written) = signal();
+        let fake = Fake::new(move |worker, _| {
+            fs::write(worker.project.join(RATES), &edit).unwrap();
+            for id in 1..calls {
+                worker.ask(id).unwrap();
+            }
+            worker.send("infer", &json!({"id":calls,"input":"question"}));
+            if calls == 1 {
+                worker.answer();
+            }
+            wrote();
+            while worker.stream.write(&[]).is_ok() {
+                sleep(Duration::from_millis(5));
+            }
+        });
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        UNHEARD.set(true);
+        let mut left = calls;
+        let mut provider = Counting(vec![], |call: &Call<'_>| {
+            left -= 1;
+            if left > 0 {
+                return reply(1);
+            }
+            written();
+            if name != "replied" {
+                sending_ends(call);
+            }
+            match name {
+                "late" | "busy later" => Outcome::Late,
+                _ => reply(2),
+            }
+        });
+        let waits = Waits::default();
+        let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
+        assert!(!UNHEARD.get(), "{name}");
+        let (ended, said) = ended(&trial);
+        assert!(ended == end && said.starts_with(detail), "{name} {said}");
+        check_grade(runner, &fake, &plan, grade);
+    };
+    std::thread::scope(|scope| {
+        for case in &cases {
+            let run = &run;
+            scope.spawn(move || run(case));
         }
     });
 }

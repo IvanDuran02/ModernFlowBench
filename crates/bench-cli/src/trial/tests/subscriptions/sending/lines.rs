@@ -58,7 +58,7 @@ impl Speaker<'_> {
 /// One side calls the first one when it has come far enough, and the other side
 /// waits for that with the second one. A fixed time would be too short on a slow
 /// computer.
-fn signal() -> (
+pub(super) fn signal() -> (
     impl Fn() + Clone + Send + Sync + 'static,
     impl Fn() + Send + Sync + 'static,
 ) {
@@ -131,7 +131,7 @@ fn refusal() -> Outcome {
 }
 
 /// A good reply that no socket holds.
-fn long_reply(installed: bool) -> Outcome {
+pub(super) fn long_reply(installed: bool) -> Outcome {
     Outcome::Accepted {
         provider_key: Id::of(b"long"),
         units: None,

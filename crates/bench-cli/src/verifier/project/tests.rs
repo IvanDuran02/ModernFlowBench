@@ -200,6 +200,7 @@ fn idle<'a>(store: &'a Store, base: &'a Tree, record: &'a Record, tool: &Path) -
             enforced: true,
         },
         strict: false,
+        slowest: Cell::default(),
     }
 }
 
@@ -739,7 +740,8 @@ impl Shortage {
         drop(input);
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
-        serde_json::from_slice(&output.stdout).unwrap()
+        let reply: Reply = serde_json::from_slice(&output.stdout).unwrap();
+        reply.answer
     }
 }
 

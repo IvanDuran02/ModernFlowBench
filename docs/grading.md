@@ -170,7 +170,7 @@ Time limits are wall time, so other programs can make a correct solution miss on
 - **The rule never looks at an answer or at the arm.** It applies when a limit stops a program, for solutions and controls alike. An answer in time always counts, also on a busy computer.
 - **If the service also reached its own memory limit,** the missing answer counts.
 
-**Set each time limit to at least three times what the slowest correct solution needs on a quiet computer.** A tenth of the processors can already slow a solution down without making the grade invalid. On 24 processors that was up to 36% for mixed work and 2.7 times for a program that only moves memory while another one does the same. A busy disk matters only for a build whose tools are no longer in memory. There the first one took 3.9 instead of 0.5 seconds.
+**Set each time limit to at least three times what the slowest correct solution needs on a quiet computer.** [`bench suite validate`](commands.md#when-a-time-limit-is-too-tight) warns if an example shows that a limit is lower. A tenth of the processors can already slow a solution down without making the grade invalid. On 24 processors that was up to 36% for mixed work and 2.7 times for a program that only moves memory while another one does the same. A busy disk matters only for a build whose tools are no longer in memory. There the first one took 3.9 instead of 0.5 seconds.
 
 **Memory that runs short without a kill has no rule of its own.** We filled a limited group of 900 MiB with the files of other programs. A program with 300 MiB and a small build then took at most 0.15 seconds longer. A time limit chosen as above makes up for that. We did not test a computer that moves memory to swap, so do not grade on one that does.
 
@@ -195,7 +195,7 @@ A guard like `earlyoom` or `systemd-oomd` kills without the kernel's record, so 
 - **Nothing is replaced.** Each repeat names the grade before it, and all of them stay in the journal. The last one counts.
 - **The report shows for each arm** [how many attempts were graded again and how many have no verdict](report.md#fields-of-private-report-2) because of other programs. A slow solution reaches a limit under load more often than a fast one, so these places are not missing by chance.
 
-**If a tool changes during a grade,** that grade isn't saved, also if the tool is put back in time. The run stops and names the tool. `bench resume` grades the place once the tool is back. Until then `bench report` shows all other results and this place without a verdict. Do not update the system before the run is closed, because the repeats come last.
+**If a tool changes during a grade,** that grade isn't saved, also if the tool is put back in time. The run stops and names the tool. `bench resume` grades the place once the tool is back. Until then `bench report` shows all other results and this place without a verdict. A whole folder of tools that is moved away and back within a moment is an exception. If it is missing just when `bench` compares the tools, the grade can still be saved as `invalid/grader`, and the place then stays without a verdict. If it is back before that, nobody notices, and the grade is saved as usual. Do not update the system before the run is closed, because the repeats come last.
 
 ## One grade per scheduled place
 

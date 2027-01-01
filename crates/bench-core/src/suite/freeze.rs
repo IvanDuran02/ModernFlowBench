@@ -3,7 +3,7 @@ use super::{
     Refusal, Result,
     case::{Case, leak},
     context::classify,
-    driver::{Call, Driver, Observation, Replay, Session},
+    driver::{Call, Driver, Observation, Query, Replay, Session},
     hash,
     inventory::digest,
     prepared::Preparation,
@@ -564,6 +564,13 @@ impl Suite {
         let entries = self.entries.iter();
         entries.map(|entry| [&*entry.case.id, &*entry.validation_id])
     }
+    /// Candidate ID of every eligible case, with its questions and the digest of
+    /// the project after each of its correct example edits.
+    pub fn solutions(&self) -> impl Iterator<Item = (&str, Vec<Query<'_>>, Vec<String>)> {
+        let cases = self.entries.iter().map(|entry| &entry.case);
+        cases.map(|case| (&*case.id, case.queries(), case.solutions(&self.env.tree)))
+    }
+
     /// Every record behind the suite and everything `reopen` needs.
     #[must_use]
     pub fn objects(&self) -> &Objects {

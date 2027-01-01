@@ -354,6 +354,13 @@ impl Case {
         }
     }
 
+    /// The digest of the project after each edit that the oracle has to accept.
+    pub(super) fn solutions(&self, base: &Tree) -> Vec<String> {
+        let good = self.controls.iter().filter(|control| control.good);
+        let trees = good.map(|control| control.patch.apply(base).expect("checked edit"));
+        trees.map(|tree| tree.digest().to_owned()).collect()
+    }
+
     /// Run each control twice and decide whether the oracle can be trusted.
     pub(super) fn prove(&self, base: &Tree, session: &mut Session<'_>, seed: u64) -> Result<Proof> {
         let queries = self.queries();

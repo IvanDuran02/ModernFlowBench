@@ -301,17 +301,19 @@ def collect(job, run):
     return {"answers": answers}
 
 
-def observe(group, args, job, seconds, per_question, strict=False, helpers=()):
+def observe(group, args, job, seconds, per_question, strict=False, helpers=(), slowest=None):
     """In a grade, a program that a limit stops gives no answer. When examples
     show what the checks can do, it shows nothing, so a strict run is lost.
     Every run is lost if others on the computer can be the reason. These are
-    not the `helpers`, which work for this service."""
+    not the `helpers`, which work for this service. `slowest` gets the longest
+    time in seconds that counted against each kind of limit."""
     def since(start):
         return [now - then for now, then in zip(processors(group, helpers), start)]
 
     # The manifest helper shares the regression build's deadline.
     build_end = time.monotonic() + seconds
     build_start = processors(group, helpers)
+    stage = "tests" if "tests" in job else "build"
 
     def run(command, data, bound, binary=None, manifest=None):
         # Everything before the first question shares the build's deadline.
@@ -322,6 +324,9 @@ def observe(group, args, job, seconds, per_question, strict=False, helpers=()):
             if time.monotonic() >= until:
                 raise Late()
             result = launch_target(group, args, until, command, data, bound, binary, manifest)
+            if slowest is not None:
+                kind, limit = ("question", per_question) if command == ["/probe"] else (stage, seconds)
+                slowest[kind] = max(slowest.get(kind, 0), limit - (until - time.monotonic()))
         except Stopped as limit:
             if isinstance(limit, Late):
                 programs, others, every = since(start)
@@ -374,8 +379,10 @@ def main():
     # user's service manager.
     helpers = [Path("/proc") / str(job.pop("controller")),
                *(parent / "init.scope" for parent in group.parents if parent.name.startswith("user@"))]
+    slowest = {}
     try:
-        answer = observe(group, sys.argv[2:], job, seconds, per_question, strict, helpers)
+        answer = observe(group, sys.argv[2:], job, seconds, per_question, strict, helpers, slowest)
     except Outside as reason:
         answer = {"outside": reason.args[0]}
-    json.dump(answer, sys.stdout)
+    # Only the answer is evidence. The times are others in every run.
+    json.dump({"answer": answer, "slowest": {kind: round(1000 * took) for kind, took in slowest.items()}}, sys.stdout)

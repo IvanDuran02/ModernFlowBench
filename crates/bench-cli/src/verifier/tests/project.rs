@@ -8,7 +8,7 @@ use crate::{
     },
     suite::Store,
     supervisor::{Capacity, Limits},
-    verifier::project::{Project, review},
+    verifier::project::{Project, Timed, review},
 };
 use modernflowbench_core::suite::{
     Environment, Locked, MAX_BYTES, MAX_FILES, Outside, Refusal,
@@ -809,6 +809,50 @@ fn named_tests_select_the_root_when_a_dependency_has_the_same_name() {
                 assert_eq!(outcome["reason"], reason);
                 assert_eq!(outcome["status"], status);
             }
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn the_longest_times_are_known_beside_the_answers() {
+    let tree = |body: &str| {
+        let mut files = units().tree().unwrap().files().clone();
+        files.insert(LIB.into(), File::new(false, library(body).as_bytes()));
+        Tree::new(files).unwrap()
+    };
+    let sleeps = |ms: &str| {
+        let ms = format!("if n == 3 {{ {ms} }} else {{ 0 }}");
+        let wait = format!("std::thread::sleep(std::time::Duration::from_millis({ms}));");
+        tree(&format!("{wait} {ORIGINAL}"))
+    };
+    let (quick, slow) = (tree(ORIGINAL), sleeps("400"));
+    let limits = ServiceLimits {
+        timeout_seconds: 20,
+        ..LIMITS
+    };
+    with_limits(
+        &quick,
+        Probe::RustFunction("cost".into()),
+        limits,
+        5,
+        |driver| {
+            let mut look = |tree, inputs: &[&'static str]| {
+                let found = answers(driver, tree, inputs);
+                (found, driver.slowest())
+            };
+            let (found, long) = look(&slow, &["1", "3", PROJECT_TESTS]);
+            assert_eq!(found, ["7", "21", "ok"].map(|text| Some(text.to_owned())));
+            assert!(long.build > 0 && long.build < 20_000, "{long:?}");
+            // Two of these tests wait, one after the other.
+            assert!(long.tests >= 800 && long.tests < 20_000, "{long:?}");
+            assert!(long.question >= 400 && long.question < 5000, "{long:?}");
+            // The next answer does not inherit them.
+            let (_, short) = look(&slow, &["1", PROJECT_TESTS]);
+            assert!(
+                short.question > 0 && short.question < long.question,
+                "{short:?} {long:?}"
+            );
         },
     );
 }

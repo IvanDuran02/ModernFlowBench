@@ -46,14 +46,18 @@ fn nothing_is_sent_for_a_place_behind_the_last_one_of_the_command() {
     let shown = bench.go(How::Again, &mut visit).unwrap();
     assert!(matches!(shown.halt, Some(Halt::Provider(_))));
     assert_eq!((places(shown.progress), visit.asked.len()), ((3, 3), 1));
+    // Without another attempt nothing else would say why this one ended.
+    let [launch, graded] = turn(3);
+    let ended = [launch, "Allowance".into(), graded, "again 3/6".into()];
+    assert_eq!(visit.events(), [&begin[..], &turn(2), &ended].concat());
     let mut visit = first(3, Visit::alone());
     visit.model.window = 2;
     visit.model.reply = Box::new(|_| (Simulated::Lost { units: 1 }, String::new()));
     let shown = bench.go(How::Again, &mut visit).unwrap();
     assert_eq!((shown.halt, shown.code), (Some(Halt::Enough), None));
     assert_eq!((places(shown.progress), visit.model.calls), ((3, 3), 1));
-    let again = ["again 3/6", "graded 3"].map(String::from);
-    assert_eq!(visit.events(), [begin, again].concat());
+    let again = ["again 3/6", "lost at last", "graded 3"].map(String::from);
+    assert_eq!(visit.events(), [&begin[..], &again].concat());
 
     // The last place of the plan is no limit, and the run gets closed.
     let mut visit = first(6, Visit::saying(true));

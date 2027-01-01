@@ -315,6 +315,138 @@ fn no_time_runs_out_between_the_tries_of_an_outage() {
     });
 }
 
+/// Another attempt on this account hears during a pause that it lasts longer.
+/// Its call is already on its way. Returns whether that was soon enough.
+fn extended(
+    broker: &Arc<Broker>,
+    terms: Subscription,
+    first: i64,
+    last: i64,
+) -> mpsc::Receiver<bool> {
+    let (broker, (going, goes)) = (broker.clone(), mpsc::channel());
+    let (sender, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        let peer = broker.reserve_subscription(terms, Id::of(b"peer")).unwrap();
+        let request = Request {
+            scope: peer.scope(),
+            request: Id::of(b"request"),
+            request_cap: 1,
+        };
+        let limit = broker.infer_while(&peer, request, &(), |_| {
+            going.send(()).unwrap();
+            let before = (first - 800 - boot_ms()).max(0);
+            sleep(Duration::from_millis(before as u64));
+            Outcome::Refused(Declined::Rate {
+                retry_at_boot_ms: Some(last),
+            })
+        });
+        assert_eq!(limit.unwrap_err(), Limit::Throttled(last));
+        sender.send(boot_ms() < first - 200).unwrap();
+    });
+    goes.recv().unwrap();
+    told
+}
+
+/// Nobody may ask before the later end either. At the first one the ledger is
+/// busy, so the next look comes late.
+#[test]
+fn all_of_a_pause_that_gets_longer_comes_back() {
+    type Said = fn(i64) -> Outcome;
+    let cases: [(CallOutcome, bool, Said); 3] = [
+        (Refused, true, |until| {
+            Outcome::Refused(Declined::Rate {
+                retry_at_boot_ms: Some(until),
+            })
+        }),
+        (Broken, true, |until| broke(Some(until))),
+        // Nobody knows of this pause but the attempt itself.
+        (Broken, false, |_| broke(None)),
+    ];
+    // Until the last possible deadline there has to be time after the pause.
+    let cases: Vec<_> = [true, false]
+        .into_iter()
+        .flat_map(|fits| cases.map(|case| (fits, case)))
+        .collect();
+    at_once(&cases, |&(fits, (first, named, said))| {
+        let plan = plan(4, 3);
+        let fake = worker(false);
+        let (mut runner, dir, broker, terms) = start(&fake, &plan);
+        let broker = Arc::new(broker);
+        let (mut times, mut soon) = (Vec::new(), None);
+        let (mut shown, mut ends) = (Vec::new(), Vec::new());
+        let turn = runner.turn().unwrap().unwrap();
+        let mut provider = |call: &Call<'_>| {
+            times.push(boot_ms());
+            if times.len() > 1 {
+                return reply(1);
+            }
+            while call.left().unwrap().send > Duration::from_secs(2) {
+                sleep(Duration::from_millis(5));
+            }
+            let now = boot_ms();
+            let until = now + if named { 1500 } else { 1000 };
+            let last = now + if fits { 3000 } else { BACK_MS + 3000 };
+            soon = Some(extended(&broker, terms, until, last));
+            ends = vec![until, last];
+            let ledger = Connection::open(dir.0.join("runner.sqlite3")).unwrap();
+            std::thread::spawn(move || {
+                let before = (until - 50 - boot_ms()).max(0);
+                sleep(Duration::from_millis(before as u64));
+                ledger.execute_batch("BEGIN EXCLUSIVE").unwrap();
+                sleep(Duration::from_millis(750));
+                ledger.execute_batch("ROLLBACK").unwrap();
+            });
+            times.push(boot_ms());
+            said(until)
+        };
+        let mut provider = Counting(vec![], &mut provider);
+        let trial = runner
+            .run_subscription(
+                turn,
+                &broker,
+                principal(),
+                &mut provider,
+                &never(),
+                |wait| {
+                    shown.push(wait);
+                    // Nobody waits for an end that is too late.
+                    assert!(fits || shown.len() <= usize::from(named), "{shown:?}");
+                },
+            )
+            .unwrap();
+        let report = trial.report();
+        if report.paused_ms != Some(0) || !soon.unwrap().recv().unwrap() {
+            return None;
+        }
+        let limit = &trial.provider().unwrap();
+        let waited = *limit.allowance_wait_ms.value().unwrap() as i64;
+        let case = format!("{first:?} {named} {fits} {waited} {times:?} {ends:?} {report:?}");
+        // The screen names an end only if the provider did.
+        let mut pauses = vec![Wait::Pause(ends[0]); usize::from(named)];
+        if fits {
+            pauses.push(Wait::Pause(ends[1]));
+        }
+        assert_eq!(shown, pauses, "{case}");
+        if !fits {
+            assert_eq!(limit.provider_limit, Some(ProviderLimit::Rate), "{case}");
+            assert_eq!(report.end, End::Interrupted, "{case}");
+            assert_eq!(outcomes(&trial), [first], "{case}");
+            let turn = runner.turn().unwrap().unwrap();
+            assert_eq!(turn.retry_of.as_ref(), Some(&report.attempt), "{case}");
+            check_grade(runner, &fake, &plan, "infra");
+            return Some(());
+        }
+        assert_eq!(outcomes(&trial), [first, Accepted], "{case}");
+        // A call whose reply breaks off is lost as well.
+        let from = times[usize::from(first == Refused)];
+        assert!(waited >= ends[1] - from - 300, "{case}");
+        assert!(times[2] >= ends[1], "{case}");
+        assert_eq!(report.end, End::Collected, "{case}");
+        check_grade(runner, &fake, &plan, "requirement");
+        Some(())
+    });
+}
+
 /// After an outage it is the model again that can be too slow.
 #[test]
 fn a_connection_that_is_back_excuses_nothing() {
@@ -458,11 +590,19 @@ fn an_outage_is_the_reason_even_if_the_time_ends_between_the_records() {
     });
 }
 
-/// No time of the worker runs out in an outage, but the user still decides.
+/// No time of the worker runs out in an outage, but the user still decides. That
+/// also holds if the only try has given up, and the worker has the rest.
 #[test]
 fn an_outage_ends_with_a_cancellation_or_without_the_approval() {
-    at_once(&[true, false], |&cancelled| {
-        let plan = plan(1800, 3);
+    type Said = fn() -> Outcome;
+    let cases: [(bool, u64, Said); 4] = [
+        (true, 1800, || Outcome::Unsent),
+        (false, 1800, || Outcome::Unsent),
+        (true, 12, || Outcome::NoTime),
+        (false, 12, || Outcome::NoTime),
+    ];
+    at_once(&cases, |&(cancelled, seconds, said)| {
+        let plan = plan(seconds, 3);
         let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
         let (mut runner, _dir, broker, terms) = start(&fake, &plan);
         let (broker, cancel) = (Arc::new(broker), Arc::new(never()));
@@ -473,7 +613,7 @@ fn an_outage_ends_with_a_cancellation_or_without_the_approval() {
                 true => signal.store(true, Ordering::Relaxed),
                 false => owner.withdraw_subscription(terms.plan).unwrap(),
             })));
-            Outcome::Unsent
+            said()
         });
         let trial = try_next(&mut runner, &broker, &mut provider, &cancel);
         let (end, detail) = match cancelled {
@@ -482,6 +622,9 @@ fn an_outage_ends_with_a_cancellation_or_without_the_approval() {
         };
         assert_eq!(trial.report().end, end);
         assert_eq!(trial.report().detail.as_deref(), Some(detail));
+        // Not only at the deadline.
+        let duration = trial.report().duration_ms;
+        assert!(duration.is_some_and(|ms| ms < 10_000), "{duration:?}");
         assert_eq!(outcomes(&trial), [Unsent]);
         assert_eq!(provider.0.len(), 1);
         check_grade(runner, &fake, &plan, "uncertain");

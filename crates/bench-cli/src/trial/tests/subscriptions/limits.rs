@@ -550,6 +550,92 @@ fn waking_late_adds_nothing_to_the_pause_after_a_broken_reply() {
     });
 }
 
+/// Whoever wakes up after the end of a pause asks once more before it goes on.
+#[test]
+fn a_late_look_still_hears_of_a_later_end() {
+    twice(|| {
+        let mut heard = None;
+        talking(|talk, to, terms| {
+            let now = boot_ms();
+            let limit = TimeLimit {
+                first: now + 10_000,
+                back: Some(600_000),
+            };
+            talk.watch = Watch::new(Reading::now(), limit);
+            let (broker, (sender, told)) = (to.broker, mpsc::channel());
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let before = (now + 1100 - boot_ms()).max(0);
+                    sleep(Duration::from_millis(before as u64));
+                    let longer = Simulated::Refused(Declined::Rate {
+                        retry_at_boot_ms: Some(now + 2600),
+                    });
+                    peer_refused(broker, terms, longer);
+                    sender.send(()).unwrap();
+                });
+                // That is later than its own pause of a second, but it is never
+                // away for so long.
+                ON_PAUSE.set(Some(Box::new(move || {
+                    sleep(Duration::from_millis(600));
+                    ON_PAUSE.set(Some(Box::new(move || told.recv().unwrap())));
+                })));
+                talk.resend(to, None).unwrap();
+            });
+            if talk.watch.absent() {
+                return;
+            }
+            let (over, waited) = (boot_ms() - now, talk.watch.waited_ms());
+            assert!(over >= 2600 && waited >= 2400, "{over} {waited}");
+            heard = Some(());
+        });
+        heard
+    });
+}
+
+/// What nobody knew before the deadline does not earn a repeat either.
+#[test]
+fn a_later_end_after_the_deadline_changes_nothing() {
+    talking(|talk, to, terms| {
+        let now = boot_ms();
+        let longer = Simulated::Refused(Declined::Rate {
+            retry_at_boot_ms: Some(now + 5000),
+        });
+        peer_refused(to.broker, terms, longer);
+        // It has 1500 ms, and its own pause of a second comes back.
+        let limit = TimeLimit {
+            first: now + 1500,
+            back: Some(1000),
+        };
+        // The broker answers between the last two looks.
+        let looks = [0, 0, 0, 800, 900, 1800, 2700].map(|ms| (now + ms, now + ms));
+        talk.watch = Watch::scripted(&looks, limit);
+        let ended = talk.resend(to, None).unwrap_err();
+        assert_eq!(ended, (End::Timeout, "no answer in time".into()));
+        assert_eq!(talk.timing.limit, None);
+    });
+}
+
+/// The broker counts from a slightly later start, so for it there can still be
+/// a moment left.
+#[test]
+fn a_later_end_has_to_leave_time_before_the_last_deadline_of_the_coordinator() {
+    talking(|talk, to, terms| {
+        let now = boot_ms();
+        let longer = Simulated::Refused(Declined::Rate {
+            retry_at_boot_ms: Some(now + 2500),
+        });
+        peer_refused(to.broker, terms, longer);
+        let limit = TimeLimit {
+            first: now + 1500,
+            back: Some(1000),
+        };
+        talk.watch = Watch::scripted(&[(now, now); 100], limit);
+        let (end, _) = talk.resend(to, None).unwrap_err();
+        assert_eq!(end, End::Interrupted);
+        assert_eq!(talk.timing.limit, Some(ProviderLimit::Rate));
+    });
+}
+
 #[test]
 fn a_new_limit_after_a_long_absence_does_not_earn_a_repeat() {
     let plan = fixture::subscription_plan();

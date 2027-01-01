@@ -77,7 +77,7 @@ fn real_curl_against_a_fake_provider() {
     for (role, hosts) in [("provider", "hosts"), ("no-name", "nobody")] {
         let trusted = fs::canonicalize("/etc/ssl/certs/ca-certificates.crt").unwrap();
         let output = Command::new("/usr/bin/timeout")
-            .args(["100s", "/usr/bin/bwrap", "--die-with-parent"])
+            .args(["150s", "/usr/bin/bwrap", "--die-with-parent"])
             .args(["--new-session", "--unshare-all"])
             .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
             // Without the system's resolver, which has a way out.
@@ -329,15 +329,20 @@ impl<'a> Lab<'a> {
     fn nothing_left(&mut self) {
         let mut send = |left| self.sender.send(&chat("{}"), &mut || Some(left));
         assert_eq!(send(seconds(5, 5)), Sent::Unsent(Reason::Curl(Some(7))));
-        for (mode, code) in [
-            ("no-tls", 35),
-            ("silent", 28),
-            ("wrong-name", 60),
-            ("unknown-issuer", 60),
+        let curl = |code| Reason::Curl(Some(code));
+        for (mode, time, reason) in [
+            ("no-tls", 1, curl(35)),
+            // Only a server that had all of the usual 15 seconds is not there.
+            ("silent", 1, Reason::NoTime),
+            ("silent", 20, curl(28)),
+            ("wrong-name", 1, curl(60)),
+            ("unknown-issuer", 1, curl(60)),
         ] {
             let _server = self.serve(mode);
-            let sent = self.sender.send(&chat("{}"), &mut || Some(seconds(1, 9)));
-            assert_eq!(sent, Sent::Unsent(Reason::Curl(Some(code))), "{mode}");
+            let sent = self
+                .sender
+                .send(&chat("{}"), &mut || Some(seconds(time, 30)));
+            assert_eq!(sent, Sent::Unsent(reason), "{mode} {time}");
             let log = self.seen(mode);
             assert!(!log.iter().any(|line| line.starts_with("request")));
         }

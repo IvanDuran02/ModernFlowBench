@@ -59,6 +59,8 @@ thread_local! {
     static ON_LOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     /// Runs once, when the provider has returned and nothing is written down.
     pub(super) static RETURNED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// Runs once, when a reply is sent and the worker may already have read it.
+    static SENT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     /// Runs whenever the journal of the run has a request that the broker does
     /// not know yet.
     pub(super) static RECORDED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
@@ -78,6 +80,12 @@ pub(super) fn looked() {
 
 pub(super) fn returned() {
     if let Some(action) = RETURNED.take() {
+        action();
+    }
+}
+
+pub(super) fn sent() {
+    if let Some(action) = SENT.take() {
         action();
     }
 }
@@ -3097,6 +3105,8 @@ mod activity {
             inside.answer();
         });
         let mut runner = fake.create_for(&plan, &account).unwrap();
+        // The check starts before the coordinator does anything else.
+        SENT.set(Some(Box::new(|| sleep(Duration::from_millis(15)))));
         let trial = run_asking(&mut runner, &account).unwrap();
         assert_eq!(trial.report().end, End::Collected);
         let activity = first(&runner);

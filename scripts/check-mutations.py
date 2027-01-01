@@ -942,8 +942,10 @@ CASES = [
      'a_lone_check_writing_a_file_between_model_calls_keeps_its_result'),
     ("cli", "trial/mod.rs", 'recorder.request(received_at);', '',
      "a_lone_check_writing_a_file_between_model_calls_keeps_its_result"),
-    ("cli", "trial/mod.rs", 'recorder.delivered(boot_ms());', '',
+    ("cli", "trial/mod.rs", 'recorder.delivered(sent_at);', '',
      "a_lone_check_writing_a_file_between_model_calls_keeps_its_result"),
+    ('cli', 'trial/mod.rs', 'recorder.delivered(sent_at);', 'recorder.delivered(boot_ms());',
+     'a_lone_check_writing_a_file_between_model_calls_keeps_its_result'),
     ("cli", "trial/watch.rs", 'if log.pauses.len() > 10_000', 'if false',
      "too_many_pauses_leave_the_timeline_empty_but_keep_the_trial_total"),
     ("cli", "trial/watch.rs", '&& self.pauses.len() <= 10_000', '',
@@ -2214,6 +2216,12 @@ CASES = [
     ("cli", "trial/subscription.rs", "self.breaks.last = outcome == CallOutcome::Broken;", "self.breaks.last = self.breaks.all > 0;",
      "a_model_can_still_be_too_slow_after_a_broken_reply"),
     ('cli', 'trial/subscription.rs',
+     'a terminal provider limit.\n'
+     '            self.check(Some(to))?;',
+     'a terminal provider limit.\n'
+     '            self.valid()?;',
+     'nothing_is_sent_again_after_a_cancellation_or_without_the_approval'),
+    ('cli', 'trial/subscription.rs',
      'self.check(Some(to))?;\n'
      '            if boot_ms() >= until {\n'
      '                break;\n'
@@ -2224,7 +2232,7 @@ CASES = [
      '                break;\n'
      '            }\n'
      '            sleep_until(until);',
-     'nothing_is_sent_again_after_a_cancellation_or_without_the_approval'),
+     'an_outage_ends_with_a_cancellation_or_without_the_approval'),
     ("cli", "trial/subscription.rs", "            // The user may have ended this attempt in the meantime.\n            self.valid()?;\n", "",
      "nothing_is_sent_again_after_a_cancellation_or_without_the_approval"),
     ("core", "suite/run/provider.rs", "                || in_a_row > MAX_RESENDS\n", "",
@@ -2303,8 +2311,8 @@ CASES = [
      "allowance_reset_keeps_the_plan_both_attempts_and_one_grade"),
     ('cli', 'trial/subscription.rs',
      '(self.on_wait.get_mut())(Wait::Pause(until));\n'
-     '            while',
-     'while',
+     '            self.pause(to, until, true)?;',
+     'self.pause(to, until, true)?;',
      'a_short_provider_wait_is_visible_and_charged_once'),
     ('cli', 'trial/subscription.rs', 'recorder.allowance_wait(from, to);', '',
      'a_short_provider_wait_is_visible_and_charged_once'),
@@ -2532,9 +2540,9 @@ CASES = [
      'a_late_coordinator_cannot_extend_a_short_provider_wait'),
     ('cli', 'trial/subscription.rs',
      'a terminal provider limit.\n'
-     '                self.check(Some(to))?;',
+     '            self.check(Some(to))?;',
      'a terminal provider limit.\n'
-     '                if self.check(Some(to)).is_err() { return Err(self.limited(Limit::RetryTooLate(until))); }',
+     '            if self.check(Some(to)).is_err() { return Err(self.limited(Limit::RetryTooLate(until))); }',
      'waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading'),
     ("cli", "trial/mod.rs", "stopped.oom_kills != Some(0) || absent", "stopped.oom_kills != Some(0)",
      "a_new_limit_after_a_long_absence_does_not_earn_a_repeat"),
@@ -5742,7 +5750,7 @@ CASES = [
      'nobody_gets_time_back_after_the_deadline'),
     ('cli', 'trial/watch.rs', '!known && now >= log.deadline()', 'false',
      'nobody_gets_time_back_after_the_deadline'),
-    ('cli', 'trial/watch.rs', 'if log.limit.back.is_some() && !known', 'if !known',
+    ('cli', 'trial/watch.rs', '= log.limit.back.is_some() && !known', '= !known',
      'a_missing_connection_never_makes_an_attempt_of_an_earlier_plan_lose'),
     ('cli', 'trial/watch.rs',
      'until < self.0.lock().unwrap().limit.last()',
@@ -5840,8 +5848,50 @@ CASES = [
      '        }\n',
      '        self.go_on();\n',
      'no_time_runs_out_between_the_tries_of_an_outage'),
-    ('cli', 'trial/watch.rs', '            wait.until = until;\n', '',
+    ('cli', 'trial/watch.rs',
+     '                wait.until = until;\n'
+     '                let most',
+     '                let most',
      'a_wait_that_goes_on_only_gets_another_end'),
+    # A pause that another attempt extends.
+    ('cli', 'trial/watch.rs',
+     '                wait.until = until;\n'
+     '                log.waited_ms',
+     '                log.waited_ms',
+     'a_later_end_counts_if_anybody_hears_of_it_before_the_deadline'),
+    ('cli', 'trial/watch.rs', 'let from = log.counted(&wait, now).max(wait.from);', 'let from = now;',
+     'a_later_end_counts_if_anybody_hears_of_it_before_the_deadline'),
+    ('cli', 'trial/watch.rs', '} else if !late {', '} else {',
+     'a_later_end_counts_if_anybody_hears_of_it_before_the_deadline'),
+    ('cli', 'trial/watch.rs',
+     'log.waited_ms += log.wait_ms(&wait, from, now, paused_ns);',
+     'log.waited_ms += log.wait_ms(&wait, from, now, 0);',
+     'a_later_end_counts_if_anybody_hears_of_it_before_the_deadline'),
+    ('cli', 'trial/subscription.rs', 'self.watch.wait(before, until, false);', '',
+     'all_of_a_pause_that_gets_longer_comes_back'),
+    ('cli', 'trial/subscription.rs', 'until = end;', '',
+     'all_of_a_pause_that_gets_longer_comes_back'),
+    ('cli', 'trial/subscription.rs', 'self.pause(to, until, false)', 'self.rest(to, until)',
+     'a_late_look_still_hears_of_a_later_end'),
+    ('cli', 'trial/subscription.rs',
+     '                (self.on_wait.get_mut())(Wait::Pause(until));\n'
+     '            } else if',
+     '            } else if',
+     'all_of_a_pause_that_gets_longer_comes_back'),
+    ('cli', 'trial/subscription.rs', 'if !self.watch.fits(end) {', 'if false {',
+     'a_later_end_has_to_leave_time_before_the_last_deadline_of_the_coordinator'),
+    ('cli', 'trial/subscription.rs', '_ if !refused => until,', 'Err(_) if !refused => until,',
+     'all_of_a_pause_that_gets_longer_comes_back'),
+    ('cli', 'trial/subscription.rs',
+     '            let before = self.watch.mark();\n',
+     '            let before = self.watch.mark();\n'
+     '            if boot_ms() >= until { break; }\n',
+     'a_late_look_still_hears_of_a_later_end'),
+    ('cli', 'trial/subscription.rs',
+     '                    self.valid()?;\n'
+     '                    return Err(self.limited(Limit::RetryTooLate(end)));',
+     '                    return Err(self.limited(Limit::RetryTooLate(end)));',
+     'a_later_end_after_the_deadline_changes_nothing'),
     ('cli', 'trial/watch.rs', 'log.waited_ms = log.waited_ms.min(most);', '',
      'a_wait_that_goes_on_only_gets_another_end'),
     ('cli', 'trial/watch.rs',
@@ -8457,9 +8507,9 @@ CASES += [
     # Nobody waits for the provider after the worker has finished.
     ('cli', 'trial/subscription.rs',
      'while !self.is_over(Some(to.approval())) {\n'
-     '                // This pause',
+     '            // This pause',
      'loop {\n'
-     '                // This pause',
+     '            // This pause',
      'an_answer_ends_every_wait_before_another_request'),
     ('cli', 'trial/subscription.rs',
      'while !self.is_over(Some(to.approval())) {\n'

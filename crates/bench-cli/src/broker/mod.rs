@@ -348,6 +348,11 @@ impl CallMonitor for () {
 
 /// Share one broker across controllers. The private local directory is
 /// provisioned by the trusted coordinator and never mounted into a job.
+///
+/// Only share it while the provider is a synthetic one. With a real connection
+/// one attempt at a time may use it, until [#257] is solved.
+///
+/// [#257]: https://github.com/IvanDuran02/ModernFlowBench/issues/257
 pub struct Broker(Mutex<State>);
 impl Broker {
     pub fn create(dir: &Path, runner: Id) -> Result<Self> {

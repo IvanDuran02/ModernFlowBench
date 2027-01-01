@@ -40,7 +40,7 @@ Without this rule the arm that asks more often would lose more attempts to the p
 
 | What happens | Does it count? |
 | --- | --- |
-| A pause after a limit | Yes, up to the time at which the provider may be asked again |
+| A pause after a limit | Yes, up to the time at which the provider may be asked again. If another attempt makes it longer, the new end counts once the coordinator hears of it before the deadline |
 | No connection | Yes, without a gap from the start of the first failed try until the start of the try that gets through, also during a pause of another attempt |
 | The time to connect of the try that gets through | No, it is part of every call |
 | A [reply that broke off](#a-reply-that-breaks-off) | Yes, all of the call and the pause after it |

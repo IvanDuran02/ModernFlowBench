@@ -1382,7 +1382,11 @@ impl Talk<'_> {
             if self.program.is_some() {
                 harness::check_reply(self.plan, &text)?;
             }
+            // The worker can go on before this has returned.
+            let sent_at = boot_ms();
             self.send(&output, Some(inference))?;
+            #[cfg(test)]
+            tests::sent();
             // It has finished without reading all of this.
             if self.heard.get_mut().unwrap().over()
                 && let Some(end) = self.over(Some(inference.approval()))
@@ -1391,7 +1395,7 @@ impl Talk<'_> {
             }
             self.pending = None;
             if let Some(recorder) = &mut self.recorder {
-                recorder.delivered(boot_ms());
+                recorder.delivered(sent_at);
             }
         }
         unreachable!("the loop only returns")

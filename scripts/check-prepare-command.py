@@ -284,7 +284,7 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
         other = ["--inventory", pack(crates, rate=nothing, zone=nothing), "--toolchain", toolchain]
         before = snapshot()
         data = call(*other, reason="config")
-        assert data["open"] == ["packages"] and "--packages DIR" in data["message"], data
+        assert data.get("open") == ["packages"] and "--packages DIR" in data["message"], data
         code, screen, _, asked = person(*other, keys=b"y\n")
         assert not asked and code == 2 and b"Packages  rate-1.0.0.crate\n          zone-1.0.0.crate\n" in screen, screen
         (tmp / "link").symlink_to("crates")

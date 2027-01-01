@@ -1,6 +1,6 @@
 //! The private copy of the archives between `prepare` and `freeze`.
 use super::*;
-use crate::workflow::packages::Problem;
+use crate::{prepare::Unusable, workflow::packages::Problem};
 use modernflowbench_core::suite::fixture::archives;
 
 impl Lab {
@@ -26,6 +26,21 @@ fn a_full_disk_while_packages_are_unpacked_is_no_lost_answer() {
     assert!(matches!(Stop::from(Error::Storage), Stop::Work));
     assert!(matches!(Stop::from(Error::Capacity(short)), Stop::Room));
     assert!(matches!(Stop::from(Error::Sandbox), Stop::Lost(_)));
+    // Another version of this program may refuse what `prepare` has unpacked.
+    let (file, why) = ("rate-1.0.0.crate".into(), "is cut off");
+    for (error, start) in [
+        (
+            Error::Archive(Unusable { file, why }),
+            "This version cannot",
+        ),
+        (Error::Limit("packages"), "All registry packages together"),
+    ] {
+        let stop = Stop::from(error);
+        let Stop::Unsupported(text) = stop else {
+            panic!("{stop:?}");
+        };
+        assert!(text.starts_with(start), "{text}");
+    }
 }
 
 #[test]

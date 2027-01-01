@@ -214,6 +214,25 @@ fn a_yes_never_covers_other_archives() {
 }
 
 #[test]
+fn an_archive_that_cannot_be_unpacked_is_named() {
+    let Some(mut case) = library(&archives()) else {
+        return;
+    };
+    case.selection.packages = Some(crates(&case.dir, "crates", &archives()));
+    let file = || unusable(RATE, "is cut off");
+    let allowed = case.review(&case.selection, Some(&mut |_| true)).unwrap();
+    let broken = |_: Proposal, _: &str, _: &Store| {
+        let error = prepare::Error::Archive(file());
+        Err(Stop::Build(error))
+    };
+    let refused = build_with(&case.state, allowed, broken).err();
+    let Some(Stop::Packages(problem)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(problem, Problem::Refused(file()));
+}
+
+#[test]
 fn a_damaged_private_copy_is_gone_or_named() {
     let Some(mut case) = library(&archives()) else {
         return;

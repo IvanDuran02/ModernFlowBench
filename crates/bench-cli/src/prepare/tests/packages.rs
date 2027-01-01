@@ -1,8 +1,8 @@
 use super::*;
 use crate::broker::Id;
 use modernflowbench_core::suite::{MAX_BYTES, MAX_FILE, MAX_FILES};
-use rust::offline::{Place, finish, read};
-use std::io::Write;
+use rust::offline::{Place, receive};
+use std::io::{self, BufReader, Read, Write};
 
 const NAME: &str = "rate-1.0.0.crate";
 const BUDGET: Budget = Budget {
@@ -925,67 +925,121 @@ fn the_space_for_unknown_files_is_the_most_that_they_can_take() {
     assert_eq!(Offline::beside(&approved(&none), &none, agent), agent);
 }
 
+fn refused(package: &str, why: &'static str) -> Option<Error> {
+    let file = format!("{package}.crate");
+    Some(Error::Archive(Unusable { file, why }))
+}
+
+const TOTAL: Option<Error> = Some(Error::Limit("packages"));
+const PATH: &str = "has a file path that cannot be used";
+
+/// What the helper sends for two archives.
+const SENT_EXTRA: &str = "\"extra-1.0.0.crate\"\n[\"run\",true,0]\n";
+const SENT_RATE: &str = "\"rate-1.0.0.crate\"\n[\"src/lib.rs\",false,4]\nrate";
+
+fn sent(text: &str, status: Option<i32>) -> Option<Error> {
+    let known = archives(&["rate-1.0.0", "extra-1.0.0"]);
+    receive(text.as_bytes(), &known, || Ok(status)).err()
+}
+
+#[test]
+fn a_refused_archive_comes_with_its_name_and_a_fixed_reason() {
+    let both = SENT_EXTRA.to_owned() + SENT_RATE;
+    let begun = SENT_EXTRA.len() + SENT_RATE.find('\n').unwrap() + 1;
+    let first = SENT_EXTRA.find('\n').unwrap() + 1;
+    for (status, why) in [
+        (4, "is cut off"),
+        (
+            5,
+            "is damaged or has another format than the archives of cargo package",
+        ),
+        (6, "has something after its end"),
+        (7, "has an entry for a folder, a link or a device"),
+        (8, PATH),
+        (9, "has a file with unusual permissions"),
+        (10, "has a file with more than 16 MiB"),
+    ] {
+        // After the last file, in the middle of it, before it, and the same in
+        // the other archive.
+        for (end, package) in [
+            (both.len(), "rate-1.0.0"),
+            (both.len() - 1, "rate-1.0.0"),
+            (begun, "rate-1.0.0"),
+            (SENT_EXTRA.len(), "extra-1.0.0"),
+            (first, "extra-1.0.0"),
+        ] {
+            let found = sent(&both[..end], Some(status));
+            assert_eq!(found, refused(package, why), "{end}");
+        }
+    }
+    assert_eq!(sent(&both, Some(3)), TOTAL);
+    // Any other end says nothing about an archive.
+    for status in [None, Some(i32::MIN), Some(-1), Some(1), Some(2), Some(11)] {
+        assert_eq!(sent(&both, status), Some(Error::Sandbox));
+    }
+    for status in 3..11 {
+        assert_eq!(sent("", Some(status)), Some(Error::Sandbox));
+        assert_eq!(sent(SENT_RATE, Some(status)), Some(Error::Sandbox));
+        // An unknown archive, one that has come before, and lines that say
+        // nothing. The reason could belong to any archive then.
+        for line in [
+            "\"other-1.0.0.crate\"",
+            "\"rate-1.0.0\"",
+            "\"extra-1.0.0.crate\"",
+            r#"["src/lib.rs",false,-1]"#,
+            r#"["src/lib.rs",false]"#,
+            r#"["rate-1.0.0","src/lib.rs",false,0]"#,
+            r#"["\udc80",false,0]"#,
+            "text",
+            "",
+        ] {
+            let found = sent(&format!("{SENT_EXTRA}{line}\n{SENT_RATE}"), Some(status));
+            assert_eq!(found, Some(Error::Sandbox), "{line}");
+        }
+    }
+}
+
 #[test]
 fn the_host_checks_everything_that_the_helper_sends() {
     let known = archives(&["rate-1.0.0", "extra-1.0.0"]);
-    let refused = Some(Error::Unsupported(
-        "Cargo archive layout or expansion limit",
-    ));
-    let get = |text: &str, limit| read(text.as_bytes(), &known, limit);
-    let one = r#"["rate-1.0.0","src/lib.rs",false,4]"#.to_owned() + "\nrate";
-    let two = one.clone() + "[\"extra-1.0.0\",\"run\",true,0]\n";
-    let files = get(&two, 4).unwrap();
-    assert_eq!(
-        files,
-        [
-            (
-                "rate-1.0.0/src/lib.rs".to_owned(),
-                File::new(false, b"rate")
-            ),
-            ("extra-1.0.0/run".to_owned(), File::new(true, b"")),
-        ]
-        .into()
-    );
-    assert_eq!(get("", 0), Ok(Default::default()));
-    // A file twice, and one byte too much alone and in total.
-    assert_eq!(get(&(one.clone() + &one), 8).err(), refused);
-    assert_eq!(get(&one, 3).err(), refused);
-    let more = one.clone() + "[\"extra-1.0.0\",\"run\",true,4]\nmore";
-    assert_eq!(get(&more, 8).unwrap().len(), 2);
-    assert_eq!(get(&more, 7).err(), refused);
-    for header in [
-        r#"["other-1.0.0","src/lib.rs",false,0]"#,
-        r#"["rate-1.0.0","src/lib.rs",false,-1]"#,
-        r#"["rate-1.0.0","src/lib.rs",false]"#,
-        r#"["rate-1.0.0","\udc80",false,0]"#,
-        "text",
-        "",
-        &format!(r#"["rate-1.0.0","{}",false,0]"#, "a".repeat(16 << 10)),
-        &format!(r#"["rate-1.0.0","big",false,{}]"#, MAX_FILE + 1),
-    ] {
-        let result = get(&format!("{header}\n"), MAX_BYTES).err();
-        assert_eq!(result, refused, "{header:.60}");
+    let both = SENT_EXTRA.to_owned() + SENT_RATE;
+    let files = [
+        ("extra-1.0.0/run".to_owned(), File::new(true, b"")),
+        (
+            "rate-1.0.0/src/lib.rs".to_owned(),
+            File::new(false, b"rate"),
+        ),
+    ];
+    let found = receive(both.as_bytes(), &known, || Ok(Some(0)));
+    assert_eq!(found, Ok(files.into()));
+    // The helper stopped before the last archive or in the middle of a file,
+    // for example without any memory left.
+    let begun = SENT_EXTRA.len() + SENT_RATE.find('\n').unwrap() + 1;
+    for end in (0..both.len()).filter(|end| *end != begun) {
+        let found = sent(&both[..end], Some(0));
+        assert_eq!(found, Some(Error::Sandbox), "{end}");
     }
-    // Even complete files need the right exit status.
-    let whole = |status| finish(get(&two, 4), status).err();
-    assert_eq!(whole(Some(0)), None);
-    assert_eq!(whole(Some(3)), refused);
-    assert_eq!(whole(Some(1)), Some(Error::Sandbox));
-    assert_eq!(whole(None), Some(Error::Sandbox));
-    let cut = |status| finish(Err(Error::Sandbox), status).err();
-    assert_eq!(cut(Some(3)), refused);
-    assert_eq!(cut(Some(0)), Some(Error::Sandbox));
-    assert_eq!(finish(get(&two, 3), None).err(), refused);
-    // The helper stopped in the middle, for example without any memory left.
-    for end in [1, 20, one.len() - 5, one.len() - 1] {
-        assert_eq!(get(&one[..end], 4).err(), Some(Error::Sandbox), "{end}");
+    let row = "[\"src/lib.rs\",false,4]\nrate";
+    assert_eq!(sent(&format!("{row}{both}"), Some(0)), Some(Error::Sandbox));
+    // The host stops here, so the status of the helper means nothing.
+    let long = format!("[\"{}\",false,0]\n", "a".repeat(16 << 10));
+    let big = format!("[\"big\",false,{}]\n", MAX_FILE + 1);
+    for (row, why) in [
+        (row, "has two files with the same path"),
+        (&long, PATH),
+        (&big, "has a file with more than 16 MiB"),
+    ] {
+        for status in [None, Some(0), Some(1), Some(4)] {
+            let found = sent(&format!("{both}{row}"), status);
+            assert_eq!(found, refused("rate-1.0.0", why));
+        }
     }
     let rows = |count| -> String {
-        let row = |n| format!("[\"rate-1.0.0\",\"{n}\",false,0]\n");
-        (0..count).map(row).collect()
+        let more = (2..count).map(|n| format!("[\"{n}\",false,0]\n"));
+        both.clone() + &more.collect::<String>()
     };
-    assert_eq!(get(&rows(MAX_FILES), 0).unwrap().len(), MAX_FILES);
-    assert_eq!(get(&rows(MAX_FILES + 1), 0).err(), refused);
+    assert_eq!(sent(&rows(MAX_FILES), Some(0)), None);
+    assert_eq!(sent(&rows(MAX_FILES + 1), Some(0)), TOTAL);
 
     // Together with the settings they have to be a valid tree.
     let dir = Scratch::new();
@@ -1006,17 +1060,40 @@ fn the_host_checks_everything_that_the_helper_sends() {
         "rate-1.0.0/../../escape",
         "rate-1.0.0//etc/passwd",
         "rate-1.0.0/",
-        "rate-1.0.0",
-        "other-1.0.0/src/lib.rs",
         "rate-1.0.0/.cargo-checksum.json",
         "rate-1.0.0/.cargo-ok",
         "rate-1.0.0/.cargo-ok/a",
         "rate-1.0.0/.git/config",
+        // A file cannot also be a folder.
+        "rate-1.0.0/a/b",
     ] {
-        assert_eq!(arrange(&["rate-1.0.0/a", path]), refused, "{path}");
+        let found = arrange(&["extra-1.0.0/a", "rate-1.0.0/a", path]);
+        assert_eq!(found, refused("rate-1.0.0", PATH), "{path}");
     }
-    // A file cannot also be a folder.
-    assert_eq!(arrange(&["rate-1.0.0/a", "rate-1.0.0/a/b"]), refused);
+    for path in ["rate-1.0.0", "other-1.0.0/src/lib.rs"] {
+        let found = arrange(&["rate-1.0.0/a", path]);
+        assert_eq!(found, Some(Error::Sandbox), "{path}");
+    }
+    let many: Vec<_> = (0..MAX_FILES).map(|n| format!("rate-1.0.0/{n}")).collect();
+    let many: Vec<_> = many.iter().map(String::as_str).collect();
+    assert_eq!(arrange(&many), TOTAL);
+}
+
+/// The controller keeps all files in memory until they are complete. Nobody may
+/// send more than it has asked for.
+#[test]
+fn the_host_keeps_no_more_than_a_project_can_have() {
+    let known = archives(&["rate-1.0.0"]);
+    let mut helper: Box<dyn Read> = Box::new(&b"\"rate-1.0.0.crate\"\n"[..]);
+    for n in 0..MAX_BYTES / MAX_FILE {
+        let line = format!("[\"{n}\",false,{MAX_FILE}]\n").into_bytes();
+        let file = io::repeat(0).take(MAX_FILE as u64);
+        helper = Box::new(helper.chain(io::Cursor::new(line)).chain(file));
+    }
+    let mut rest = &b"[\"more\",false,1]\n!"[..];
+    let helper = BufReader::new(helper.chain(&mut rest));
+    assert_eq!(receive(helper, &known, || Ok(None)).err(), TOTAL);
+    assert!(rest.is_empty(), "the files before are allowed");
 }
 
 #[test]
@@ -1034,27 +1111,35 @@ fn archives_are_unpacked_in_the_sandbox() {
             fs::read_to_string(root.join("rate-1.0.0/src/lib.rs")).unwrap()
         })
     };
-    let refused = Error::Unsupported("Cargo archive layout or expansion limit");
     let good = archive(&RATE);
     assert_eq!(unpack(&good), Ok("pub const FACTOR: usize = 7;".into()));
     let with = |path, text| {
         let [toml, code] = RATE;
         archive(&[toml, code, (path, text)])
     };
-    for data in [
-        with("rate-1.0.0/link", None),
-        with("rate-1.0.0/src/lib.rs", Some("twice")),
-        with("rate-1.0.0/../../escape", Some("")),
-        with("/etc/escape", Some("")),
-        with("other-1.0.0/src/lib.rs", Some("")),
-        b"not an archive".to_vec(),
+    for (data, why) in [
+        (
+            with("rate-1.0.0/link", None),
+            "has an entry for a folder, a link or a device",
+        ),
+        (
+            with("rate-1.0.0/src/lib.rs", Some("twice")),
+            "has two files with the same path",
+        ),
+        (with("rate-1.0.0/../../escape", Some("")), PATH),
+        (with("/etc/escape", Some("")), PATH),
+        (with("other-1.0.0/src/lib.rs", Some("")), PATH),
+        (
+            b"not an archive".to_vec(),
+            "is damaged or has another format than the archives of cargo package",
+        ),
         // Cut in the middle and right before the end.
-        good[..good.len() / 2].to_vec(),
-        good[..good.len() - 9].to_vec(),
+        (good[..good.len() / 2].to_vec(), "is cut off"),
+        (good[..good.len() - 9].to_vec(), "is cut off"),
         // Cargo would only read the first part.
-        good.repeat(2),
+        (good.repeat(2), "has something after its end"),
     ] {
-        assert_eq!(unpack(&data).err().as_ref(), Some(&refused));
+        assert_eq!(unpack(&data).err(), refused("rate-1.0.0", why));
     }
     store.tidy().unwrap();
     assert_eq!(copies(&dir), 0);

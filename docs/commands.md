@@ -201,9 +201,11 @@ also lists every file in `DIR` that is missing or unusable.
   and 96 MiB of memory. For the agents it is the disk with `/var/tmp`.
 
 Packages from Git or another registry are not supported. All archives together
-can have 96 MiB, one alone 16 MiB. `bench` accepts only archives in
-[the form that Cargo writes](prepare.md#which-archives-are-accepted). Their names
-appear only in your own terminal and in private state.
+can have 96 MiB, one alone 16 MiB. Unpacked they can have 96 MiB and 20,000
+files. `bench` accepts only archives in
+[the form that Cargo writes](prepare.md#which-archives-are-accepted). In your
+terminal it names one that it refuses and says why. Names of packages appear only
+there and in private state.
 
 ## Save cases for a prepared project
 

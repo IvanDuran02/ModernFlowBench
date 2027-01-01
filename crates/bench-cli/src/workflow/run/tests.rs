@@ -1,6 +1,8 @@
 mod again;
+mod copies;
 mod lost;
 mod other;
+mod pause;
 mod power;
 mod report;
 
@@ -959,8 +961,11 @@ fn two_first_runs_share_one_ledger() {
     assert!(visit.model.connected == 0 && missing(&bench.dir()));
     assert!(missing(&place.with_file_name("new_broker")));
 
+    // Nothing of that yes is left, because it did not lead to a run.
     held.take();
-    let shown = bench.go(How::First, &mut Visit::alone()).unwrap();
+    let stop = bench.go(How::First, &mut Visit::alone()).err();
+    assert!(matches!(stop, Some(Stop::Unattended)), "{stop:?}");
+    let shown = bench.go(How::First, &mut Visit::saying(true)).unwrap();
     assert_eq!(shown.code, Some(0));
 }
 
@@ -1240,7 +1245,7 @@ Also seen  Names of this computer. An agent can read and send them:
 Runs       6, each for up to 15 min and 40 calls to the model
            and up to 6 more if a limit of the provider ends one
 Repeats    If a reply breaks off, the same request is sent again, at most twice in
-           a row and 10 times in each run. Both the broken call and the new one can
+           a row and 9 times in each run. Both the broken call and the new one can
            use up allowance or cost extra.
 Grades     If other programs on this computer get in the way, a result is graded again
            after the last run. No result is graded more than 3 times, for any arm.

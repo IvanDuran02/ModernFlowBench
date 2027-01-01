@@ -62,6 +62,7 @@ fn a_run_that_cannot_get_its_packages_says_what_is_missing() {
     let grants = bench.desk.lab.grants();
     for (error, halt, text, passes) in short() {
         bench.missing.replace(Some(Tools(error)));
+        // Each of them needs its own yes, because none of them makes a run.
         let mut visit = Visit::saying(true);
         let stop = bench.go(How::First, &mut visit).err().unwrap();
         assert!(
@@ -78,7 +79,7 @@ fn a_run_that_cannot_get_its_packages_says_what_is_missing() {
         assert_eq!((code, reason), expected, "{said}");
         assert!(missing(&bench.dir()) && visit.model.connected == 0);
     }
-    assert_eq!(bench.desk.lab.grants(), grants + 1);
+    assert_eq!(bench.desk.lab.grants(), grants + short().len());
 
     let Some(bench) = Bench::new() else { return };
     let mut visit = Visit::saying(true);

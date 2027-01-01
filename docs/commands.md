@@ -585,9 +585,12 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
    and pass on: disks and folders, labels of disks, the kernel and the NIS
    domain.
 2. After a yes it reads all of this again. If anything differs, nothing starts.
-   The yes is kept for this plan and this text. A new name of a disk or another
-   part asks again, and without a terminal the command then stops. These names
-   are compared before each launch as well.
+   The yes is kept for this run and this text, so `resume` does not ask again. A
+   new name of a disk or another part does ask again, and without a terminal the
+   command then stops. These names are compared before each launch as well.
+   **`run` asks whenever it has to make the run**, also if you have already
+   allowed this plan. Otherwise an old yes could send all calls a second time
+   after the run was moved away or deleted. The screen then says this first.
 3. A finished run of an earlier command that has no grade yet gets it now. This
    needs the same checks as step 5, but no key. If every place was used and no
    second attempt is due, no key is needed at all.
@@ -622,7 +625,9 @@ somebody could stop because of a result. A place counts as graded after its
 first grade, also if it gets another one later. Before they ask for a key, and
 before each launch and each grade, they wait until enough memory, processes and
 disk space are free. With registry packages this includes the disk with
-`/var/tmp`. After such a wait they look at all of it again.
+`/var/tmp`. After such a wait they look at all of it again. If the provider
+still asks to wait when the next agent could start, this wait comes before the
+looks at the free space and at the age of the checks in step 5.
 
 **Ctrl+C** ends the agent and stops the command. The place of that agent counts
 as used and gets no verdict, because only the edits of an agent that has
@@ -636,10 +641,10 @@ go on. It never repeats one.
 **Only one run at a time** uses a provider. The [record of all calls](broker.md)
 in `$XDG_STATE_HOME/modernflowbench/broker` keeps a lock for it. If this record
 is missing or damaged, no run goes on and no other one starts, because nobody
-could tell which calls were made for the same account. Restore it from a copy.
-Without one, a new record starts only after you have moved both `broker` and
-`runs` away. That gives up all open runs, and the new record does not know what
-was used before.
+could tell which calls were made for the same account.
+[Restore it from a copy](#copies-of-private-state). Without one, a new record
+starts only after you have moved both `broker` and `runs` away. That gives up all
+open runs, and the new record does not know what was used before.
 
 If the allowance is used up, the command stops with what the provider said.
 `resume` goes on once the connection reports that calls are possible again. An
@@ -710,6 +715,35 @@ command holds them for too long, only the places of the plan are known, and
 and `inspect_report` for a closed one, after an answer of another model or after
 a call paid outside the subscription. Progress goes to the error output.
 
+### Copies of private state
+
+**Copy `broker` and `runs` together, while no command runs, and again after the
+last command.** Both keep the attempts of each plan. Before a question, a key or
+a look at the usage page, `run` and `resume` compare them:
+
+| What they find | What it means |
+| --- | --- |
+| The record has a call of an attempt that the run does not know. | The folder of the run is an older copy, or it is gone. Going on would send calls again. |
+| The run has started an attempt that the record does not know. | The record is an older copy and misses calls. |
+
+Then the command ends with `invalid_artifact`, says which of the two is too old,
+and asks, sends, grades and changes nothing. Restore that one from a newer copy.
+Without one, only a new plan goes on. It starts from nothing and has limits of
+its own. `bench report` still shows a run that is there. Other plans in the same
+record do not matter, and neither does a command that ended early or a
+[loss of power](trials.md#power-lab).
+
+**Some older copies look right, and nobody can tell:**
+
+- `broker` and `runs` come back from the same older copy. Then `resume` sends
+  the calls after that copy again. It asks no question as long as the yes to this
+  plan is there, and that one is older than the first call.
+- A copy made while an agent was at work can miss its later calls. Its place
+  counts as used in both, so none of them is sent again.
+- Other things that only the record knows, such as an approval that somebody took
+  back or a limit of the provider, can be missing in an older copy of it in which
+  no attempt is missing.
+
 ### Reproduce a run
 
 ```sh
@@ -755,7 +789,8 @@ below after `>`.
 
 Later the same operation with the same digest needs no question. Without a
 terminal, with `--ci`, `--format json` or `CI=true`, only a stored grant
-counts.
+counts. The one exception is a `bench run` that has to make its run: it
+[always asks](#run-the-comparison), and its grant only serves `bench resume`.
 
 A grant is a file `grant_<32 lowercase hex digits>.json` in private state. It
 uses the lock, permissions, size limit, checksum and publication steps of the

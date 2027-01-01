@@ -12,6 +12,7 @@ and for one that goes on after somebody has killed the first command."""
 import collections
 import concurrent.futures
 import filecmp
+import hashlib
 import json
 import multiprocessing
 import os
@@ -154,8 +155,10 @@ def look(state):
     run = next((path for path in state.glob("runs/run_*")), state / "none")
     return {
         "ledger": rows(state / "broker/runner.sqlite3", "SELECT operation, lease_id FROM dispatch"),
+        "places": rows(state / "broker/runner.sqlite3", "SELECT attempt, id IN (SELECT lease_id FROM dispatch) FROM lease"),
         "open calls": rows(state / "broker/runner.sqlite3", "SELECT operation FROM unresolved"),
         "journal": rows(run / "run.sqlite3", "SELECT id FROM operation"),
+        "launches": rows(run / "run.sqlite3", "SELECT attempt FROM launch"),
         "grades": rows(run / "grades.sqlite3", "SELECT * FROM grade"),
     }
 
@@ -165,6 +168,20 @@ def lost(found, sent, graded):
     for name, least in ("ledger", sent), ("journal", sent), ("grades", graded):
         if isinstance(found[name], str) or len(found[name] or ()) < least:
             yield name
+
+
+def apart(found):
+    """Whether `bench resume` would take the ledger or the run for an older
+    copy. A loss of power is no reason for that."""
+    places, launches = (found[name] or () for name in ("places", "launches"))
+    if isinstance(places, str) or isinstance(launches, str):
+        return
+    known = {json.dumps(["trial", attempt], separators=(",", ":")) for attempt, in launches}
+    known = {hashlib.sha256(name.encode()).hexdigest() for name in known}
+    if known - {attempt for attempt, _ in places}:
+        yield "the ledger looks older than the run"
+    if {attempt for attempt, called in places if called} - known:
+        yield "the run looks older than the ledger"
 
 
 def looks(task):
@@ -178,7 +195,8 @@ def looks(task):
             continue
         for name, keep in choices(at):
             now.build(place, keep)
-            missing = list(lost(look(place), sent, graded))
+            found = look(place)
+            missing = list(lost(found, sent, graded)) + ([] if without else list(apart(found)))
             shutil.rmtree(place)
             count += 1
             bad.update(missing)
@@ -207,6 +225,8 @@ def boot(task):
         total += (copy / "work/seen").read_text().split().count("chat")
         ran = json.loads((copy / "work/said").read_text().splitlines()[-1])["ran"]
         said.append(f"{step}: {ran}")
+        if str(ran.get("stop")).startswith("Old"):
+            break
         if ran.get("code") is not None:
             break
     after = look(state)

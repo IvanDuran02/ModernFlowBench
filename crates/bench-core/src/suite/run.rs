@@ -942,6 +942,9 @@ impl Trial {
     /// arrive, whatever the reason was. A limit is not among them, because the
     /// provider has said so, and neither is a model that was provably too slow.
     /// If the last call never left, the connection was still missing at the end.
+    /// Nearly always: the record looks the same if an earlier call waited, for
+    /// whatever reason, and the time ran out right before the last one would
+    /// have left. That only stops a run that can go on.
     #[must_use]
     pub fn cut_off(&self) -> bool {
         let Some(provider) = self.provider() else {

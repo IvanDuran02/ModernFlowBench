@@ -24,10 +24,11 @@ use crate::{
     stages,
     supervisor::{Error as Short, Limits, Pool},
     trial::{
-        self, Runner, Visible,
+        self, Receipt, Runner, Visible,
         grading::{Barred, Grades, Progress},
         harness::Installed,
     },
+    verifier::load,
 };
 use modernflowbench_core::{
     inventory::digest,
@@ -53,6 +54,8 @@ const SEEN: &str = "provider.log";
 const OLD_MS: i64 = 60 * 60 * 1000;
 /// Launches in a row that did not get to the task.
 const TRIES: usize = 3;
+/// How long the repeated grades of one round wait for other programs.
+const PATIENCE_MS: i64 = 10 * 60 * 1000;
 
 /// Whoever answers the requests of an agent, and what a run needs around that.
 /// The coordinator alone talks to it.
@@ -175,6 +178,12 @@ pub enum Event {
     Graded(usize),
     /// Too little of this is free.
     Room(Pool),
+    /// Some places get another grade, because other programs got in the way.
+    /// Nobody learns which ones, or how many.
+    Repeats,
+    /// Other programs keep the processors busy. The wait ends after this many
+    /// seconds at the latest.
+    Crowded(u64),
     /// The provider asks to wait until this time of the boot clock.
     Pause(i64),
     /// A call was paid by something other than the subscription.
@@ -312,6 +321,10 @@ trait Machine {
     fn free(&self, folder: &Path) -> Result<Limits, suite::Stop> {
         check::free(folder)
     }
+    /// Whether other programs keep the processors busy.
+    fn crowded(&self) -> Option<bool> {
+        load::crowded()
+    }
     /// Milliseconds since the start of this computer.
     fn now(&self) -> i64 {
         boot_ms()
@@ -418,9 +431,18 @@ impl Job {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often a test looks at a journal that another command holds.
+    static HASTE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// Two commands of this user can need the same journal for a moment.
 fn turns<T>(mut open: impl FnMut() -> trial::Result<T>) -> trial::Result<T> {
-    for _ in 0..1500 {
+    let patience = 1500;
+    #[cfg(test)]
+    let patience = HASTE.get().unwrap_or(patience);
+    for _ in 0..patience {
         match open() {
             Err(trial::Error::Busy) => sleep(Duration::from_millis(20)),
             other => return other,
@@ -519,24 +541,29 @@ fn over(plan: &Locked, barred: &Barred) -> Option<Halt> {
 fn status(run_id: String, dir: &Path, plan: &Locked) -> (Shown, Option<Halt>) {
     let read = || {
         let Some(grades) = Grades::open_existing(dir, plan)? else {
-            return Ok(Default::default());
+            // This journal is older than the first launch.
+            return match Grades::begun(dir, plan)? {
+                true => Err(trial::Error::Storage),
+                false => Ok(Default::default()),
+            };
         };
         let progress = grades.progress()?;
+        let left = progress.graded < progress.launched || !grades.disturbed()?.is_empty();
         Ok(match grades.sealed()? {
             true => {
                 let code = crate::report::finished(&grades)?;
-                (progress, Some(code), None)
+                (progress, Some(code), None, left)
             }
-            false => (progress, None, over(plan, &grades.barred()?)),
+            false => (progress, None, over(plan, &grades.barred()?), left),
         })
     };
     let places = plan.schedule().len();
     let mut over = None;
     let (progress, code, halt) = match turns(read) {
-        Ok((progress, code, found)) => {
+        Ok((progress, code, found, left)) => {
             over = found;
             // Until then `resume` still has something to do.
-            let done = progress.graded == progress.launched && progress.launched < places;
+            let done = !left && progress.launched < places;
             let halt = over.clone().filter(|_| done).unwrap_or(Halt::Open);
             (Some(progress), code, code.is_none().then_some(halt))
         }
@@ -721,7 +748,10 @@ impl<'a> Course<'a> {
         if left && self.stop().is_none() {
             // A grade needs no key, and the sign-in can fail for good.
             if pending {
-                self.judged(Self::grade)?;
+                self.judged(|course, judge| {
+                    while course.grade(judge, None)? {}
+                    Ok(())
+                })?;
             }
             self.sign_in(terms)?;
         }
@@ -796,14 +826,79 @@ impl<'a> Course<'a> {
 
     /// Grade, launch, and so on, until every place has a grade.
     fn go(&mut self, judge: &mut dyn Judge) -> Result<(), Halt> {
-        loop {
-            self.grade(judge)?;
-            if !self.launch()? {
-                break;
+        let end = loop {
+            while self.grade(judge, None)? {}
+            match self.launch() {
+                Ok(true) => (),
+                Ok(false) => break None,
+                // No command launches anything more for this plan.
+                Err(halt) if over(&self.job.plan, &self.barred).as_ref() == Some(&halt) => {
+                    break Some(halt);
+                }
+                Err(halt) => return Err(halt),
             }
+        };
+        self.repeat(judge)?;
+        if let Some(halt) = end {
+            return Err(halt);
         }
         turns(|| Grades::open(self.dir, &self.job.plan))?.close(None)?;
         Ok(())
+    }
+
+    /// Grade once more where other programs got in the way. Only the reason and
+    /// the number of grades decide, never what a grade says. And nobody can
+    /// stop a launch because of it, since there is none left.
+    fn repeat(&mut self, judge: &mut dyn Judge) -> Result<(), Halt> {
+        let mut told = false;
+        loop {
+            let grades = turns(|| Grades::open(self.dir, &self.job.plan))?;
+            let rows = grades.disturbed()?;
+            drop(grades);
+            let Some(round) = rows.iter().map(|row| row.1).min() else {
+                return Ok(());
+            };
+            if !told {
+                (self.tell)(Event::Repeats);
+                told = true;
+            }
+            // The same look at the controls would make it the same grade.
+            self.controls = None;
+            let mut left_ms = PATIENCE_MS;
+            for (receipt, _) in rows.iter().filter(|row| row.1 == round) {
+                self.room(self.state, self.job.grade())?;
+                left_ms = self.quiet(left_ms)?;
+                self.grade(judge, Some(receipt))?;
+            }
+        }
+    }
+
+    /// Wait until other programs leave the processors alone, but no longer than
+    /// this. An answer in time counts on a busy computer as well.
+    fn quiet(&mut self, left_ms: i64) -> Result<i64, Halt> {
+        let began = self.machine.now();
+        let mut told = left_ms < PATIENCE_MS;
+        loop {
+            self.calm()?;
+            let waited = self.machine.now() - began;
+            if waited >= left_ms {
+                break;
+            }
+            let crowded = self.machine.crowded();
+            self.calm()?;
+            if !crowded.ok_or(Halt::Unmeasured)? {
+                break;
+            }
+            if !told {
+                let left = left_ms - waited;
+                (self.tell)(Event::Crowded((left as u64).div_ceil(1000)));
+                told = true;
+            }
+            self.machine.wait();
+        }
+        let waited = self.machine.now() - began;
+        self.idle_ms += waited;
+        Ok(left_ms - waited)
     }
 
     /// Wait until this much is free, with the disk of this folder. A place is
@@ -829,47 +924,52 @@ impl<'a> Course<'a> {
         Ok(())
     }
 
-    /// Grade everything that is finished. The full recheck comes before the
-    /// first launch and after a long wait. In between, the tools are compared
-    /// right before each grade, because a grade is final.
-    fn grade(&mut self, judge: &mut dyn Judge) -> Result<(), Halt> {
-        loop {
-            self.room(self.state, self.job.grade())?;
-            if self.idle_ms >= OLD_MS {
-                self.controls = None;
+    /// Grade the next place that has ended, or this one again. `false` if there
+    /// is none. The full recheck comes before the first launch and after a long
+    /// wait. In between, the tools are compared right before and after each
+    /// grade.
+    fn grade(&mut self, judge: &mut dyn Judge, again: Option<&Receipt>) -> Result<bool, Halt> {
+        self.room(self.state, self.job.grade())?;
+        if self.idle_ms >= OLD_MS {
+            self.controls = None;
+        }
+        let grades = turns(|| Grades::open(self.dir, &self.job.plan))?;
+        let pending = match again {
+            Some(_) => None,
+            None => grades.pending()?,
+        };
+        let mut checked = match self.controls.take() {
+            Some(controls) => {
+                let checked = grades.again(controls, judge);
+                checked.map_err(|error| self.tool(error))?
             }
-            let grades = turns(|| Grades::open(self.dir, &self.job.plan))?;
-            let receipt = grades.pending()?;
-            let mut checked = match self.controls.take() {
-                Some(controls) => {
-                    let checked = grades.again(controls, judge);
-                    checked.map_err(|error| self.tool(error))?
-                }
-                None => {
-                    (self.tell)(Event::Controls);
-                    let began = self.machine.now();
-                    judge.strictly(true);
-                    let stamp = stamp(fresh()?);
-                    let controls = grades.check(stamp, &mut *judge).map(|c| c.release());
-                    judge.strictly(false);
-                    let controls = controls.map_err(|error| self.tool(error))?;
-                    self.idle_ms = 0;
-                    (self.tell)(Event::Checked(
-                        ((self.machine.now() - began) as u64).div_ceil(1000),
-                    ));
-                    let checked = grades.again(controls, judge);
-                    checked.map_err(|error| self.tool(error))?
-                }
-            };
-            if let Some(receipt) = &receipt {
-                checked.grade(receipt)?;
+            None => {
+                (self.tell)(Event::Controls);
+                let began = self.machine.now();
+                judge.strictly(true);
+                let stamp = stamp(fresh()?);
+                let controls = grades.check(stamp, &mut *judge).map(|c| c.release());
+                judge.strictly(false);
+                let controls = controls.map_err(|error| self.tool(error))?;
+                self.idle_ms = 0;
+                (self.tell)(Event::Checked(
+                    ((self.machine.now() - began) as u64).div_ceil(1000),
+                ));
+                let checked = grades.again(controls, judge);
+                checked.map_err(|error| self.tool(error))?
             }
-            self.controls = Some(checked.release());
-            if receipt.is_none() {
-                return Ok(());
-            }
+        };
+        let graded = match (again, &pending) {
+            (Some(receipt), _) => checked.repeat(receipt).map(drop),
+            (None, Some(receipt)) => checked.grade(receipt).map(drop),
+            (None, None) => Ok(()),
+        };
+        graded.map_err(|error| self.tool(error))?;
+        self.controls = Some(checked.release());
+        if pending.is_some() {
             (self.tell)(Event::Graded(grades.progress()?.graded));
         }
+        Ok(pending.is_some())
     }
 
     /// Say which tool changed. The verifier itself only knows that one did.

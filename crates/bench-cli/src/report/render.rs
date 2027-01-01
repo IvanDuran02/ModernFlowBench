@@ -1,5 +1,5 @@
 use super::{
-    Arm, Attempt, Place, Report, Time,
+    Arm, Attempt, Disturbed, Grading, Place, Report, Time,
     subscription::{Agent, Answers, Provider, Tokens, Usage},
     tasks_of,
 };
@@ -415,12 +415,36 @@ fn common_unknowns(schedule: &[&Place]) -> Missing {
     common
 }
 
+impl Grading {
+    fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.grades > 1 {
+            lines.push(format!("Graded {} times, because other programs on the computer got in the way. The last grade counts.", self.grades));
+        }
+        if let Some(what) = self.disturbed_by {
+            let what = match what {
+                "memory" => "used up the memory",
+                _ => "kept the processors busy",
+            };
+            lines.push(format!(
+                "Other programs {what} during the last grade, so there is no verdict."
+            ));
+        }
+        lines
+    }
+}
+
 impl Place {
     fn verdict(&self) -> String {
         if self.attempts.is_empty() {
             return self.status.replace('_', " ");
         }
-        format!("{} ({})", self.status, self.reason.replace('_', " "))
+        let open = match self.provisional {
+            Some(true) => ", not final",
+            _ => "",
+        };
+        let reason = self.reason.replace('_', " ");
+        format!("{} ({reason}{open})", self.status)
     }
 
     fn detail(&self, common: &Missing) -> Vec<String> {
@@ -448,6 +472,7 @@ impl Place {
                     .join(", ");
                 lines.push(format!("Grader checks   {checks}"));
             }
+            lines.extend(attempt.grading.iter().flat_map(Grading::lines));
             let missing = attempt.measurements(Some(&mut lines));
             lines.extend(missing.difference(common).cloned());
         }
@@ -546,6 +571,7 @@ impl Report {
                 count(other, "place")
             ));
         }
+        lines.extend(self.disturbed());
         for (arm, usage) in used {
             lines.extend(usage.iter().flat_map(|usage| usage.lines(arm)));
         }
@@ -553,6 +579,31 @@ impl Report {
             let messages = common.iter().cloned().collect::<Vec<_>>().join(", ");
             lines.push(format!("For all attempts, {messages}."));
         }
+        lines
+    }
+
+    /// How far other programs got in the way of each arm, if they did at all.
+    fn disturbed(&self) -> Vec<String> {
+        let arms = self.arms.iter().map(|arm| &arm.name);
+        let arms = arms.chain(self.others.first().map(|place| &place.arm));
+        let all = || self.places.iter().chain(&self.others);
+        let rows = arms.filter_map(|arm| {
+            let found = Disturbed::new(all().filter(|place| place.arm == *arm))?;
+            Some((arm, found.graded_again, found.without_verdict))
+        });
+        let rows: Vec<_> = rows.collect();
+        if rows.iter().all(|row| row.1 + row.2 == 0) {
+            return vec![];
+        }
+        let mut lines = vec!["Other programs on this computer got in the way of some grades. A slow solution then reaches a limit more often than a fast one, so missing verdicts are not spread by chance.".to_owned()];
+        lines.extend(rows.into_iter().map(|(arm, again, without)| {
+            format!(
+                "{}   graded again {}   without a verdict because of other programs {}",
+                plain(arm),
+                count(again, "attempt"),
+                count(without, "attempt")
+            )
+        }));
         lines
     }
 
@@ -779,6 +830,23 @@ mod tests {
         let source = "version 2.6.7. The approved build says so, the run did not report a version.";
         assert!(agent.lines()[0].ends_with(source));
         assert!(agent.lines()[2].contains("a millionth of a dollar"));
+    }
+
+    #[test]
+    fn an_attempt_says_what_other_programs_did() {
+        let lines = |grades, disturbed_by| {
+            let grading = Grading {
+                grades,
+                disturbed_by,
+            };
+            grading.lines()
+        };
+        assert!(lines(1, None).is_empty());
+        let text =
+            "Other programs used up the memory during the last grade, so there is no verdict.";
+        assert_eq!(lines(1, Some("memory")), [text]);
+        assert!(lines(3, Some("processors"))[1].contains("kept the processors busy"));
+        assert!(lines(2, None)[0].starts_with("Graded 2 times, because other programs"));
     }
 
     #[test]

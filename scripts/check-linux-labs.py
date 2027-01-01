@@ -30,6 +30,7 @@ LABS = [
     "trial::grading::",
     "suite::lab:: --skip suite::lab::a_mounted_folder_is_never_emptied",
     "trial::pilot::",
+    "--exact workflow::run::tests::power::a_power_loss_neither_forgets_nor_repeats_a_call",
 ]
 
 for name in [

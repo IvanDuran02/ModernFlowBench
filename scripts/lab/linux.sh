@@ -32,6 +32,7 @@ lab --exact verifier::project::tests::only_the_own_memory_limit_counts_against_a
 lab trial::grading::
 lab suite::lab:: --skip suite::lab::a_mounted_folder_is_never_emptied
 lab trial::pilot::
+lab --exact workflow::run::tests::power::a_power_loss_neither_forgets_nor_repeats_a_call
 
 # A question needs a terminal, so these labs type into the finished command.
 bench="${CARGO_TARGET_DIR:-target}/release/bench"

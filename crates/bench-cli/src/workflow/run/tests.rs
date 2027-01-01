@@ -1,5 +1,6 @@
 mod lost;
 mod other;
+mod power;
 mod report;
 
 use super::*;

@@ -12,7 +12,7 @@
     },
     "report": {
       "type":"object","additionalProperties":false,
-      "required":["format","reducer","run_id","plan_digest","sealed","regrade","secondary","basis","evaluation_exit_code","arms","delta_ppm","lower_ppm","upper_ppm","paired_tasks","paired_rounds","reported_rounds","places","agent","tasks"],
+      "required":["format","reducer","run_id","plan_digest","sealed","regrade","secondary","basis","evaluation_exit_code","system_changes","system_changes_reason","arms","delta_ppm","lower_ppm","upper_ppm","paired_tasks","paired_rounds","reported_rounds","places","agent","tasks"],
       "properties":{
         "format": {"const":"private-report-2"},
         "reducer": {"const":"paired-subscription-1"},
@@ -23,6 +23,8 @@
         "secondary": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/secondary"},
         "basis": {"const":"subscription"},
         "evaluation_exit_code": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/evaluation_exit_code"},
+        "system_changes": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/system_changes"},
+        "system_changes_reason": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/system_changes_reason"},
         "arms": {"type":"array","items":{"$ref":"#/$defs/arm"},"minItems":2,"maxItems":2},
         "delta_ppm": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/delta_ppm"},
         "lower_ppm": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/lower_ppm"},
@@ -33,7 +35,8 @@
         "places": {"type":"array","items":{"$ref":"#/$defs/place"},"minItems":2,"maxItems":50000},
         "agent": {"$ref":"#/$defs/agent"},
         "tasks": {"type":"integer","minimum":1,"maximum":25000}
-      }
+      },
+      "oneOf":[{"$ref":"urn:mfb:private-report:1#/$defs/looked"},{"$ref":"urn:mfb:private-report:1#/$defs/nobody_looked"}]
     },
     "agent": {
       "type":"object","additionalProperties":false,

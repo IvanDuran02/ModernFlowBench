@@ -10,7 +10,7 @@
     "reason": {"enum":["coordinator_lost","not_applicable","unavailable","limit","not_reported","invalid_report","missing_end","missing_state","different_sources","ambiguous_order","ambiguous_command","concurrent_change","never_checked","unfinished","unknown_outcome","no_active_time","unsupported"]},
     "report": {
       "type":"object","additionalProperties":false,
-      "required":["format","reducer","run_id","plan_digest","sealed","regrade","secondary","basis","evaluation_exit_code","arms","delta_ppm","lower_ppm","upper_ppm","paired_tasks","paired_rounds","reported_rounds","places"],
+      "required":["format","reducer","run_id","plan_digest","sealed","regrade","secondary","basis","evaluation_exit_code","system_changes","system_changes_reason","arms","delta_ppm","lower_ppm","upper_ppm","paired_tasks","paired_rounds","reported_rounds","places"],
       "properties":{
         "format": {"const":"private-report-1"},
         "reducer": {"const":"paired-1"},
@@ -21,6 +21,8 @@
         "secondary": {"type":"boolean"},
         "basis": {"const":"synthetic"},
         "evaluation_exit_code": {"enum":[0,1,3]},
+        "system_changes": {"oneOf":[{"type":"null"},{"type":"array","items":{"$ref":"#/$defs/change"},"maxItems":200000}]},
+        "system_changes_reason": {"enum":[null,"not_recorded"]},
         "arms": {"type":"array","items":{"$ref":"#/$defs/arm"},"minItems":2,"maxItems":2},
         "delta_ppm": {"oneOf":[{"type":"null"},{"type":"integer","minimum":-1000000,"maximum":1000000}]},
         "lower_ppm": {"type":"integer","minimum":-1000000,"maximum":1000000},
@@ -29,6 +31,17 @@
         "paired_rounds": {"$ref":"#/$defs/uint"},
         "reported_rounds": {"$ref":"#/$defs/uint"},
         "places": {"type":"array","items":{"$ref":"#/$defs/place"},"minItems":2,"maxItems":50000}
+      },
+      "oneOf":[{"$ref":"#/$defs/looked"},{"$ref":"#/$defs/nobody_looked"}]
+    },
+    "looked": {"properties":{"system_changes":{"type":"array"},"system_changes_reason":{"type":"null"}}},
+    "nobody_looked": {"properties":{"system_changes":{"type":"null"},"system_changes_reason":{"type":"string"}}},
+    "change": {
+      "type":"object","additionalProperties":false,
+      "required":["position","during_attempt"],
+      "properties":{
+        "position": {"type":"integer","minimum":1,"maximum":50000},
+        "during_attempt": {"type":"boolean"}
       }
     },
     "arm": {

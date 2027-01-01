@@ -273,6 +273,15 @@ def arm(name, rows, paired, reported):
                 p50=percentile(50), p95=percentile(95), paired=timing, final_checks=final)
 
 
+def states(run):
+    # Every state of the computer that somebody noticed. The oldest journals have none.
+    version, = run.execute("PRAGMA user_version").fetchone()
+    if version < 4:
+        return None
+    during = "attempt IS NOT NULL" if version > 4 else "0"
+    return run.execute(f"SELECT cell+1,{during},kernel FROM computer ORDER BY rowid").fetchall()
+
+
 def expected(plan, run, grades, mode, agent):
     setup = get(run, run.execute("SELECT setup FROM run").fetchone()[0])
     sealed = mode != "open"
@@ -305,6 +314,9 @@ def expected(plan, run, grades, mode, agent):
                            model=agent["model"], effort=agent["effort"],
                            context_tokens=agent["context_tokens"], provider=agent["subscription"]["provider"],
                            account=agent["subscription"]["account"], quota_unit=None)) if agent else {}
+    seen = states(run)
+    changes = None if seen is None else [dict(position=n, during_attempt=bool(during)) for n, during, _ in seen[1:]]
+    more.update(system_changes=changes, system_changes_reason="not_recorded" if changes is None else None)
     return dict(more, format="private-report-2" if agent else "private-report-1", reducer=plan["reducer"], run_id="run_"+setup["setup"]["stamp"]["namespace"],
                 plan_digest=setup["plan_digest"], sealed=sealed, secondary=mode == "secondary", regrade=key,
                 basis="subscription" if agent else "synthetic", evaluation_exit_code=code, arms=arms, places=places, delta_ppm=None,
@@ -342,6 +354,20 @@ def check(folder, run, grades, plan, agent=None):
     assert stat.S_IMODE(folder.stat().st_mode) == 0o700
     assert {p.name for p in folder.iterdir()} == {"report.json", "report.html", "junit.xml"}
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in folder.iterdir())
+    shown = (folder / "report.html").read_text()
+    signs = report["system_changes"]
+    place = signs and f'{"during" if signs[0]["during_attempt"] else "before"} the attempt at place {signs[0]["position"]} of {len(rows)}. '
+    line = ("Nobody looked whether the system of this computer changed" if signs is None else
+            f'first noticed {place}{len(signs)} sign{"s"[:len(signs) > 1]} in total: ' if signs else
+            "There is no sign that the system of this computer changed")
+    assert shown.count(line) == shown.count("system of this computer") == 1, line
+    # Somebody can have chosen the name of the kernel.
+    for _, _, kernel in states(run) or []:
+        assert len(kernel) < 6 or not any(kernel in p.read_text() for p in folder.iterdir()), kernel
+    # The report counts this over all arms, also the one that is not compared.
+    other = sum(row["drift"] == "mismatch" for row in rows)
+    line = f'At {other} place{"s"[:other > 1]} the answers name another model'
+    assert shown.count(line) == shown.count("name another model") == (other > 0), line
     suite = ElementTree.parse(folder / "junit.xml").getroot()
     assert len(suite) == int(suite.get("tests")) == len(rows)
     assert int(suite.get("errors")) == sum(r["status"] not in ("pass", "fail") for r in rows)
@@ -358,7 +384,9 @@ def check(folder, run, grades, plan, agent=None):
         assert (case.find("error") is not None) == (row["status"] not in ("pass", "fail"))
         assert (case.find("failure") is not None) == (row["status"] == "fail")
     for change in [dict(format="private-report-3"), dict(arms=[]), dict(reducer="unknown"), dict(basis="actual"),
-                   dict(probe="hidden")]:
+                   dict(probe="hidden"), dict(system_changes=None, system_changes_reason=None),
+                   dict(system_changes=[], system_changes_reason="not_recorded"),
+                   dict(system_changes=[dict(position=1, during_attempt=True, kernel="6.12.0")])]:
         assert not reader.is_valid({**report, **change})
     wrong = deepcopy(report)
     del wrong["places"][0]["elapsed"]["paused_ms"]

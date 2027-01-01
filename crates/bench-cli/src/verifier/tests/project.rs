@@ -819,6 +819,7 @@ fn report(index: usize) -> Report {
         answer: Some(r#"{"strict_pass":true}"#.into()),
         exit_code: Some(0),
         oom_kills: Some(0),
+        refused_processes: Some(0),
         proof: Proof::Emptied,
     }
 }

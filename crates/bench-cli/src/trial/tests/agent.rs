@@ -51,6 +51,17 @@ impl Agents {
     pub(crate) fn change(&self, kernel: &str) {
         *self.0.0.computer.lock().unwrap() = computer(kernel, 1, 1);
     }
+    /// How often the kernel refuses a process and stops one for lack of memory,
+    /// in each of the next sandboxes.
+    pub(crate) fn count_next(&self, rows: &[(Option<u64>, Option<u64>)]) {
+        let rows = rows
+            .iter()
+            .map(|&(refused_processes, oom_kills)| sandbox::Counts {
+                oom_kills,
+                refused_processes,
+            });
+        self.0.0.counts.lock().unwrap().extend(rows);
+    }
     /// The next sandbox does not start.
     pub(crate) fn break_next(&self) {
         self.0.0.broken.store(true, Ordering::Relaxed);

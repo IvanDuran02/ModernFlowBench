@@ -153,7 +153,27 @@ The packages have no approved digest for each file, as the tools do. Any change 
 | Processes and threads | 35 | 185 | 35 |
 | Time | 34 s | 20 s | 37 s |
 
-Agents build more than once and with different settings, for example for `cargo clippy`, and each kind of build adds to `target`. For a project of this size, 4 GiB in `project_bytes` and 8 GiB in `memory_bytes` leave enough room. Cargo starts as many jobs as the computer has processors, whatever `cpu_percent` says, so `tasks` has to grow with them. 512 is enough for this computer with 24. If the folder is full, commands fail with `No space left on device`. [The record does not say so yet](https://github.com/IvanDuran02/ModernFlowBench/issues/188).
+Agents build more than once and with different settings, for example for `cargo clippy`, and each kind of build adds to `target`. So a project needs these limits:
+
+| Project | `project_bytes` | `memory_bytes` | `tasks` |
+| --- | ---: | ---: | ---: |
+| Small, without packages | 512 MiB | 2 GiB | 1,024 |
+| Of this size, with packages | 4 GiB | 8 GiB | 1,024 |
+
+If the folder is full, commands fail with `No space left on device`. [The record does not say so yet](https://github.com/IvanDuran02/ModernFlowBench/issues/188).
+
+### Processes and threads
+
+An agent can start several commands in one reply, and the kernel counts every thread of them against `tasks`. This is what eight commands at once need with OpenCode on the same computer with 24 processors:
+
+| | Processes and threads |
+| --- | ---: |
+| OpenCode, the relay and eight commands | 104 |
+| Each build among them | about 170 more |
+
+Cargo and `cargo test` start one job for each processor, whatever `cpu_percent` says. So a build needs about seven for each of them, and 1,024 leaves room for five builds at the same time on 24 processors. With 64 processors a build needs about 450. For three of them at once calculate 104 + 3 × 450, so about 1,500. Only the numbers for 24 are measured.
+
+If the kernel refuses a process, a command of the agent can fail because of this limit and not because of its work. The record counts that in [`refused_processes`](#subscription-trials), and the [report](report.md#limits-of-a-run) names it.
 
 ### Copies of tools
 
@@ -408,7 +428,7 @@ If every open call were `unsettled`, the arm with the slower model would lose to
 
 ## Private formats
 
-**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. So are the [protocol v3](#private-executable-protocol-v3), `run-setup-3` and versions 3 to 5 of the run journal, since a trial with OpenCode records its model, tokens and calls. `trial-3` becomes fixed with the first comparison in M3.7. The real calls in M3.6 are tests, and nobody has to be able to read their records later. The format was changed three times, to allow a `timeout` whose last call is `uncertain`, to allow `broken` calls, and to allow `collected` and `unusable` next to an `uncertain` last call. Earlier records keep their original bytes and digests.
+**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. So are the [protocol v3](#private-executable-protocol-v3), `run-setup-3` and versions 3 to 5 of the run journal, since a trial with OpenCode records its model, tokens and calls. `trial-3` becomes fixed with the first comparison in M3.7. The real calls in M3.6 are tests, and nobody has to be able to read their records later. The format was changed four times, to allow a `timeout` whose last call is `uncertain`, to allow `broken` calls, to allow `collected` and `unusable` next to an `uncertain` last call, and to add `refused_processes`. Earlier records keep their original bytes and digests.
 
 The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting. In the third the [provider's own numbers](#reported-usage) count.
 
@@ -450,6 +470,7 @@ A measurement has a `value` and a `reason`. Exactly one is null. A missing value
 
 | Field | Meaning and units |
 | --- | --- |
+| `refused_processes` | How often the kernel refused the sandbox another process or thread because `setup.limits.tasks` was reached. It changes no end and no grade. `null` if nobody could read it, for example after the coordinator was lost. That is not the same as 0. |
 | `window_digest` | Digest of the account allowance window at lease issue. A reset can change this between attempts. |
 | `retry_of` | Null on the original attempt. On a repeat, the original attempt's 32 hex digits. The frozen attempt adds the usual `attempt_` prefix. |
 | `gap_ms` | Milliseconds from the end of the first attempt to handoff of its repeat on Linux `CLOCK_BOOTTIME`. Use `missing` across a reboot or when the clock readings are unavailable and `not_applicable` on the first attempt. |

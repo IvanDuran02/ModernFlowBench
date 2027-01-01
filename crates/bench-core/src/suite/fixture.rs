@@ -135,6 +135,7 @@ impl Fixture {
                 answer: serde_json::from_value(field("answer")).expect("answer"),
                 exit_code: trial["exit_code"].as_u64(),
                 oom_kills: trial["oom_kills"].as_u64(),
+                refused_processes: trial["refused_processes"].as_u64(),
                 proof: Proof::Emptied,
             };
             run.record(plan, report, left.transpose()?.as_ref())

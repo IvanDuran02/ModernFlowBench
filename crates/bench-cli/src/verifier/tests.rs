@@ -124,6 +124,7 @@ fn independent_http_and_sqlite_evidence() {
             answer: Some("PASS".into()),
             exit_code: Some(0),
             oom_kills: Some(0),
+            refused_processes: Some(0),
             proof: Proof::Emptied,
         };
         let trial = run

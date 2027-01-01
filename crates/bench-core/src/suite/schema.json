@@ -934,10 +934,13 @@
     "trial3": {
       "$ref": "#/$defs/trialMeasured",
       "unevaluatedProperties": false,
-      "required": ["window_digest", "retry_of", "gap_ms", "allowance_wait_ms", "provider_limit", "observed", "calls"],
+      "required": [
+        "refused_processes", "window_digest", "retry_of", "gap_ms", "allowance_wait_ms", "provider_limit", "observed", "calls"
+      ],
       "properties": {
         "format": { "const": "trial-3" },
         "operations": false,
+        "refused_processes": { "anyOf": [{ "$ref": "#/$defs/count" }, { "type": "null" }] },
         "window_digest": { "$ref": "#/$defs/sha" },
         "retry_of": { "anyOf": [{ "$ref": "#/$defs/trialFields/properties/attempt" }, { "type": "null" }] },
         "gap_ms": { "$ref": "#/$defs/measuredCount" },
@@ -957,6 +960,10 @@
         "calls": { "type": "array", "maxItems": 44096, "items": { "$ref": "#/$defs/providerCall" } }
       },
       "allOf": [
+        {
+          "if": { "properties": { "duration_ms": { "type": "null" } } },
+          "then": { "properties": { "refused_processes": { "type": "null" } } }
+        },
         {
           "if": { "properties": { "provider_limit": { "type": "string" } } },
           "then": { "properties": {

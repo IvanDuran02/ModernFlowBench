@@ -206,6 +206,9 @@ pub struct Report {
     pub exit_code: Option<u64>,
     /// How often the kernel killed something in the sandbox for lack of memory.
     pub oom_kills: Option<u64>,
+    /// How often it refused the sandbox another process or thread. It decides
+    /// nothing. `None` if nobody counted, and always without a subscription.
+    pub refused_processes: Option<u64>,
     pub proof: Proof,
 }
 
@@ -254,6 +257,7 @@ enum TrialFormat {
     Subscription {
         #[serde(flatten)]
         measurements: Measurements,
+        refused_processes: Option<u64>,
         #[serde(flatten)]
         provider: Box<ProviderReport>,
     },
@@ -474,9 +478,10 @@ fn consistent(report: &Report, edited: bool, limit: u64, requests: u64) -> bool 
     // The coordinator that talked to the worker has also stopped it. Another
     // one only knows what the journal says.
     let talked = report.duration_ms.is_some();
+    let nobody_counted = report.oom_kills.is_none() && report.refused_processes.is_none();
     let known = match talked {
         true => report.proof == Proof::Emptied,
-        false => !answered && report.exit_code.is_none() && report.oom_kills.is_none(),
+        false => !answered && report.exit_code.is_none() && nobody_counted,
     };
     let in_time = report.duration_ms.is_some_and(|ms| ms < limit);
     let possible = match report.end {
@@ -489,7 +494,11 @@ fn consistent(report: &Report, edited: bool, limit: u64, requests: u64) -> bool 
         End::Interrupted => true,
         End::NotStarted => !talked && !asked,
     };
-    let numbers = [report.duration_ms, report.oom_kills];
+    let numbers = [
+        report.duration_ms,
+        report.oom_kills,
+        report.refused_processes,
+    ];
     known
         && possible
         && edited == (report.end == End::Collected)
@@ -613,6 +622,7 @@ impl Run {
     ) -> Result<Trial> {
         let format = TrialFormat::Subscription {
             measurements: Measurements::new(&report, true),
+            refused_processes: report.refused_processes,
             provider: Box::new(provider),
         };
         self.derive(plan, report, left, format, Protection::Unmanaged)
@@ -633,7 +643,7 @@ impl Run {
     fn derive(
         &self,
         plan: &Locked,
-        report: Report,
+        mut report: Report,
         left: Option<&BTreeMap<String, File>>,
         format: TrialFormat,
         protection: Protection,
@@ -645,6 +655,10 @@ impl Run {
                 (None, None) => (),
                 _ => return Err(Refusal::Format("report")),
             }
+        }
+        if !matches!(format, TrialFormat::Subscription { .. }) {
+            // The other formats have no place for it.
+            report.refused_processes = None;
         }
         let filtered = plan.generated_dirs().is_some();
         if filtered && matches!(format, TrialFormat::Legacy) {
@@ -834,6 +848,12 @@ impl Run {
             (TrialFormat::Legacy | TrialFormat::Current(_), Some(operations)) => operations,
             _ => return Err(Refusal::Format("trial")),
         };
+        let refused_processes = match seen.format {
+            TrialFormat::Subscription {
+                refused_processes, ..
+            } => refused_processes,
+            _ => None,
+        };
         let report = Report {
             attempt: seen.attempt,
             cell: seen.cell,
@@ -846,6 +866,7 @@ impl Run {
             answer: answer.map_err(|_| Refusal::Format("answer"))?,
             exit_code: seen.exit_code,
             oom_kills: seen.oom_kills,
+            refused_processes,
             proof: seen.proof,
         };
         let left = left.as_ref();

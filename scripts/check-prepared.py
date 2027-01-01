@@ -15,7 +15,6 @@ import tarfile
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, call, patch
-import zlib
 
 from jsonschema import Draft202012Validator as Validator
 
@@ -258,11 +257,13 @@ with tempfile.TemporaryDirectory() as folder:
     assert outcome(0, group, "output") == "missing", "linked output root"
 # Archive checks use only a marker file. Never launch Cargo or package code.
 unpack = runpy.run_path(str(helpers / "rust/vendor.py"))
+# The host turns these exit statuses into text.
+TOTAL, CUT, FORMAT, MORE, ENTRY, PATH, MODE, LARGE = range(3, 11)
 
 
 def sent(*members, data=b"unit", change=lambda raw: raw, form=tarfile.GNU_FORMAT):
-    """What the helper sends for one archive, or None if it refuses it. The
-    change gets the bytes before they are compressed."""
+    """What the helper sends for one archive, or why it refuses it. The change
+    gets the bytes before they are compressed."""
     whole = io.BytesIO()
     with tarfile.open(fileobj=whole, mode="w", format=form) as archive:
         for name, kind, mode in members:
@@ -279,11 +280,14 @@ def received(raw):
         output = io.BytesIO()
         try:
             unpack["send"](Path(folder), output)
-        except (ValueError, zlib.error):
-            return None
+        except unpack["Refused"] as error:
+            reason, = error.args
+            return reason
         except Exception as error:
             raise AssertionError("the helper failed without a refusal") from error
-    return output.getvalue()
+    name, _, files = output.getvalue().partition(b"\n")
+    assert name == b'"unit-1.crate"', "name of the archive"
+    return files
 
 
 def second(at, new, valid=True):
@@ -305,7 +309,7 @@ def file(name, mode=0o644):
 # What Cargo writes, now or in an old version. Everything else is refused, even
 # if Cargo can read it, because readers do not agree on it.
 plain, program = file("unit-1/marker"), file("unit-1/bin/run", 0o755)
-rows = [b'["unit-1", "marker", false, 4]\nunit', b'["unit-1", "bin/run", true, 4]\nunit']
+rows = [b'["marker", false, 4]\nunit', b'["bin/run", true, 4]\nunit']
 both = b"".join(rows)
 assert sent(plain, program) == both, "valid archive"
 assert sent(plain, program, change=second(100, b"0100755\0")) == both, "mode with the type of the file"
@@ -317,29 +321,38 @@ assert sent(plain, file("unit-1/bin/run", 0o645)) == both.replace(b"true", b"fal
 marks = [file(f"unit-1/{folder}.cargo-ok") for folder in ["", "bin/"]]
 assert sent(plain, *marks, program) == both, "a file that Cargo leaves out"
 large = b"0123456789abcdef" * 10_000
-assert sent(plain, data=large) == b'["unit-1", "marker", false, 160000]\n' + large, "large file"
+assert sent(plain, data=large) == b'["marker", false, 160000]\n' + large, "large file"
 long = "unit-1/" + "folder/" * 20 + "marker"
 for form in [tarfile.GNU_FORMAT, tarfile.USTAR_FORMAT]:
-    assert sent(file(long), form=form) == b'["unit-1", "%s", false, 4]\nunit' % long[7:].encode(), "long path"
-assert sent(file("unit-1/\u00e4/unit-1/a")) == b'["unit-1", "\\u00e4/unit-1/a", false, 4]\nunit', "other letters"
+    assert sent(file(long), form=form) == b'["%s", false, 4]\nunit' % long[7:].encode(), "long path"
+assert sent(file("unit-1/\u00e4/unit-1/a")) == b'["\\u00e4/unit-1/a", false, 4]\nunit', "other letters"
 
 for name in ["other/marker", "marker", "/unit-1/marker", "unit-10/marker", "unit-1", "./unit-1/marker", "unit-1//marker",
              "unit-1/./marker", "unit-1/../marker", "unit-1/marker/"]:
-    assert sent(file(name)) is None, f"wrong path {name}"
-for kind in [tarfile.DIRTYPE, tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE, tarfile.CONTTYPE, tarfile.GNUTYPE_SPARSE]:
-    assert sent(plain, ("unit-1/other", kind, 0o644)) is None, f"special member {kind}"
+    assert sent(file(name)) == PATH, f"wrong path {name}"
+for kind in [tarfile.DIRTYPE, tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE, tarfile.CONTTYPE]:
+    assert sent(plain, ("unit-1/other", kind, 0o644)) == ENTRY, f"special member {kind}"
 for mode in [0o444, 0o244, 0o4755, 0o40755, 0]:
-    assert sent(plain, program, change=second(100, b"%07o\0" % mode)) is None, f"unusual mode {mode:o}"
-assert sent(file("unit-1/\u00e4"), form=tarfile.PAX_FORMAT) is None, "extended header"
-for name, change in {
-        "wrong header checksum": second(148, b"000000", valid=False), "no format": second(257, bytes(8)),
-        "letter in a number": second(100, b"0000755x"), "number after an end": second(124, b"\x0000000000004"),
-        "negative size": second(124, b"\xff" * 12), "binary mode": second(100, b"\x80\0\0\0\0\0\x01\xed"),
-        "cut padding": lambda whole: whole[:1600], "cut file": lambda whole: whole[:1538],
-        "file after the end": lambda whole: whole[:1024] + bytes(512) + whole[1024:],
-        "cut end": lambda whole: whole[:2048] + bytes(300), "long end": lambda whole: whole[:2048] + bytes(512 + 65537)}.items():
-    assert sent(plain, program, change=change) is None, f"accepted: {name}"
-assert sent(plain, program, data=b"", change=lambda whole: whole[:812]) is None, "cut header"
+    assert sent(plain, program, change=second(100, b"%07o\0" % mode)) == MODE, f"unusual mode {mode:o}"
+assert sent(file("unit-1/\u00e4"), form=tarfile.PAX_FORMAT) == FORMAT, "extended header"
+assert sent(plain, ("unit-1/other", tarfile.GNUTYPE_SPARSE, 0o644)) == FORMAT, "file with holes"
+# First, because a helper that accepts a cut file reads the later ones forever.
+assert sent(plain, program, change=lambda whole: whole[:1600]) == CUT, "cut padding"
+for name in ["marker", ".cargo-ok"]:
+    for size, reason in [(16 << 20, CUT), ((16 << 20) + 1, LARGE)]:
+        # Nobody reads the contents of a file that is too large.
+        change = second(124, b"%011o\0" % size)
+        assert sent(plain, file(f"unit-1/{name}"), change=change) == reason, f"{name} with {size} bytes"
+for name, change, reason in [
+        ("wrong header checksum", second(148, b"000000", valid=False), FORMAT), ("no format", second(257, bytes(8)), FORMAT),
+        ("letter in a number", second(100, b"0000755x"), FORMAT), ("number after an end", second(124, b"\x0000000000004"), FORMAT),
+        ("negative size", second(124, b"\xff" * 12), FORMAT), ("binary mode", second(100, b"\x80\0\0\0\0\0\x01\xed"), FORMAT),
+        ("cut file", lambda whole: whole[:1538], CUT),
+        ("cut end", lambda whole: whole[:2048] + bytes(300), CUT),
+        ("file after the end", lambda whole: whole[:1024] + bytes(512) + whole[1024:], MORE),
+        ("long end", lambda whole: whole[:2048] + bytes(512 + 65537), MORE)]:
+    assert sent(plain, program, change=change) == reason, f"wrong answer: {name}"
+assert sent(plain, program, data=b"", change=lambda whole: whole[:812]) == CUT, "cut header"
 
 
 def renamed(*names):
@@ -354,28 +367,30 @@ def renamed(*names):
 
 for name in [b"unit-1/new\0", b"unit-1/new"]:
     assert renamed(name) == both.replace(b"bin/run", b"new"), "long name"
-for names in [(b"unit-1/one\0", b"unit-1/two\0"), (b"unit-1/new\0more\0",), (b"unit-1/new/\0",), (b"unit-1/" + b"n" * 4090,), (b"unit-1/\xff",)]:
-    assert renamed(*names) is None, f"accepted long names {names!r:.40}"
+for reason, *names in [(FORMAT, b"unit-1/one\0", b"unit-1/two\0"), (PATH, b"unit-1/new\0more\0"), (PATH, b"unit-1/new/\0"),
+                       (PATH, b"unit-1/" + b"n" * 4090), (PATH, b"unit-1/\xff")]:
+    assert renamed(*names) == reason, f"wrong answer to long names {names!r:.40}"
 # The file of this long name is missing.
 alone = tarfile.TarInfo(long).tobuf(tarfile.GNU_FORMAT)[:-512]
-assert sent(plain, change=lambda whole: whole[:1024] + alone) is None, "long name without a file"
+assert sent(plain, change=lambda whole: whole[:1024] + alone) == CUT, "long name without a file"
 
 # The compressed data has to be one complete part and nothing else.
 whole = gzip.compress(tarfile.TarInfo("unit-1/a").tobuf(tarfile.GNU_FORMAT), mtime=0)
-empty = b'["unit-1", "a", false, 0]\n'
+empty = b'["a", false, 0]\n'
 # With a name in its header, the first part ends exactly where a read ends.
 filled = whole[:3] + b"\x08" + whole[4:10] + b"n" * (4095 - len(whole)) + b"\0" + whole[10:]
 assert received(whole) == received(filled) == empty and len(filled) == 4096, "one part"
-for name, raw in {"missing end": whole[:-1], "wrong checksum": whole[:-8] + bytes(8), "second part": whole + whole,
-                  "second part after a full read": filled + whole, "zeros after the end": whole + bytes(9)}.items():
-    assert received(raw) is None, f"accepted: {name}"
+for name, raw, reason in [
+        ("missing end", whole[:-1], CUT), ("wrong checksum", whole[:-8] + bytes(8), FORMAT), ("second part", whole + whole, MORE),
+        ("second part after a full read", filled + whole, MORE), ("zeros after the end", whole + bytes(9), MORE)]:
+    assert received(raw) == reason, f"wrong answer: {name}"
 with patch.dict(unpack["send"].__globals__, MAX_FILES=2):
     assert sent(plain, program) == both, "as many files as allowed"
-    assert sent(plain, program, file("unit-1/more")) is None, "ignored MAX_FILES"
+    assert sent(plain, program, file("unit-1/more")) == TOTAL, "ignored MAX_FILES"
 
 # Only the exit status can say that something is wrong. Output could pass for
 # the end of a file.
-for data, status in [(None, None), (b"junk", 3), (gzip.compress(alone), 3)]:
+for data, status in [(None, None), (b"junk", FORMAT), (gzip.compress(alone), CUT)]:
     with tempfile.TemporaryDirectory() as folder, patch("sys.stdout", SimpleNamespace(buffer=io.BytesIO())) as output:
         archive = Path(folder, "unit-1.crate")
         archive.write_bytes(data or b"")
@@ -387,7 +402,8 @@ for data, status in [(None, None), (b"junk", 3), (gzip.compress(alone), 3)]:
                 found = stop.code
             except Exception:
                 found = "crash"
-        assert (found, output.buffer.getvalue()) == (status, b""), f"wrong end after {data!r}"
+        name = b'"unit-1.crate"\n' if data else b""
+        assert (found, output.buffer.getvalue()) == (status, name), f"wrong end after {data!r}"
 print("Private preparation record, package archives, build limits and output checks passed.")
 
 

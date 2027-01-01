@@ -265,7 +265,9 @@ impl From<prepare::Error> for Halt {
             E::Space(bytes) => Self::Space(Some(bytes)),
             E::Copies(why) => Self::Supply(why),
             E::Storage => Self::Supply("the folder for them cannot be read or written"),
-            E::Sandbox | E::Unsupported(_) => Self::Supply("the packages cannot be unpacked"),
+            E::Sandbox | E::Unsupported(_) | E::Archive(_) | E::Limit("packages") => {
+                Self::Supply("the packages cannot be unpacked")
+            }
             _ => Self::Tool(None),
         }
     }

@@ -100,8 +100,8 @@ The key covers the trust scope, platform, recipe, driver, limits, tool pins and 
 | `/packages/<name>-<version>/` | The files of one archive exactly as Cargo unpacks them, with its marker `.cargo-ok`. The list of checksums `.cargo-checksum.json` is added, because Cargo asks for it here. |
 | `/.cargo/config.toml` | The settings that send Cargo there instead of to crates.io. Cargo reads them after those of the project, so a project can still set its own source. |
 
-1. A [helper](../crates/bench-cli/src/prepare/rust/vendor.py) reads the archives in a sandbox with the limits of the build, without the project. It sends every file to the controller and never writes to a folder of the host. Any archive that `cargo package` would not write [stops the preparation](#which-archives-are-accepted).
-2. The controller checks each file before it keeps it. The package has to be one of the approved archives. The path has to be a valid project path and may occur only once.
+1. A [helper](../crates/bench-cli/src/prepare/rust/vendor.py) reads the archives in a sandbox with the limits of the build, without the project. It sends the name of each archive and then its files to the controller, and never writes to a folder of the host. Any archive that `cargo package` would not write [stops the preparation](#which-archives-are-accepted).
+2. The controller checks each file before it keeps it. The archives have to be the approved ones, each once. The path has to be a valid project path and may occur only once.
 3. The controller adds the checksums and settings and writes everything to a private folder. For builds and the verifier it is in the suite store, for workers next to the [copies of tools](trials.md#copies-of-tools), because they can read its path. Every sandbox mounts it read-only.
 4. Before and after each use, `Offline::check` compares the metadata of every file and folder. Any change is an error, also a new file or the same bytes in another one.
 
@@ -120,7 +120,22 @@ Programs disagree about unusual archives, often without an error. A file could t
 | Mode | The owner can read and write the file. Only the owner's right to execute it is kept. |
 | End | The end of the data or an empty block, then up to 64 KiB of zeros |
 
-A file named `.cargo-ok` in an archive is left out, as Cargo does. Times and other rights are not kept. We compared the result with the real Cargo 1.100, with folders and modes, for the 58 packages of this repository, one made by `cargo package`, 89 odd archives and 5,300 random ones. Whatever the helper accepted was the same.
+`Error::Archive` names the archive and has one of these fixed reasons. No text from an archive gets there.
+
+| Reason | What it usually means |
+| --- | --- |
+| is cut off | The author published an incomplete archive. |
+| is damaged or has another format than the archives of cargo package | Another program packed it, for example with pax headers. |
+| has something after its end | It has a second gzip part or files after the empty block. |
+| has an entry for a folder, a link or a device | Plain `tar` packed it, not `cargo package`. |
+| has a file path that cannot be used | The path leads out of the package, is longer than 4 KiB or is not allowed in a project, such as `.git`. |
+| has two files with the same path | Programs disagree about which one counts. |
+| has a file with unusual permissions | Its owner cannot read or write it, or it has a special bit. |
+| has a file with more than 16 MiB | One file is larger than a project can have. |
+
+If all packages together exceed the limits above, `Limit("packages")` names none of them.
+
+A file named `.cargo-ok` in an archive is left out, as Cargo does, but has the same size limit. Times and other rights are not kept. We compared the result with the real Cargo 1.100, with folders and modes, for the 58 packages of this repository, one made by `cargo package`, 89 odd archives and 5,300 random ones. Whatever the helper accepted was the same.
 
 **Compiling the packages can need more than the default limits.** A project with one synthetic package of 400 small generic functions already needed about 780 MiB, while a build has 512 MiB by default. It then ends with `Sandbox`, and `bench prepare` suggests a higher `--memory-mib` or `--timeout-seconds`. The build folder counts against `scratch_bytes`.
 
@@ -197,8 +212,9 @@ All fields and files are private. Use the same canonical encoding as the prepare
 
 | Refusal | Next step |
 | --- | --- |
-| `Invalid`, `Limit` | Check the named path, argument, lock or size against the dictionary. For `tasks` reduce concurrency. For `scratch` reduce temporary output. |
-| `Unsupported` | Check the installed Linux x86-64 toolchain, the generated lockfile and the archive layout and expansion limits. |
+| `Invalid`, `Limit` | Check the named path, argument, lock or size against the dictionary. For `tasks` reduce concurrency. For `packages` no single archive is wrong, but all of them together are too large. For `scratch` reduce temporary output. |
+| `Unsupported` | Check the installed Linux x86-64 toolchain and the generated lockfile. |
+| `Archive` | Use another version of the named package. Its archive is the right one, but [nothing here can unpack it](#which-archives-are-accepted). |
 | `PackageSource` | Select an absolute local registry directory without links and leave it in place through approval. |
 | `Package` | Restore the named regular archive with its exact lockfile checksum. For a damaged cached copy, approve a new fetch. |
 | `Tool` | Restore the named tool at the same sandbox path or review the updated installation. |

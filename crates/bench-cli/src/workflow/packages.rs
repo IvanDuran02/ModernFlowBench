@@ -38,7 +38,9 @@ pub enum Problem {
     Folder,
     /// Files that are missing in the folder or not the right ones.
     Unusable(Vec<Unusable>),
-    /// All archives together take more than a suite can hold.
+    /// The right archive, but nothing here can unpack it.
+    Refused(Unusable),
+    /// All packages together take more than a suite can hold.
     Large,
     Busy,
     /// The folder with the private copies is unusable, or its disk is full.
@@ -54,6 +56,15 @@ impl From<Error> for Problem {
             Error::Busy => Self::Busy,
             _ => Self::Copies,
         }
+    }
+}
+
+/// Why unpacking stopped, if that is because of the packages.
+pub(super) fn refused(error: Error) -> Result<Problem, Error> {
+    match error {
+        Error::Archive(file) => Ok(Problem::Refused(file)),
+        Error::Limit("packages") => Ok(Problem::Large),
+        other => Err(other),
     }
 }
 
@@ -361,10 +372,15 @@ pub fn answer(problem: &Problem) -> (u8, &'static str, &'static str) {
             CONFIG,
             "Some archives in the folder given with --packages are missing or not the ones that Cargo.lock names. Nothing was stored or built. In a terminal this command names them.",
         ),
+        Problem::Refused(_) => (
+            2,
+            "unsupported",
+            "This version cannot unpack one of the registry packages. It takes only archives like those that cargo package writes. Nothing was built. Another version of that package may work. In a terminal this command names it.",
+        ),
         Problem::Large => (
             2,
             "unsupported",
-            "The archives of all registry packages take more than 96 MiB together. This version cannot prepare such a project.",
+            "All registry packages together take more than 96 MiB, packed or unpacked, or have more than 20,000 files. This version cannot prepare such a project.",
         ),
         Problem::Busy => (
             2,
@@ -384,13 +400,12 @@ pub fn answer(problem: &Problem) -> (u8, &'static str, &'static str) {
 #[must_use]
 pub fn listed(problem: &Problem, attended: bool) -> Vec<String> {
     const LISTED: usize = 20;
+    let row = |file: &Unusable| format!("{}   {}", shown(&file.file), file.why);
     let rows: Vec<_> = match problem {
         _ if !attended => vec![],
         Problem::Unknown(files) => files.iter().map(|file| shown(file)).collect(),
-        Problem::Unusable(files) => {
-            let row = |file: &Unusable| format!("{}   {}", shown(&file.file), file.why);
-            files.iter().map(row).collect()
-        }
+        Problem::Unusable(files) => files.iter().map(row).collect(),
+        Problem::Refused(file) => vec![row(file)],
         _ => vec![],
     };
     let more = rows.len().saturating_sub(LISTED);
@@ -456,6 +471,13 @@ mod tests {
         ] {
             assert_eq!(Problem::from(error), problem);
         }
+        // The build that comes next has limits of its own.
+        let one = || list().remove(0);
+        assert_eq!(refused(Error::Archive(one())), Ok(Problem::Refused(one())));
+        assert_eq!(refused(Error::Limit("packages")), Ok(Problem::Large));
+        for error in [Error::Limit("tasks"), Error::Sandbox, Error::Storage] {
+            assert!(refused(error).is_err());
+        }
     }
 
     #[test]
@@ -488,9 +510,18 @@ mod tests {
         let lines = listed(&unknown, true);
         assert_eq!((lines.len(), &*lines[0]), (21, "p0-1.0.0.crate"));
         assert_eq!(lines[20], "and 3 more");
-        let (file, why) = ("rate-1.0.0.crate".into(), "missing");
-        let one = Problem::Unusable(vec![Unusable { file, why }]);
+        let file = |why| Unusable {
+            file: "rate-1.0.0.crate".into(),
+            why,
+        };
+        let one = Problem::Unusable(vec![file("missing")]);
         assert_eq!(listed(&one, true), ["rate-1.0.0.crate   missing"]);
+        let refused = Problem::Refused(file("is cut off"));
+        assert_eq!(listed(&refused, true), ["rate-1.0.0.crate   is cut off"]);
+        assert!(listed(&refused, false).is_empty());
+        let (code, reason, text) = answer(&refused);
+        assert_eq!((code, reason), (2, "unsupported"));
+        assert!(!text.contains("rate") && !text.contains("cut off"));
         assert!(listed(&Problem::Folder, true).is_empty());
         assert_eq!((choice(&unknown), choice(&one)), (Some("packages"), None));
         for problem in [unknown, one] {

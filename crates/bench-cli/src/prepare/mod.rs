@@ -37,6 +37,8 @@ pub enum Error {
     PackageSource,
     /// Archives that are missing or not the right ones.
     Packages(Vec<Unusable>),
+    /// The right archive, but nothing here can unpack it.
+    Archive(Unusable),
     Root(String),
     Approval,
     Capacity(supervisor::Error),

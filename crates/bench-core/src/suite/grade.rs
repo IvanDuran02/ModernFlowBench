@@ -586,7 +586,11 @@ fn derive(
         End::Interrupted if trial.provider().is_some_and(|p| p.provider_limit.is_some()) => {
             Decision::adjudicate("infra")
         }
-        End::Timeout if trial.provider().is_some_and(|p| p.waited()) => {
+        End::Timeout
+            if trial
+                .provider()
+                .is_some_and(|p| plan.excuses(p.waited_ms())) =>
+        {
             Decision::adjudicate("infra")
         }
         End::Timeout => Decision::adjudicate("task_timeout"),

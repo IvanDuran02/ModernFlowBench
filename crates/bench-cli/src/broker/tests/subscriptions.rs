@@ -15,6 +15,7 @@ fn plan() -> Subscription {
         broken_per_attempt: 0,
         plan_calls: 4,
         timeout_seconds: 10,
+        provider_wait_seconds: None,
     }
 }
 
@@ -1285,6 +1286,150 @@ fn a_short_pause_near_the_deadline_only_ends_this_attempt() {
 }
 
 #[test]
+fn a_pause_has_to_end_before_the_last_possible_deadline() {
+    // Ten seconds for the attempt, which began at 100, and ten minutes on top.
+    let p = Subscription {
+        provider_wait_seconds: Some(600),
+        ..plan()
+    };
+    let retry_at = |now, retry| {
+        let (dir, b, lease) = start_plan(p);
+        at(&b, now);
+        let found = b.infer(&lease, call(&lease, 1), rate(Some(retry)));
+        (found.unwrap_err(), dir, b, lease)
+    };
+    for (now, retry, expected) in [
+        (100, 610_099, Error::Throttled(610_099)),
+        (9_000, 610_100, Error::RetryTooLate(610_100)),
+        (9_000, 618_999, Error::RetryTooLate(618_999)),
+        // No attempt of this plan has time for that.
+        (9_000, 619_000, Error::RateLimit),
+        (100, 610_100, Error::RateLimit),
+    ] {
+        assert_eq!(retry_at(now, retry).0, expected, "{now} {retry}");
+    }
+    // The same for the next request and for a peer.
+    let (_, _dir, b, lease) = retry_at(100, 610_099);
+    assert_eq!(lease.terms().deadline_boot_ms, 670_100);
+    let other = b.reserve_subscription(p, id(22));
+    assert_eq!(other.err(), Some(Error::Throttled(610_099)));
+    at(&b, 9_000);
+    assert_eq!(b.subscription_ready(&lease), Err(Error::Throttled(610_099)));
+    at(&b, 610_099);
+    assert_eq!(b.subscription_ready(&lease), Ok(()));
+    // Only a coordinator can say that a wait has moved the deadline. Nobody
+    // moves it beyond the last possible one.
+    let late = call(&lease, 2);
+    let send = |deadline, reply: Simulated| {
+        let send = |call: &Call<'_>| reply.outcome(call, String::new());
+        b.infer_while(&lease, late, &Moved(deadline), send)
+    };
+    assert_eq!(b.infer(&lease, late, LOST), Err(Error::Expired));
+    assert_eq!(send(None, LOST), Err(Error::Expired));
+    assert_eq!(send(Some(610_099), LOST), Err(Error::Expired));
+    at(&b, 610_100);
+    assert_eq!(send(Some(700_000), LOST), Err(Error::Expired));
+    at(&b, 610_099);
+    assert_eq!(b.entry(late.operation()).err(), Some(Error::Denied));
+    let sent = send(Some(700_000), demand(31, 1));
+    assert_eq!(sent, Ok(Charge::Included(1)));
+    // It can also get another pause in the time that came back.
+    at(&b, 609_000);
+    let refused = b.infer_while(&lease, call(&lease, 3), &Moved(Some(610_100)), |call| {
+        rate(Some(610_050)).outcome(call, String::new())
+    });
+    assert_eq!(refused, Err(Error::Throttled(610_050)));
+}
+
+/// A coordinator that has measured how long its attempt had to wait.
+struct Moved(Option<i64>);
+
+impl CallMonitor for Moved {
+    fn allowed(&self) -> bool {
+        true
+    }
+    fn deadline(&self) -> Option<i64> {
+        self.0
+    }
+    fn left(&self) -> Option<Left> {
+        ().left()
+    }
+    fn during_reply(&self, reply: impl FnOnce() -> Outcome) -> Outcome {
+        reply()
+    }
+}
+
+/// The time can run out while the request is written down. Then it stays here,
+/// whether or not a coordinator has a say in it.
+#[test]
+fn no_request_leaves_after_the_deadline_of_that_moment() {
+    let p = Subscription {
+        provider_wait_seconds: Some(600),
+        ..plan()
+    };
+    for (deadline, after, sent) in [
+        (None, 10_099, true),
+        (None, 10_100, false),
+        (Some(20_000), 19_999, true),
+        (Some(20_000), 20_000, false),
+        // The coordinator got less than that from the plan.
+        (Some(9_000), 9_000, false),
+    ] {
+        let (_dir, b, lease) = start_plan(p);
+        b.0.lock().unwrap().after_commit = Some(after);
+        let request = call(&lease, 1);
+        let result = b.infer_while(&lease, request, &Moved(deadline), |call| {
+            demand(1, 1).outcome(call, String::new())
+        });
+        let found = (result, b.calls().unwrap());
+        let expected = match sent {
+            true => (Ok(Charge::Included(1)), 1),
+            false => (Err(Error::Expired), 0),
+        };
+        assert_eq!(found, expected, "{deadline:?} {after}");
+        let entry = b.entry(request.operation()).unwrap();
+        let proven = entry.status == Status::Settled(Charge::ProvenUnsent);
+        assert_eq!(proven, !sent, "{deadline:?} {after}");
+    }
+}
+
+/// An approval binds all of these. One for a plan of an earlier version has to
+/// stay what it was.
+#[test]
+fn only_a_plan_that_gives_time_back_has_that_in_its_approval() {
+    let p = plan();
+    let back = Subscription {
+        provider_wait_seconds: Some(600),
+        ..p
+    };
+    let field = |p: &Subscription| {
+        serde_json::to_value(p)
+            .unwrap()
+            .get("provider_wait_seconds")
+            .cloned()
+    };
+    assert_eq!(field(&p), None);
+    assert_eq!(field(&back), Some(600.into()));
+    let (_dir, b, _) = start_plan(p);
+    assert_eq!(
+        b.reserve_subscription(back, id(22)).err(),
+        Some(Error::Denied)
+    );
+    let seconds = |timeout_seconds, provider_wait_seconds| {
+        let p = Subscription {
+            timeout_seconds,
+            provider_wait_seconds,
+            ..p
+        };
+        b.reserve_subscription(p, id(22)).err() != Some(Error::Unenforceable)
+    };
+    // With the usual minute, each fits into the longest lease.
+    assert!(seconds(86_340, None) && !seconds(86_341, None));
+    assert!(seconds(85_740, Some(600)) && !seconds(85_741, Some(600)));
+    assert!(!seconds(10, Some(601)));
+}
+
+#[test]
 fn a_peer_with_time_left_can_continue_on_the_same_plan() {
     let p = plan();
     let (_dir, b, first) = start_plan(p);
@@ -1358,7 +1503,7 @@ fn an_unsent_request_preserves_both_call_budget_and_refusal_streak() {
         fn left(&self) -> Option<Left> {
             None
         }
-        fn during_reply<T>(&self, _: impl FnOnce() -> T) -> T {
+        fn during_reply(&self, _: impl FnOnce() -> Outcome) -> Outcome {
             panic!("a cancelled operation cannot be sent")
         }
     }
@@ -1508,7 +1653,7 @@ fn a_cancelled_controller_settles_the_refusal_without_stopping_the_plan() {
         fn left(&self) -> Option<Left> {
             None
         }
-        fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
+        fn during_reply(&self, reply: impl FnOnce() -> Outcome) -> Outcome {
             self.0.set(true);
             reply()
         }
@@ -1731,6 +1876,68 @@ fn only_replies_that_broke_off_leave_room_for_another_request() {
         assert_eq!(send(&b, &lease, 4, answered(1)), open);
         assert_eq!(send(&b, &peer, 5, answered(1)), (accepted, true));
     }
+}
+
+/// Until when the ledger wants to wait, and until when a new attempt has to.
+#[track_caller]
+fn waits(b: &Broker, p: Subscription) -> Option<i64> {
+    let known = b.pause(p.plan).unwrap();
+    let reserved = match b.reserve_subscription(p, id(99)) {
+        Ok(lease) => panic!("nothing in the way, {known:?}, {:?}", b.revoke(&lease)),
+        Err(Error::Throttled(until)) => Some(until),
+        Err(_) => None,
+    };
+    assert_eq!(known, reserved);
+    known
+}
+
+#[test]
+fn a_known_pause_lasts_as_long_as_no_attempt_can_start() {
+    let p = plan();
+    let other = Subscription { plan: id(77), ..p };
+    let (_dir, b, lease) = start_plan(p);
+    b.approve_subscription(other, true, true, true).unwrap();
+    assert_eq!(b.pause(p.plan), Ok(None));
+    let refused = b.infer(&lease, call(&lease, 1), rate(Some(5_000)));
+    assert_eq!(refused, Err(Error::Throttled(5_000)));
+    b.revoke(&lease).unwrap();
+    for now in [100, 4_999] {
+        at(&b, now);
+        // It belongs to the account.
+        assert_eq!([waits(&b, p), waits(&b, other)], [Some(5_000); 2]);
+    }
+    at(&b, 5_000);
+    assert_eq!(b.pause(p.plan), Ok(None));
+    b.revoke(&b.reserve_subscription(p, id(12)).unwrap())
+        .unwrap();
+
+    // Nobody waits for something that does not end with the pause.
+    at(&b, 200);
+    let sql = |text: &str| {
+        let changed = b.state().unwrap().store.db.execute(text, []);
+        assert_eq!(changed, Ok(1), "{text}");
+    };
+    let lease = b.reserve_subscription(other, id(13)).err();
+    assert_eq!(lease, Some(Error::Throttled(5_000)));
+    let account = subscription::account(p.route, id(10));
+    sql(&format!(
+        "INSERT INTO rate_stop VALUES('{account}','{}')",
+        p.plan.hex()
+    ));
+    assert_eq!([waits(&b, p), waits(&b, other)], [None, Some(5_000)]);
+    sql("UPDATE pause SET boot_id='another'");
+    assert_eq!(waits(&b, other), None);
+    let boot = b.state().unwrap().store.boot.clone();
+    sql(&format!("UPDATE pause SET boot_id='{boot}'"));
+    assert_eq!(waits(&b, other), Some(5_000));
+    b.end_window(p.route, id(10), None).unwrap();
+    assert_eq!(waits(&b, other), None);
+
+    // Without a sign-in nobody knows which pause counts.
+    b.sign_out().unwrap();
+    assert_eq!(b.pause(p.plan), Ok(None));
+    b.sign_in(window(p, 11)).unwrap();
+    assert_eq!(b.pause(p.plan), Ok(None));
 }
 
 #[test]

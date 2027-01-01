@@ -13,6 +13,7 @@ pub use provider::{Call, Left, Outcome, Provider, Simulated};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     io::Read,
     path::Path,
     sync::{Mutex, MutexGuard},
@@ -318,8 +319,16 @@ pub fn boot_ms() -> i64 {
 /// monitors only the provider wait, outside the lock and both journals.
 pub(crate) trait CallMonitor {
     fn allowed(&self) -> bool;
+    /// The deadline of the attempt at this moment, because waiting for the
+    /// provider moves it. Without a coordinator nobody waits, and the time of
+    /// the plan counts.
+    fn deadline(&self) -> Option<i64> {
+        None
+    }
     fn left(&self) -> Option<Left>;
-    fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T;
+    /// Decides right after the reply what its time means, before the record of it
+    /// can take long.
+    fn during_reply(&self, reply: impl FnOnce() -> Outcome) -> Outcome;
 }
 
 impl CallMonitor for () {
@@ -332,7 +341,7 @@ impl CallMonitor for () {
             reply: Duration::MAX,
         })
     }
-    fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
+    fn during_reply(&self, reply: impl FnOnce() -> Outcome) -> Outcome {
         reply()
     }
 }
@@ -504,7 +513,7 @@ impl Broker {
         s.check(lease.terms, request.request_cap, declared)?;
         let op = request.operation();
         let now = s.now();
-        lease.in_time(now)?;
+        lease.in_time(now, monitor.deadline())?;
         let broken = s.provider.broken.iter().filter(|(id, _)| *id == lease.id);
         let broken = broken.count() as i64;
         s.store.dispatch(lease, request, now, broken)?;
@@ -521,7 +530,7 @@ impl Broker {
         let unsent = receipt(Id::bind(("unsent", op)), Charge::ProvenUnsent);
         let valid = s
             .check(lease.terms, request.request_cap, declared)
-            .and_then(|()| lease.in_time(s.now()));
+            .and_then(|()| lease.in_time(s.now(), monitor.deadline()));
         if let Err(error) =
             valid.and_then(|()| monitor.allowed().then_some(()).ok_or(Error::Expired))
         {
@@ -587,7 +596,7 @@ impl Broker {
                 let now = s.now();
                 let current = s
                     .validate_active(lease, 1)
-                    .and_then(|()| lease.in_time(now))
+                    .and_then(|()| lease.in_time(now, monitor.deadline()))
                     .and_then(|()| monitor.allowed().then_some(()).ok_or(Error::Expired));
                 let receipt = receipt(Id::bind(("refused", op)), charge(0));
                 let error = s
@@ -596,7 +605,7 @@ impl Broker {
                 current?;
                 Err(error)
             }
-            Outcome::Unsent => {
+            Outcome::Unsent | Outcome::NoTime => {
                 s.store.record(unsent)?;
                 Err(Error::Unreachable)
             }
@@ -652,6 +661,11 @@ impl Broker {
     /// operation as a cursor. This has no provider or admission side effects.
     pub fn journal(&self, after: Option<Id>) -> Result<Vec<Entry>> {
         self.state()?.store.journal(after)
+    }
+    /// Every attempt of this plan that has a place here, named by its ID in
+    /// hexadecimal digits, and whether one of its requests can have left.
+    pub(crate) fn attempts(&self, plan: Id) -> Result<BTreeMap<String, bool>> {
+        self.state()?.store.attempts(plan)
     }
     pub fn calls(&self) -> Result<u64> {
         Ok(self.state()?.provider.calls)

@@ -74,6 +74,16 @@ pub fn refused(stop: &Stop) -> Answer {
             INTERNAL,
             "The record of the calls to providers is missing or damaged, so nothing more is sent. It lies in the folder named broker in private state. Restore it if you have a copy.",
         ),
+        Stop::OldLedger => (
+            2,
+            "invalid_artifact",
+            "This run has attempts that the record of the calls to providers does not know. So this record, the folder named broker in private state, is an older copy, and it misses calls. Nothing was asked, sent or graded. Restore it from a copy that was made after the last command. Without one this run cannot go on, but bench report still shows it. For more runs, lock a new plan with bench plan.",
+        ),
+        Stop::OldRun => (
+            2,
+            "invalid_artifact",
+            "The record of the calls to providers has calls of this plan that no run here knows. So the folder of its run is gone or an older copy, and going on would send these calls again. Nothing was asked, sent or graded. In private state, restore the folder in runs from a copy that was made after the last command. Without one, lock a new plan with bench plan.",
+        ),
         Stop::Suite(suite::Stop::Tool(_)) => (
             2,
             MISSING,
@@ -390,6 +400,8 @@ mod tests {
             Stop::Busy,
             Stop::Agent,
             Stop::Unreachable,
+            Stop::OldLedger,
+            Stop::OldRun,
         ] {
             assert_eq!(refused(&stop).0, 2, "{stop:?}");
         }

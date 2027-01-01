@@ -1,6 +1,8 @@
 mod again;
+mod copies;
 mod lost;
 mod other;
+mod pause;
 mod power;
 mod report;
 
@@ -102,6 +104,8 @@ struct Model {
     unsent: Vec<usize>,
     /// At this call the model is still at work when the time runs out.
     slow: Option<usize>,
+    /// At this call there is still no connection when the time runs out.
+    unconnected: Option<usize>,
     /// Nothing comes back before the agent is done, and only the bill is
     /// missing.
     after: bool,
@@ -136,12 +140,16 @@ impl broker::Provider for Model {
             self.calls += 1;
             return Outcome::Unsent;
         }
-        if self.slow == Some(self.calls + 1) {
+        let now = Some(self.calls + 1);
+        if self.slow == now || self.unconnected == now {
             self.calls += 1;
             while call.left().is_some_and(|left| !left.send.is_zero()) {
                 sleep(Duration::from_millis(10));
             }
-            return Outcome::Late;
+            return match self.slow == now {
+                true => Outcome::Late,
+                false => Outcome::NoTime,
+            };
         }
         broker::Provider::send(&mut |input: &str| self.reply(input), input, call)
     }
@@ -232,6 +240,7 @@ impl Visit {
                 breaks: vec![],
                 unsent: vec![],
                 slow: None,
+                unconnected: None,
                 after: false,
                 told: Rc::default(),
                 stuck: None,
@@ -959,8 +968,11 @@ fn two_first_runs_share_one_ledger() {
     assert!(visit.model.connected == 0 && missing(&bench.dir()));
     assert!(missing(&place.with_file_name("new_broker")));
 
+    // Nothing of that yes is left, because it did not lead to a run.
     held.take();
-    let shown = bench.go(How::First, &mut Visit::alone()).unwrap();
+    let stop = bench.go(How::First, &mut Visit::alone()).err();
+    assert!(matches!(stop, Some(Stop::Unattended)), "{stop:?}");
+    let shown = bench.go(How::First, &mut Visit::saying(true)).unwrap();
     assert_eq!(shown.code, Some(0));
 }
 
@@ -1239,12 +1251,13 @@ Also seen  Names of this computer. An agent can read and send them:
            but they identify this computer across runs.
 Runs       6, each for up to 15 min and 40 calls to the model
            and up to 6 more if a limit of the provider ends one
+           Each can take 10 min more if it waits for the provider, so 25 min
 Repeats    If a reply breaks off, the same request is sent again, at most twice in
-           a row and 10 times in each run. Both the broken call and the new one can
+           a row and 9 times in each run. Both the broken call and the new one can
            use up allowance or cost extra.
 Grades     If other programs on this computer get in the way, a result is graded again
            after the last run. No result is graded more than 3 times, for any arm.
-At most    600 calls in 3 h, plus the checks
+At most    600 calls in 5 h, plus the checks
 Costs      You declare this as a subscription. It can still cost extra, for example
            when the included usage is used up. This program cannot prevent that.
 Connection A stand-in that costs nothing.
@@ -1265,7 +1278,7 @@ Keeps      Edits, answers and grades in private state, and this permission.",
     let screen = screen::screen(&bench.id, &job, &[]);
     for line in [
         "Model      example/Model-1.5, effort not set, the provider decides",
-        "At most    300 calls in 1 h 30 min, plus the checks",
+        "At most    300 calls in 2 h 30 min, plus the checks",
     ] {
         assert!(screen.lines().any(|shown| shown == line), "{screen}");
     }

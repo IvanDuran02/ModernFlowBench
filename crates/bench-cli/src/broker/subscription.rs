@@ -2,7 +2,8 @@
 //! one plan. No account lookup, credential or provider guarantee is involved.
 use super::*;
 use modernflowbench_core::suite::{
-    MAX_BROKEN_REPLIES, MAX_LEASE_SECONDS, MAX_OPERATIONS, TRIAL_GRACE_SECONDS,
+    MAX_BROKEN_REPLIES, MAX_LEASE_SECONDS, MAX_OPERATIONS, PROVIDER_WAIT_SECONDS,
+    TRIAL_GRACE_SECONDS,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 
@@ -22,15 +23,52 @@ pub struct Subscription {
     /// Covers both for every attempt.
     pub plan_calls: i64,
     pub timeout_seconds: u64,
+    /// Waiting for the provider moves the deadline of an attempt this far. An
+    /// approval for a plan of an earlier version stays what it was without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_wait_seconds: Option<u64>,
 }
 
 /// A lease covers preparation and cleanup as well as the attempt. Only the
-/// attempt's own deadline is relevant to the response to a rate limit.
+/// attempt's own time is relevant to the response to a rate limit.
 #[derive(Clone, Copy)]
 pub(super) struct Grant {
     pub binding: Id,
-    pub timeout_ms: i64,
-    pub deadline: i64,
+    timeout_ms: i64,
+    /// What waiting for the provider can add to it.
+    back_ms: i64,
+    /// The end of the attempt if it never has to wait.
+    deadline: i64,
+    /// No wait moves it beyond this.
+    last: i64,
+}
+
+impl Grant {
+    fn start(&mut self, began: i64) {
+        self.deadline = began.saturating_add(self.timeout_ms);
+        self.last = self.deadline.saturating_add(self.back_ms);
+    }
+
+    /// What this attempt or its plan makes of a pause that somebody has got.
+    pub(super) fn pause(&self, now: i64, until: i64) -> Pause {
+        if until < self.last {
+            Pause::Fits
+        } else if until.saturating_sub(now) < self.timeout_ms + self.back_ms {
+            Pause::TooLate
+        } else {
+            Pause::Never
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pause {
+    /// There is time left after it.
+    Fits,
+    /// Only a new attempt would have time for it.
+    TooLate,
+    /// No attempt of this plan has.
+    Never,
 }
 
 impl Lease {
@@ -42,14 +80,16 @@ impl Lease {
     /// For direct broker calls the attempt starts when the lease is reserved.
     pub(crate) fn begin_attempt(&mut self, began: i64) {
         if let Some(grant) = &mut self.subscription {
-            grant.deadline = began
-                .saturating_add(grant.timeout_ms)
-                .min(self.terms.deadline_boot_ms);
+            grant.start(began);
+            grant.deadline = grant.deadline.min(self.terms.deadline_boot_ms);
+            grant.last = grant.last.min(self.terms.deadline_boot_ms);
         }
     }
 
-    pub(super) fn in_time(&self, now: i64) -> Result<()> {
-        if self.subscription.is_some_and(|grant| now >= grant.deadline) {
+    /// `moved` is the current deadline if a coordinator measures the waits.
+    pub(super) fn in_time(&self, now: i64, moved: Option<i64>) -> Result<()> {
+        let over = |grant: Grant| now >= moved.unwrap_or(grant.deadline).min(grant.last);
+        if self.subscription.is_some_and(over) {
             return Err(Error::Expired);
         }
         Ok(())
@@ -72,6 +112,10 @@ impl Subscription {
         Id::bind(("subscription-2", self))
     }
 
+    fn back_seconds(&self) -> u64 {
+        self.provider_wait_seconds.unwrap_or(0)
+    }
+
     fn check(&self, state: &State) -> Result<Session> {
         if !state.store.subscriptions {
             return Err(Error::Version);
@@ -80,7 +124,9 @@ impl Subscription {
             || !(1..=MAX_OPERATIONS as i64).contains(&self.calls_per_attempt)
             || !(0..=MAX_BROKEN_REPLIES as i64).contains(&self.broken_per_attempt)
             || self.plan_calls < self.calls_per_attempt + self.broken_per_attempt
-            || !(1..=MAX_LEASE_SECONDS - TRIAL_GRACE_SECONDS).contains(&self.timeout_seconds)
+            || self.back_seconds() > PROVIDER_WAIT_SECONDS
+            || !(1..=MAX_LEASE_SECONDS - TRIAL_GRACE_SECONDS - self.back_seconds())
+                .contains(&self.timeout_seconds)
         {
             return Err(Error::Unenforceable);
         }
@@ -160,20 +206,23 @@ impl Broker {
     }
 
     /// Bind a fresh attempt to the current account window. The lease starts
-    /// now. A wait never extends its deadline.
+    /// now and ends after the longest possible attempt. A wait only moves the
+    /// deadline of the attempt inside of it.
     pub fn reserve_subscription(&self, plan: Subscription, attempt: Id) -> Result<Lease> {
         let mut s = self.state()?;
         let session = plan.check(&s)?;
         let login = s.login.ok_or(Error::Denied)?;
         let now = s.now();
-        let lifetime = plan.timeout_seconds as i64 * 1000;
-        let grant = Grant {
+        let mut grant = Grant {
             binding: plan.binding(),
-            timeout_ms: lifetime,
-            deadline: now.checked_add(lifetime).ok_or(Error::Expired)?,
+            timeout_ms: plan.timeout_seconds as i64 * 1000,
+            back_ms: plan.back_seconds() as i64 * 1000,
+            deadline: 0,
+            last: 0,
         };
+        grant.start(now);
         let deadline = grant
-            .deadline
+            .last
             .checked_add(TRIAL_GRACE_SECONDS as i64 * 1000)
             .ok_or(Error::Expired)?;
         let t = Terms {
@@ -196,6 +245,31 @@ impl Broker {
             settle_by_boot_ms: deadline,
         };
         s.store.reserve(t, now, login, Some(grant))
+    }
+
+    /// Until when the provider accepts no other attempt of this plan. This only
+    /// looks, with the rule that [`Self::reserve_subscription`] waits by. That
+    /// one also names whatever else is in the way. Only a call begins a pause.
+    pub fn pause(&self, plan: Id) -> Result<Option<i64>> {
+        let s = self.state()?;
+        let Some(session) = s.session else {
+            return Ok(None);
+        };
+        let (db, boot) = (&s.store.db, &s.store.boot);
+        let pool = account(session.route, session.window);
+        // A wait would not help a plan that is stopped.
+        if stopped(db, &pool, plan, boot)?.is_some()
+            || !db
+                .prepare("SELECT 1 FROM pause WHERE account_pool=?")?
+                .exists([&pool])?
+        {
+            return Ok(None);
+        }
+        match ledger::check_pool(db, &pool, "calls", i64::MAX, s.now(), boot) {
+            Err(Error::Throttled(until)) => Ok(Some(until)),
+            Err(error @ (Error::Storage | Error::Busy)) => Err(error),
+            _ => Ok(None),
+        }
     }
 
     /// Consent and login must cover handoff. The controller checks the
@@ -221,14 +295,13 @@ impl Broker {
         Ok(record())
     }
 
-    /// Check a peer's pause against the live worker's deadline before
-    /// preparing a reply. The final dispatch repeats this under the lock.
+    /// Check a peer's pause against the time of the live worker before
+    /// preparing a reply. The final dispatch repeats this under the lock. The
+    /// caller knows its deadline, which moves during a wait.
     pub(crate) fn subscription_ready(&self, lease: &Lease) -> Result<()> {
         let s = self.state()?;
         let status = s.lease_status(lease, 1, false);
-        let now = s.now();
-        lease.in_time(now)?;
-        s.store.dispatch_status(lease, now, status)
+        s.store.dispatch_status(lease, s.now(), status)
     }
 
     /// Trusted observation before launch or between calls. Accepted replies
@@ -388,13 +461,13 @@ pub(super) fn refused(
             // The pause is shared even when the original caller can no
             // longer use the answer. Only a live attempt can stop its plan.
             let grant = lease.subscription.ok_or(Error::Denied)?;
-            if active && (delay.is_none() || until.saturating_sub(now) >= grant.timeout_ms) {
-                return stop_plan(db, lease);
+            match grant.pause(now, until) {
+                _ if !active => Ok(Error::Throttled(until)),
+                Pause::Never => stop_plan(db, lease),
+                _ if delay.is_none() => stop_plan(db, lease),
+                Pause::TooLate => Ok(Error::RetryTooLate(until)),
+                Pause::Fits => Ok(Error::Throttled(until)),
             }
-            if active && until >= grant.deadline {
-                return Ok(Error::RetryTooLate(until));
-            }
-            Ok(Error::Throttled(until))
         }
     }
 }

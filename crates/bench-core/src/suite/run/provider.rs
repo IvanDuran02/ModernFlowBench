@@ -211,19 +211,19 @@ pub struct ProviderReport {
     pub retry_of: Option<Namespace>,
     pub gap_ms: Measure<u64>,
     pub allowance_wait_ms: Measure<u64>,
-    /// Only a limit that ended this attempt. A later timeout after a wait
-    /// is infrastructure trouble but cannot authorize a repeat.
+    /// Only a limit that ended this attempt. A timeout never authorizes a
+    /// repeat, not even one that a wait excuses.
     pub provider_limit: Option<ProviderLimit>,
     pub observed: ObservedControls,
     pub calls: Vec<ProviderCall>,
 }
 
 impl ProviderReport {
-    /// A part of the time went to limits, a missing connection or replies that
-    /// broke off. Then running out of time is no result of the worker.
+    /// How much of the time went to limits, a missing connection or replies that
+    /// broke off. What that means for a timeout is up to the plan.
     #[must_use]
-    pub fn waited(&self) -> bool {
-        self.allowance_wait_ms.value().is_some_and(|&ms| ms > 0)
+    pub fn waited_ms(&self) -> u64 {
+        self.allowance_wait_ms.value().copied().unwrap_or_default()
     }
 
     /// This attempt could not go on, because its replies kept breaking off.

@@ -499,7 +499,7 @@ fn main() {
             code, screen, out, asked = person(keys=b"y\n", step=plan, when=LOCK)
             assert asked and code == 0, screen
             for text in [b"Trying every task in every arm, at most 24 builds in ", b"Tasks      free_tenth\n           price_cap\n",
-                         b"Model      example/Model-1.5, effort high", b"At most    480 calls to the model in 3 h",
+                         b"Model      example/Model-1.5, effort high", b"At most    480 calls to the model in 5 h",
                          b"Nothing was sent, and no agent has started."]:
                 assert text in screen, screen
             carried = b"Packages   The 2 registry packages of the prepared project, read-only."

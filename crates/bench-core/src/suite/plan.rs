@@ -21,6 +21,12 @@ const MAX_CELLS: u64 = 50_000;
 pub const MAX_LEASE_SECONDS: u64 = 86_400;
 /// How much longer than its worker a sandbox may live without a coordinator.
 pub const TRIAL_GRACE_SECONDS: u64 = 60;
+/// How much time an attempt gets back at most if it has to wait for its
+/// provider. Every new subscription plan has this number, and nobody can set it.
+pub const PROVIDER_WAIT_SECONDS: u64 = 600;
+/// The longest time for the work of an attempt in such a plan.
+pub const MAX_TIMEOUT_SECONDS: u64 =
+    MAX_LEASE_SECONDS - TRIAL_GRACE_SECONDS - PROVIDER_WAIT_SECONDS;
 
 /// Private route pins. Only explicit subscription plans carry these.
 /// A plan declaration gives no authority to send a request.
@@ -41,6 +47,11 @@ pub struct Subscription {
     /// earlier versions only have the short name in [`Request::expected`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Waiting for the provider moves the deadline of an attempt this far. In
+    /// plans of earlier versions a wait uses up the time of the attempt, and
+    /// each timeout after one is excused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_wait_seconds: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +81,14 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription: Option<Subscription>,
     pub fail_on_new_regression: bool,
+}
+
+impl Config {
+    /// What waiting for the provider can add to the time of an attempt.
+    fn wait_seconds(&self) -> u64 {
+        let route = self.subscription.as_ref();
+        route.and_then(|r| r.provider_wait_seconds).unwrap_or(0)
+    }
 }
 
 impl Default for Config {
@@ -148,6 +167,13 @@ impl Request {
             require(
                 route.model.as_deref().is_none_or(super::run::spelled),
                 "model name",
+            )?;
+            require(
+                matches!(
+                    route.provider_wait_seconds,
+                    None | Some(PROVIDER_WAIT_SECONDS)
+                ),
+                "provider_wait_seconds",
             )?;
             require(
                 self.expected.model_id.is_some() && self.expected.harness_id.is_some(),
@@ -433,10 +459,13 @@ impl Suite {
         request: Request,
         driver: &mut dyn Driver,
     ) -> Result<Draft> {
-        let format = if request.config.subscription.is_some() {
-            Format::Subscription
-        } else {
-            Format::Current
+        let format = match &request.config.subscription {
+            // Only plans of earlier versions can be without it.
+            Some(route) if route.provider_wait_seconds.is_none() => {
+                return Err(Refusal::Config("provider_wait_seconds"));
+            }
+            Some(_) => Format::Subscription,
+            None => Format::Current,
         };
         self.propose_as(
             components,
@@ -672,7 +701,8 @@ impl Draft {
     /// `confirmed` is the digest that a person approved.
     pub fn lock(self, confirmed: &str) -> Result<Locked> {
         let config = &self.index.request.config;
-        if config.timeout_seconds > MAX_LEASE_SECONDS - TRIAL_GRACE_SECONDS {
+        let longest = MAX_LEASE_SECONDS - TRIAL_GRACE_SECONDS - config.wait_seconds();
+        if config.timeout_seconds > longest {
             return Err(Refusal::Config("timeout_seconds"));
         }
         if config.max_workers != 1 {
@@ -744,6 +774,23 @@ impl Locked {
     #[must_use]
     pub fn timeout_seconds(&self) -> u64 {
         self.draft.index.request.config.timeout_seconds
+    }
+    /// How long a trial can take at most, with the time that it gets back for
+    /// waiting. Sandbox and approval have to last that long.
+    #[must_use]
+    pub fn longest_seconds(&self) -> u64 {
+        self.timeout_seconds() + self.draft.index.request.config.wait_seconds()
+    }
+    /// How much of this waiting time a trial gets back.
+    #[must_use]
+    pub fn given_back_ms(&self, waited_ms: u64) -> u64 {
+        waited_ms.min(1000 * self.draft.index.request.config.wait_seconds())
+    }
+    /// Whether running out of time after such a wait says nothing about the
+    /// worker, because it did not have its full time for the work.
+    #[must_use]
+    pub fn excuses(&self, waited_ms: u64) -> bool {
+        waited_ms > self.given_back_ms(waited_ms)
     }
     #[must_use]
     pub fn prompt(&self, task: &str) -> Option<&str> {
@@ -901,22 +948,31 @@ fn old_example(format: Format, detailed: bool, digest: &str) -> Locked {
 /// The subscription example with the first activity rules.
 #[cfg(test)]
 pub(super) fn first_subscription() -> Locked {
-    use super::fixture::{Fixture, Parcel, subscription_request};
+    use super::{activity::original_digest, fixture::subscription_request};
+    without_provider_wait(subscription_request(), &original_digest())
+}
+
+/// What earlier versions have locked for this request. They did not know that
+/// waiting for the provider can move the deadline of an attempt.
+#[cfg(any(test, feature = "fixture-tests"))]
+pub(super) fn without_provider_wait(mut request: Request, rules: &str) -> Locked {
+    use super::fixture::{Fixture, Parcel};
+    let route = request.config.subscription.as_mut().unwrap();
+    route.provider_wait_seconds = None;
     let fixture = Fixture::load();
     let components = fixture.0["components"].to_string();
-    let rules = super::activity::original_digest();
     let suite = fixture.suite(&mut Parcel).unwrap();
     let draft = suite.propose_as(
         components.as_bytes(),
-        subscription_request(),
+        request,
         &mut Parcel,
         Format::Subscription,
         true,
-        Some(&rules),
+        Some(rules),
     );
-    let draft = draft.unwrap();
-    let digest = draft.digest().to_owned();
-    draft.lock(&digest).unwrap()
+    let digest = draft.as_ref().unwrap().digest().to_owned();
+    let objects = draft.unwrap().lock(&digest).unwrap().objects();
+    Locked::reopen(&digest, |id| Some(objects.get(id)?.to_vec())).unwrap()
 }
 
 #[cfg(test)]

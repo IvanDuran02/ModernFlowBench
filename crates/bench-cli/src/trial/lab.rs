@@ -793,9 +793,8 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         session,
         heard: Default::default(),
         halt: &|_| true,
-        deadline: boot_ms() + 30_000,
-        last_reply: i64::MAX,
-        offline: None,
+        after: 60_000,
+        offline: Default::default(),
         breaks: Default::default(),
         cancel: &cancel,
         timing: Default::default(),
@@ -805,7 +804,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         summary: None,
         operations: 0,
         recorder: None,
-        watch: Watch::new(Reading::now()),
+        watch: Watch::new(Reading::now(), TimeLimit::at(boot_ms() + 30_000)),
     };
     let task = wire::task(wire::SCRIPT, session, None, "prompt").unwrap();
     assert_eq!(talk.run(&task, None), Ok("done".into()));
@@ -1421,7 +1420,7 @@ fn a_conflicting_service_is_never_stopped() {
         refused,
         Err(Error::Admission(crate::admission::Error::Group))
     ));
-    assert!(!sentinel.ended(&Watch::new(Reading::now())));
+    assert!(!sentinel.ended(&Watch::new(Reading::now(), TimeLimit::at(i64::MAX))));
     assert_eq!(sentinel.stop(None).unwrap().proof, Proof::Emptied);
     assert_eq!(runner.turn().unwrap().unwrap().cell, 0);
 }
@@ -2005,7 +2004,9 @@ fn a_subscription_pause_cannot_extend_to_a_late_wakeup() {
         assert!(trial.report().paused_ms.unwrap() >= 3000);
         let provider = trial.provider().unwrap();
         assert_eq!(provider.provider_limit, None);
-        assert!((1..=1000).contains(provider.allowance_wait_ms.value().unwrap()));
+        // The time in which it was stopped is no wait, even if the pause
+        // would have gone on then.
+        assert!(*provider.allowance_wait_ms.value().unwrap() < 500);
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
         return;
     }
@@ -2026,6 +2027,50 @@ fn a_subscription_pause_cannot_extend_to_a_late_wakeup() {
     sleep(Duration::from_millis(3500));
     kill_process(pid, Signal::CONT).unwrap();
     assert!(child.wait().unwrap().success());
+}
+
+/// Neither the sandbox nor the approval may end before the moved deadline.
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_worker_gets_the_time_of_a_pause_back() {
+    use tests::subscriptions::{accepted, next};
+    for (sleep, end) in [(1, End::Collected), (60, End::Timeout)] {
+        let script = worker(&format!(
+            "open('src/parcel.c', 'a').write(infer(1, 'edit'))\ntime.sleep({sleep})\nanswer('done')"
+        ));
+        let plan = subscription_plan(&script, 3);
+        let scratch = Scratch::new();
+        let (mut runner, _ledger, broker, _) = subscribed(&scratch.0.join("run"), &plan, &script);
+        // It goes on when its own time would already be over.
+        let mut refused = false;
+        let trial = next(&mut runner, &broker, |_| {
+            if refused {
+                return (accepted(1).0, "/* late */".into());
+            }
+            refused = true;
+            let retry_at_boot_ms = Some(boot_ms() + 3000);
+            let limit = broker::Refusal::Rate { retry_at_boot_ms };
+            (broker::Simulated::Refused(limit), String::new())
+        })
+        .unwrap();
+        assert_eq!(trial.report().end, end);
+        let provider = trial.provider().unwrap();
+        assert_eq!(provider.provider_limit, None);
+        let waited = *provider.allowance_wait_ms.value().unwrap();
+        assert!((2500..=3000).contains(&waited), "{waited}");
+        let duration = trial.report().duration_ms.unwrap();
+        assert!(duration > 3500, "{duration}");
+        if end == End::Timeout {
+            assert!((3000 + waited..8500).contains(&duration), "{duration}");
+        } else {
+            let work = &trial.result().unwrap().files()["src/parcel.c"];
+            assert!(work.bytes().ends_with(b"/* late */"));
+        }
+        assert_eq!(
+            (runner.turn().unwrap().unwrap().cell, broker.calls()),
+            (1, Ok(2))
+        );
+    }
 }
 
 #[test]

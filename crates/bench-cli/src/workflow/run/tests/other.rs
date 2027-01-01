@@ -1,6 +1,6 @@
 //! An answer that names another model than the plan ends the run.
 use super::{
-    report::{copy, counted, read},
+    report::{copy, counted, keep_plan, read},
     *,
 };
 
@@ -208,7 +208,6 @@ fn a_report_says_that_another_model_answered() {
     assert!(text.lines().any(|found| found == line), "{text}");
     // The scripts that calculate the report again keep all of this.
     report.export(&root.join("open")).unwrap();
-    let record = plan.objects().get(plan.draft().digest()).unwrap().to_vec();
-    fs::write(root.join("plan.json"), record).unwrap();
+    keep_plan(&plan, &root);
     copy(bench.state(), &root.join("state"));
 }

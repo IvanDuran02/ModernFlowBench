@@ -718,6 +718,7 @@
         "settings_digest": { "$ref": "#/$defs/sha" },
         "repository": { "const": "none" },
         "calls_per_attempt": { "type": "integer", "minimum": 1, "maximum": 10000 },
+        "provider_wait_seconds": { "const": 600 },
         "max_retries": { "enum": [0, 1] },
         "model": { "type": "string", "pattern": "^[!-~]{1,128}$" }
       }
@@ -735,7 +736,9 @@
         "max_spend_usd_micros": { "type": "null" },
         "fail_on_new_regression": { "type": "boolean" },
         "subscription": { "$ref": "#/$defs/subscription" }
-      }
+      },
+      "if": { "properties": { "subscription": { "required": ["provider_wait_seconds"] } } },
+      "then": { "properties": { "timeout_seconds": { "maximum": 85740 } } }
     },
     "policy2": {
       "type": "object", "additionalProperties": false,

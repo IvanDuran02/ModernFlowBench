@@ -419,12 +419,14 @@ with tempfile.TemporaryDirectory() as folder:
     for wrong in [[], plan[:4], plan[2:], plan + plan[:2], [*plan, "--yes", "y"], [*plan[:5], ""], ["--suite", absent, *plan[2:]],
                   ["--suite", f"suite_{absent[1:]}", *plan[2:]],
                   *([*plan, "--profiles", names] for names in ["ordinary", "bare,current", "ordinary,ordinary", "ordinary,best", "ordinary,"]),
-                  *([*plan, flag, number] for flag, number in [("--repetitions", "0"), ("--repetitions", "101"), ("--repetitions", "x"),
-                                                               ("--timeout-seconds", "0"), ("--timeout-seconds", "86341")])]:
+                  *([*plan, flag, number] for flag, number in [("--repetitions", "0"), ("--repetitions", "101"), ("--repetitions", "x")])]:
         call(*wrong, step="plan", reason="usage")
+    for seconds in ["0", "85741", "x"]:
+        message = call(*plan, "--timeout-seconds", seconds, step="plan", reason="usage")["message"]
+        assert "85740" in message, message
     for flag in ["--config", "--max-workers", "--max-spend-usd-micros", "--fail-on-new-regression"]:
         call(*plan, flag, "1", step="plan", reason="unsupported")
-    for more in [[], ["--profiles", "current,ordinary", "--repetitions", "100", "--timeout-seconds", "86340"]]:
+    for more in [[], ["--profiles", "current,ordinary", "--repetitions", "100", "--timeout-seconds", "85740"]]:
         message = call(*plan, *more, step="plan", reason="invalid_artifact")["message"]
         assert "bench suite freeze" in message, message
     # An unknown plan or run is refused before any question.

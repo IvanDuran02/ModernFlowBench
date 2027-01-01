@@ -24,7 +24,7 @@ fn brief(outcome: &Outcome) -> String {
         }
         Outcome::Refused(refusal) => format!("{refusal:?}"),
         Outcome::Unsent => "unsent".into(),
-        Outcome::Late { .. } => "late".into(),
+        Outcome::Late => "late".into(),
         Outcome::Broken { retry_at_boot_ms } => format!("broken {retry_at_boot_ms:?}"),
         Outcome::Uncertain { retry_at_boot_ms } => format!("uncertain {retry_at_boot_ms:?}"),
     }
@@ -219,6 +219,80 @@ fn remote_answer_counts_only_with_proof() {
     }
 }
 
+/// The time ran out during this reply. The model wrote all the time.
+fn late(body: impl ToString) -> Sent {
+    let word = |text: &str| json!({"choices":[{"delta":{"content":text}}]});
+    let [first, last] = ["a", "b"].map(|text| format!("data: {}\n\n", word(text)));
+    let mut body = first + &body.to_string();
+    let early = body.len();
+    body += &last;
+    Sent::Late {
+        came: vec![(-1, early), (2_000, body.len())],
+        body: body.into(),
+    }
+}
+
+#[test]
+fn remote_model_that_is_still_writing_was_too_slow() {
+    let event = |value: Value| format!("data: {value}\n\n");
+    let named = |case, detail: &str, outcome: &str| (case, detail.into(), outcome.into());
+    let nothing = "uncertain None";
+    let slow = named(Case::Slow, "", nothing);
+    let usage = |source: &str| {
+        let bill = json!({"billing_source":source,"allowance":0.002});
+        event(json!({"choices":[],"usage":{"cost":0,"opencode":bill}}))
+    };
+    let key = planted();
+    let halves = <[&str; 2]>::from(key.split_at(9))
+        .map(|half| event(json!({"choices":[{"delta":{"refusal":half}}]})));
+    for (sent, expected) in [
+        (late(""), named(Case::StillWriting, "", "late")),
+        (
+            late(": keep-alive\n\n"),
+            named(Case::StillWriting, "", "late"),
+        ),
+        // The provider has failed, or nobody knows this form.
+        (late(event(json!({"error":{"message":"x"}}))), slow.clone()),
+        (
+            late(event(json!({"choices":[{"delta":{"new":1}}]}))),
+            slow.clone(),
+        ),
+        (late(event(json!({"choices":[5]}))), slow.clone()),
+        // These stop the run, whatever else is true.
+        (
+            late(usage("balance")),
+            named(
+                Case::PaidOutside,
+                "usage.opencode.billing_source",
+                "billed 0 \"\"",
+            ),
+        ),
+        (
+            late(
+                usage("go")
+                    .replace("cost", "price")
+                    .replace("billing_source", "x")
+                    + "data: \"cost\"\n\n",
+            ),
+            named(Case::NoBill, "usage.cost", nothing),
+        ),
+        (late(halves.concat()), named(Case::KeyReturned, "", nothing)),
+    ] {
+        let what = format!("{sent:?}");
+        assert_eq!(judged(sent), expected, "{what}");
+    }
+    // An error in one piece, whose end never came.
+    let error = json!({"error":{"type":"overloaded","message":"x"}}).to_string();
+    for body in ["", "<html>", &error[..error.len() - 1]] {
+        let came = vec![(-1, body.len() / 2), (2_000, body.len())];
+        let body = body.into();
+        assert_eq!(judged(Sent::Late { body, came }), slow);
+    }
+    // The same key also ends a reply that broke off.
+    let broken = Sent::Unknown(Reason::Curl(Some(56)), halves.concat().into());
+    assert_eq!(judged(broken), named(Case::KeyReturned, "", nothing));
+}
+
 /// The provider's text can quote the request or name the account.
 #[test]
 fn remote_refusal_shows_only_a_plain_name_of_the_provider() {
@@ -325,6 +399,10 @@ fn remote_bill_from_outside_counts_whatever_happened_to_the_reply() {
                 Sent::Unknown(Reason::Curl(Some(56)), part.to_vec()),
                 Sent::Unknown(Reason::Curl(Some(28)), part.to_vec()),
                 Sent::Unknown(Reason::Stopped, part.to_vec()),
+                Sent::Late {
+                    body: part.to_vec(),
+                    came: vec![(-1, size / 2), (2_000, size)],
+                },
             ] {
                 let what = format!("{size} {sent:?}");
                 let (case, _, outcome) = judged(sent);

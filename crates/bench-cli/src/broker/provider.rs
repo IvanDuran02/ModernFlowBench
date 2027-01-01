@@ -92,16 +92,13 @@ pub enum Outcome {
     /// up connecting after some seconds. The caller tries again, and it counts
     /// how long there has been no connection only between two tries.
     Unsent,
-    /// The whole request has left, and the connection was provably alive after
-    /// the deadline, because something from the provider arrived once
-    /// `Left::send` was zero. It never broke. Only the complete reply is
+    /// The model was provably still writing when `Left::send` became zero: a
+    /// part of its own output arrived shortly before that and again some time
+    /// after it. The connection never broke. Only the complete reply is
     /// missing, so the model was too slow. What the call has used is as open
-    /// as below. Report it when nobody waits any more, and never in doubt.
-    Late {
-        /// A part of the reply itself had come, not only a header or a
-        /// keepalive. It changes nothing but the explanation.
-        answering: bool,
-    },
+    /// as below. Report it when nobody waits any more, and never in doubt. A
+    /// sign of life from a server in between proves nothing.
+    Late,
     /// The request may have left, but its complete reply can no longer arrive.
     /// The connection broke or stayed dead, the reply ended too early, or the
     /// provider reported an error of its own. A throttle without proof belongs

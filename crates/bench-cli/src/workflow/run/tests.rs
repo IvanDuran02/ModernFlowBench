@@ -112,7 +112,7 @@ impl broker::Provider for Model {
             while call.left().is_some_and(|left| !left.send.is_zero()) {
                 sleep(Duration::from_millis(10));
             }
-            return Outcome::Late { answering: true };
+            return Outcome::Late;
         }
         broker::Provider::send(&mut |input: &str| self.reply(input), input, call)
     }

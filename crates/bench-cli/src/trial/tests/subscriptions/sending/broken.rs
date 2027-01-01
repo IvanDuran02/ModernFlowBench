@@ -288,7 +288,7 @@ fn a_model_can_still_be_too_slow_after_a_broken_reply() {
                 return broke(None);
             }
             sending_ends(call);
-            Outcome::Late { answering: true }
+            Outcome::Late
         });
         let trial = try_next(&mut runner, &broker, &mut provider, &never());
         assert_eq!(outcomes(&trial), [Broken, Uncertain]);

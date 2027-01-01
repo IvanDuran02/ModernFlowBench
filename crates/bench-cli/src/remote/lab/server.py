@@ -44,6 +44,12 @@ def stream(connection, what):
     if what == "silent":
         time.sleep(60)
     connection.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    if what in ("writing", "alive"):
+        for n in range(300):
+            word = what == "writing" or n < 15
+            text = b'data: {"choices":[{"delta":{"content":"x"}}]}\n\n' if word else b": keep-alive\n\n"
+            connection.sendall(b"%x\r\n%s\r\n" % (len(text), text))
+            time.sleep(0.2)
     for _ in range(300 if what == "endless" else 3):
         connection.sendall(b"a\r\ndata: {}\n\n\r\n")
         time.sleep(0.2)

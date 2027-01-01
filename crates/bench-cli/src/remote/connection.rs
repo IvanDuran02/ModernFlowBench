@@ -113,7 +113,8 @@ impl run::Provider for Connection {
                 "If \"Use balance\" is on, a call can cost extra once the included",
                 "usage is used up. Turn it off on the page of OpenCode Go. This",
                 "program stops as soon as a reply says that its call cost extra. A",
-                "reply that breaks off cannot say so. That can happen several times.",
+                "reply that breaks off or comes too late cannot say so. That can",
+                "happen several times.",
                 &format!("Every request names this program as {agent},"),
                 "and each run has an ID of its own.",
             ]

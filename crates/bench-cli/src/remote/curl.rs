@@ -1,6 +1,6 @@
 use super::Key;
 use crate::{
-    broker::{Id, Left},
+    broker::{Id, Left, boot_ms},
     prepare::{Error, Installation, Tools},
 };
 use rustix::{
@@ -61,6 +61,14 @@ pub enum Sent {
     /// These are the bytes that came. They can end anywhere and contain the
     /// key, so they are only good for finding out who paid.
     Unknown(Reason, Vec<u8>),
+    /// The same, because nobody waits any more after the deadline.
+    Late {
+        body: Vec<u8>,
+        /// When how many of these bytes were here, in milliseconds after the
+        /// deadline. Before that it is negative. The clock goes on while the
+        /// computer sleeps.
+        came: Vec<(i64, usize)>,
+    },
 }
 
 /// Our own names. The provider's text and curl's messages are never shown.
@@ -174,8 +182,13 @@ impl Sender {
         // until `connects` at most, and only then a request can still start.
         let mut handed = false;
         let mut connects = Instant::now();
+        let (mut came, mut deadline, mut passed) = (Vec::new(), i64::MIN, false);
         loop {
+            let before = reply.bytes.len();
             let open = reply.read() | report.read();
+            if reply.bytes.len() > before {
+                came.push((boot_ms(), reply.bytes.len()));
+            }
             if reply.over || report.over {
                 let reason = if reply.over {
                     Reason::TooLarge
@@ -190,10 +203,25 @@ impl Sender {
                 }
                 return self.judge(status, &report.bytes, reply.bytes);
             }
-            let asked = Instant::now();
+            let (asked, asked_ms) = (Instant::now(), boot_ms());
             let Some(now) = left().filter(|now| !now.reply.is_zero()) else {
-                return ended(handed, Reason::Stopped, reply.bytes);
+                if !passed {
+                    return ended(handed, Reason::Stopped, reply.bytes);
+                }
+                came.iter_mut().for_each(|(at, _)| *at -= deadline);
+                return Sent::Late {
+                    body: reply.bytes,
+                    came,
+                };
             };
+            if now.send.is_zero() {
+                passed = true;
+            } else {
+                // Not when we notice that it has passed. Until then something
+                // can come, and it would look like it came before.
+                let send = now.send.as_millis().try_into().unwrap_or(i64::MAX);
+                deadline = deadline.max(asked_ms.saturating_add(send));
+            }
             if now.send.is_zero() && handed && reply.bytes.is_empty() && Instant::now() < connects {
                 // curl's clock stands still while the computer sleeps. It would
                 // go on connecting and send the request after the deadline.

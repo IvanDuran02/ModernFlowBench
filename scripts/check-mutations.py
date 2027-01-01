@@ -5665,7 +5665,7 @@ CASES = [
      "launch_only_uses_the_confined_helper"),
     ("cli", "prepare/linux.rs", "\"--remount-ro\"", "\"--dir\"",
      "launch_only_uses_the_confined_helper"),
-    ("cli", "prepare/linux.rs", ".arg(\"--ro-bind\")\n    .arg(source)", ".arg(\"--bind\")\n    .arg(source)",
+    ("cli", "prepare/linux.rs", ".arg(\"--ro-bind\")\n        .arg(source)", ".arg(\"--bind\")\n        .arg(source)",
      "launch_only_uses_the_confined_helper"),
     ("cli", "prepare/linux.rs", "run.arg(\"--ro-bind\").arg(path)", "run.arg(\"--bind\").arg(path)",
      "launch_only_uses_the_confined_helper"),

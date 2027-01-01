@@ -486,10 +486,17 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
     assert_ne!(pin, confirmed);
     let mut room = capacity();
     room.available.processes = 99;
-    assert!(matches!(
-        smaller.build_with(&pin, &store, room, |_, _, _, _| panic!("too large")),
-        Err(Error::Capacity(_))
-    ));
+    let short = supervisor::Lack {
+        pool: supervisor::Pool::Processes,
+        needs: 100,
+        free: 99,
+    };
+    assert_eq!(
+        smaller
+            .build_with(&pin, &store, room, |_, _, _, _| panic!("too large"))
+            .err(),
+        Some(Error::Capacity(supervisor::Error::Insufficient(short)))
+    );
     let mut nested = recipe.clone();
     nested.root = "src".into();
     assert!(propose(nested.clone()).is_ok());

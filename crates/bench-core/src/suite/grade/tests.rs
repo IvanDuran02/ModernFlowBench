@@ -1274,11 +1274,15 @@ mod project {
             let grade = grade([hidden, hidden], None);
             assert_eq!(grade.digest(), build_break.digest(), "{most}");
         }
-        let hidden = &Observation::Outside(Outside::Processors(101));
-        assert_eq!(
-            grade([hidden, hidden], None).digest(),
-            grader_fault.digest()
-        );
+        // One of the checks is not there at all, so the verifier is at fault.
+        let partial = Observation::Answers(vec![(queries[0].check_id.to_owned(), None)]);
+        for hidden in [
+            &partial.refused(1024),
+            &Observation::Outside(Outside::Processors(101)),
+        ] {
+            let grade = grade([hidden, hidden], None);
+            assert_eq!(grade.digest(), grader_fault.digest(), "{hidden:?}");
+        }
         for name in ["", "gh ost", "1", "-x", "über", &"g".repeat(65)] {
             let hidden = &Observation::Unresolved(name.into());
             let grade = grade([hidden, hidden], None);

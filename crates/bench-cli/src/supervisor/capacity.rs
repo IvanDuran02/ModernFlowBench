@@ -228,7 +228,7 @@ mod tests {
                 "1,280 free processes and threads, and only 600 are",
             ),
             (
-                lack(Pool::RamBytes, (1536 << 20) - 1, 1535 << 20),
+                lack(Pool::RamBytes, (1536 << 20) - 1, (1535 << 20) + 1),
                 "1,536 MiB of free memory, and only 1,535 MiB are",
             ),
             (

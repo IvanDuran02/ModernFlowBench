@@ -635,7 +635,8 @@ place](#stop-after-a-chosen-place). `--config`, `--out`, `--max-workers`,
    what can cost extra, and the names of this computer that
    [an agent can see](trials.md#what-a-worker-learns-about-the-computer)
    and pass on: disks and folders, labels of disks, the kernel and the NIS
-   domain.
+   domain. Waits that the provider asks for before a run come on top of the time
+   in "At most", and nobody can tell in advance how long they are.
 2. After a yes it reads all of this again. If anything differs, nothing starts.
    The yes is kept for this run and this text, so `resume` does not ask again. A
    new name of a disk or another part does ask again, and without a terminal the
@@ -748,17 +749,19 @@ could tell which calls were made for the same account.
 starts only after you have moved both `broker` and `runs` away. That gives up all
 open runs, and the new record does not know what was used before.
 
-If the allowance is used up, the command stops with what the provider said.
-`resume` goes on once the connection reports that calls are possible again. An
-attempt that a limit ended is repeated once if the plan allows it.
+If a limit of the provider ends an attempt, the command says which one. An
+attempt that a limit ended is repeated once if the plan allows it. If the
+allowance is used up, the command stops before the next attempt with what the
+provider said, and `resume` goes on once the connection reports that calls are
+possible again. After the last place that it may use, nothing is left to stop.
 
 **If the last answer of the provider to an agent does not arrive**, the command
-says so and goes on with the next agent. The place counts as used and gets no
-other try. **After two such ends in a row the command stops**, because a bad
-connection would use up one place after the other. `resume` goes on with the next
-place and counts from zero. If it stops soon as well, try again later. Results
-that are due to be
-[graded again](grading.md#grading-again-after-other-programs) wait for that too.
+says so and goes on with the next agent, if one is left. The place counts as
+used and gets no other try. **After two such ends in a row the command stops**,
+because a bad connection would use up one place after the other. `resume` goes
+on with the next place and counts from zero. If it stops soon as well, try again
+later. Results that are due to be [graded
+again](grading.md#grading-again-after-other-programs) wait for that too.
 
 These ends count, and most of them leave the place without a verdict:
 

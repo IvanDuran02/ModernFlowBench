@@ -13,13 +13,14 @@ fn without(answers: &'static [usize]) -> Visit {
 }
 
 /// Everything from the start to the grade of this place. At `lost` the command
-/// says that it goes on without an answer.
+/// says that an answer is missing. It goes on, except after the last place.
 fn until(place: usize, lost: &[usize]) -> Vec<String> {
     let mut events = vec!["controls".to_owned(), "checked".into()];
     for place in 1..=place {
         let [launch, graded] = turn(place);
         events.push(launch);
-        events.extend(lost.contains(&place).then(|| "lost".to_owned()));
+        let said = if place == 6 { "lost at last" } else { "lost" };
+        events.extend(lost.contains(&place).then(|| said.to_owned()));
         events.push(graded);
     }
     events
@@ -33,7 +34,7 @@ fn one_lost_answer_costs_only_its_own_place() {
     let shown = bench.go(How::First, &mut visit).unwrap();
     assert_eq!((shown.halt, shown.code), (None, Some(3)));
     assert_eq!((places(shown.progress), visit.model.calls), ((6, 6), 6));
-    assert_eq!(visit.events(), until(6, &[1, 3]));
+    assert_eq!(visit.events(), until(6, &[1, 3, 6]));
 }
 
 #[test]
@@ -72,7 +73,8 @@ fn a_second_lost_answer_in_a_row_stops_the_run_in_every_arm() {
         let events = visit.events();
         assert!(events.contains(&next));
         assert_eq!(visit.asked.len(), usize::from(last.is_some()));
-        assert_eq!(events.contains(&"lost".to_owned()), place < 5);
+        let said = ["lost", "lost at last"].map(|said| events.contains(&said.to_owned()));
+        assert_eq!(said, [place < 5, place == 5]);
     }
 }
 
@@ -197,7 +199,7 @@ fn two_lost_answers_in_the_last_places_still_close_the_run() {
     let shown = bench.go(How::First, &mut visit).unwrap();
     assert_eq!((shown.halt, shown.code), (None, Some(3)));
     assert_eq!(places(shown.progress), (6, 6));
-    assert_eq!(visit.events(), until(6, &[5]));
+    assert_eq!(visit.events(), until(6, &[5, 6]));
 }
 
 /// An agent that is done before the reply to its only request is there.

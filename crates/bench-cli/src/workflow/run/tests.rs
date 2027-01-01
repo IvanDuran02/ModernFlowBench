@@ -296,7 +296,8 @@ impl Visit {
                 Event::Wait(Wait::Pause(_)) => "pause".into(),
                 Event::Wait(Wait::Bill(_)) => "bill".into(),
                 Event::Paid => "paid".into(),
-                Event::Lost => "lost".into(),
+                Event::Limit(limit) => format!("{limit:?}"),
+                Event::Lost { last } => if *last { "lost at last" } else { "lost" }.into(),
                 Event::Used(lines) => lines.join("\n"),
             })
         };
@@ -1293,6 +1294,7 @@ Lost       If the last answer of the provider to an agent never arrives, its pla
 Grades     If other programs on this computer get in the way, a result is graded again
            after the last run. No result is graded more than 3 times, for any arm.
 At most    600 calls in 5 h, plus the checks
+           Waits that the provider asks for before a run come on top.
 Costs      You declare this as a subscription. It can still cost extra, for example
            when the included usage is used up. This program cannot prevent that.
 Connection A stand-in that costs nothing.

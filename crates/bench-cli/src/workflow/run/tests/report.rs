@@ -201,10 +201,11 @@ fn a_report_counts_both_attempts_and_names_both_models() {
     let models = format!("{arm}   model in the answers {models}");
     let lost = "time lost to limits, missing connections and broken replies";
     let partial = format!(
-        "{arm}   tokens unknown (partial)   allowance used unknown (partial)   calls for a summary 2   {lost} "
+        "{arm}   tokens in at least 1100, cached at least 11, out at least 40, reasoning at least 12 (2 of 6 calls unknown)   allowance used at least 1500 units (1 of 6 calls unknown)   calls for a summary 2   {lost} "
     );
     let found = |line: &&str| line.starts_with(&partial) && line.ends_with("   1 second attempt");
     assert_eq!(text.lines().filter(found).count(), 1, "{text}");
+    assert!(text.contains("is only the known part and not a total"));
     for line in [
         &*models,
         "  Calls to the model   2 accepted, 1 with a reply that broke off   model in the answers Model-1.5-20261103 (1 call), no name (2 calls)",

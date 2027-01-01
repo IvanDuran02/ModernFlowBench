@@ -9,6 +9,7 @@ use crate::{
     trial::Wait,
     workflow::suite::{self, check::time},
 };
+use modernflowbench_core::suite::ProviderLimit;
 
 /// Exit code, reason and what to do.
 pub type Answer = (u8, &'static str, &'static str);
@@ -367,7 +368,10 @@ pub fn event(event: &Event, now_ms: i64) -> String {
             }
         }
         Event::Paid => "A call was paid by something other than the subscription. Look at the billing page of the provider.".into(),
-        Event::Lost => "The last answer of the provider to this agent did not arrive. If the next agent does not get its last one either, the command stops.".into(),
+        Event::Limit(ProviderLimit::Allowance) => "The provider says that the allowance is used up. That ended the work of this agent.".into(),
+        Event::Limit(ProviderLimit::Rate) => "A rate limit of the provider ended the work of this agent.".into(),
+        Event::Lost { last: true } => "The last answer of the provider to this agent did not arrive. Its place gets no other try.".into(),
+        Event::Lost { last: false } => "The last answer of the provider to this agent did not arrive. If the next agent does not get its last one either, the command stops.".into(),
         Event::Used(lines) => {
             let lines: Vec<_> = lines.iter().map(|text| permission::line(text, 200)).collect();
             lines.join("\n")
@@ -502,6 +506,10 @@ mod tests {
         // Whoever pays for it has to hear it in each case.
         let paid = "paid by something other than the subscription";
         assert!(text(Event::Paid).contains(paid));
+        let limit = text(Event::Limit(ProviderLimit::Allowance));
+        assert!(limit.contains("allowance is used up"));
+        let lost = [true, false].map(|last| text(Event::Lost { last }));
+        assert_eq!(lost.map(|text| text.contains("stops")), [false, true]);
         for halt in [other, Halt::Paid] {
             let said = halted(&halt).2;
             assert!(said.contains(paid) && said.contains("not for a new plan"));

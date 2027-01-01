@@ -1346,7 +1346,7 @@ impl Talk<'_> {
             // The broker refuses that as well, but this comes before the journal.
             let cap = inference.lease.terms().max_calls as u64;
             if number > cap {
-                return Err((End::Refused, "too many requests".into()));
+                return Err((End::Refused, harness::TOO_MANY.into()));
             }
             let input = harness::approved(self.program, self.plan, input)?;
             self.summary = self.program.and_then(|agent| agent.summarizes(&input));

@@ -289,7 +289,9 @@ fn details(
     Ok(Attempt {
         provider: Provider::new(plan, trial)?,
         grading: None,
-        limits: plan.subscription().map(|_| Reached::new(trial, grade)),
+        limits: plan
+            .subscription()
+            .map(|route| Reached::new(route.calls_per_attempt, trial, grade)),
         end: trial.report().end,
         operations: trial.report().operations.len(),
         build: record["build"].as_bool(),

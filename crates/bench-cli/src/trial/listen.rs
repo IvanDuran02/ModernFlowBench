@@ -120,7 +120,7 @@ impl Heard {
                 Err(reason) => return Some(Err(reason)),
                 Ok(ControlFlow::Break(answer)) => return Some(Ok(answer)),
                 Ok(ControlFlow::Continue(_)) if number > cap => {
-                    return Some(Err((End::Refused, "too many requests".into())));
+                    return Some(Err((End::Refused, harness::TOO_MANY.into())));
                 }
                 Ok(ControlFlow::Continue(input)) => {
                     if let Err(reason) = harness::approved(program, plan, input) {

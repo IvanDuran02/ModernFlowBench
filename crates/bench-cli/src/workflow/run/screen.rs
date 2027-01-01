@@ -135,7 +135,8 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String], last: Option<u
     let all = attempts * (calls + MAX_BROKEN_REPLIES);
     let most = time(attempts * longest);
     let most = format!("{all} calls in {most}, plus the checks");
-    entry("At most", &[&most]);
+    let waits = "Waits that the provider asks for before a run come on top.";
+    entry("At most", &[&most, waits]);
     entry(
         "Costs",
         &[

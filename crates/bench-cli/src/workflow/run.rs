@@ -33,7 +33,9 @@ use crate::{
 };
 use modernflowbench_core::{
     inventory::digest,
-    suite::{Controls, End, Locked, Namespace, Refusal, Stamp, verification::Verification},
+    suite::{
+        Controls, End, Locked, Namespace, ProviderLimit, Refusal, Stamp, verification::Verification,
+    },
 };
 use rustix::fs::{CWD, OFlags, RenameFlags, renameat_with};
 use serde_json::json;
@@ -204,8 +206,13 @@ pub enum Event {
     Wait(Wait),
     /// A call was paid by something other than the subscription.
     Paid,
-    /// The last answer to this agent did not arrive, and the next one starts.
-    Lost,
+    /// This limit of the provider ended an agent.
+    Limit(ProviderLimit),
+    /// The last answer to this agent did not arrive. Without `last` the next one
+    /// starts.
+    Lost {
+        last: bool,
+    },
     /// An agent has ended, and its grade comes next. The calls are those that
     /// the provider worked on, or may have. `None` is not known.
     Ended {
@@ -1234,10 +1241,16 @@ impl<'a> Course<'a> {
             // The last place says it nowhere else.
             (self.tell)(Event::Paid);
         }
-        let left = place < self.last.unwrap_or(self.job.plan.schedule().len());
-        let goes_on = left && self.stop().is_none() && self.calm().is_ok();
-        if goes_on && trial.cut_off() == Some(true) {
-            (self.tell)(Event::Lost);
+        if let Some(limit) = trial.provider().and_then(|seen| seen.provider_limit) {
+            // The same here.
+            (self.tell)(Event::Limit(limit));
+        }
+        let all = self.job.plan.schedule().len();
+        // Only behind the last place of the plan nobody says why it stops.
+        let silent = place == all || self.stop().is_none();
+        if silent && self.calm().is_ok() && trial.cut_off() == Some(true) {
+            let last = place == self.last.unwrap_or(all);
+            (self.tell)(Event::Lost { last });
         }
         let report = trial.report();
         let worked = report.duration_ms.unwrap_or_default() as i64;

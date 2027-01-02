@@ -247,6 +247,16 @@ fn remote_reply_that_comes_too_late_shows_when_its_parts_came() {
         panic!("{came:?}")
     };
     assert!((-2_500..0).contains(&first) && (700..2_500).contains(&second));
+
+    // If nothing more comes, it is just as late, and no broken reply.
+    let mark = dir.0.join("silent");
+    let todo = json!({"early":"a","mark":mark,"wait":20});
+    let mut left = || until(&mark, 300, 600);
+    let sent = sender(&script()).send(&chat(&todo.to_string()), &mut left);
+    assert!(
+        matches!(&sent, Sent::Late { body, came } if body == b"a" && matches!(came[..], [(-600..0, 1)])),
+        "{sent:?}"
+    );
 }
 
 #[test]

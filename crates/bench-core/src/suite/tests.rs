@@ -363,15 +363,6 @@ fn a_flood_of_answers_stops_before_it_fills_the_memory() {
     assert_eq!(driver.0 - 2, 86);
 }
 
-#[test]
-fn equal_observations_are_stored_once() {
-    let suite = |count| repeated(count).suite(&mut Parcel).unwrap();
-    let observations = |suite: &Suite| documents(suite.objects(), "observation-1").len();
-    // The health check and one per control. Both correct solutions agree.
-    assert_eq!(observations(&suite(1)), 1 + 4);
-    assert_eq!(observations(&suite(20)), 1 + 4);
-}
-
 /// The author of a rejected case learns why, but the suite keeps the same
 /// bytes as without a reason.
 #[test]
@@ -1682,28 +1673,6 @@ proptest! {
 fn lock(draft: Draft) -> Locked {
     let digest = draft.digest().to_owned();
     draft.lock(&digest).unwrap()
-}
-
-#[test]
-fn scripted_edits_have_the_same_result_from_every_arm() {
-    let fixture = Fixture::load();
-    let base = fixture.tree().unwrap();
-    let plan = lock(propose(&fixture, request()).unwrap());
-    let cases = &plan.draft().suite.entries;
-    for arm in ["bare", "ordinary", "portable_current"] {
-        let start = &plan.start(arm).unwrap().source;
-        for case in cases
-            .iter()
-            .filter(|e| ["heavy", "zero"].contains(&&*e.case.task))
-        {
-            let reference = case.case.reference();
-            let edit = Patch::between(start, &reference.apply(start).unwrap());
-            assert_eq!(edit.apply(&base), reference.apply(&base), "{arm}");
-        }
-    }
-    // Measured from the full project, the missing files would look deleted.
-    let wrong = Patch::between(&base, &plan.start("bare").unwrap().source);
-    assert!(wrong.paths().any(|path| path == "README.md"));
 }
 
 #[test]

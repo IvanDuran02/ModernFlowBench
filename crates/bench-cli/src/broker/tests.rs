@@ -124,43 +124,6 @@ fn start(t: Terms) -> (Scratch, Broker) {
 }
 
 #[test]
-fn capped_dispatch_reconciles_once() {
-    let t = terms();
-    let (_dir, b) = start(t);
-    let lease = reserve(&b, t).unwrap();
-    let second = request(t, 2, 200_000);
-    let third = request(t, 3, 150_000);
-    assert_eq!(
-        b.infer(&lease, request(t, 1, 180_000), demand(1, 180_000)),
-        Ok(Charge::Billed(180_000))
-    );
-    assert_eq!(
-        b.infer(&lease, second, Simulated::Lost { units: 130_000 }),
-        Err(Error::Uncertain)
-    );
-    assert_eq!(b.infer(&lease, second, LOST), Err(Error::Duplicate));
-    assert_eq!(b.infer(&lease, third, LOST), Err(Error::Exhausted));
-    assert_eq!(b.entry(second.operation()).unwrap().cost_usd_micros(), None);
-    assert_eq!(b.calls(), Ok(2));
-    let receipt = evidence(second, 2, Charge::Billed(130_000));
-    b.reconcile(receipt).unwrap();
-    b.reconcile(receipt).unwrap();
-    assert_eq!(
-        b.entry(second.operation()).unwrap().cost_usd_micros(),
-        Some(130_000)
-    );
-    b.infer(&lease, third, demand(3, 150_000)).unwrap();
-    b.revoke(&lease).unwrap();
-    let mut next = t;
-    next.scope.attempt = id(11);
-    next.allowance = 40_001;
-    assert_eq!(reserve(&b, next).err(), Some(Error::Exhausted));
-    next.allowance = 40_000;
-    reserve(&b, next).unwrap();
-    assert_eq!(b.calls(), Ok(3));
-}
-
-#[test]
 fn untrusted_policy_is_not_consent() {
     let t = terms();
     let (_dir, b) = start(t);

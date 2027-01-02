@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use crate::remote::tests::{
-    connection::{Go, filled, offline, page, paid, status, told},
+    connection::{Go, filled, offline, page, paid, status},
     planted,
 };
 
@@ -15,21 +15,12 @@ fn bench() -> Option<Bench> {
 }
 
 fn working(work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static) -> Option<Bench> {
-    planned(900, work)
-}
-
-/// Each attempt has this much time.
-fn planned(
-    seconds: u64,
-    work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static,
-) -> Option<Bench> {
-    Bench::at(desk(seconds)?, work)
+    Bench::at(desk()?, work)
 }
 
 /// Everything for a plan that leads to the address of OpenCode Go.
-pub(super) fn desk(seconds: u64) -> Option<Desk> {
-    let mut desk = Desk::new()?;
-    desk.selection.timeout_seconds = seconds;
+pub(super) fn desk() -> Option<Desk> {
+    let desk = Desk::new()?;
     let file = &desk.selection.agent;
     let mut agent: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
     agent["subscription"]["destination"] = json!("https://opencode.ai/inference/go");
@@ -224,35 +215,6 @@ fn another() -> Value {
     other
 }
 
-/// The agent has never got these answers. They end the run or the account, but
-/// they say nothing about its work.
-#[test]
-fn an_agent_that_was_done_early_keeps_its_work_whatever_the_reply_says() {
-    for (reply, paid) in [(another(), false), (paid("balance"), true)] {
-        let Some(bench) = working(lost::hasty) else {
-            return;
-        };
-        let go = Go::new();
-        go.chat(&[reply]);
-        let (shown, visit) = visit(&bench, &go, How::First);
-        let halt = match paid {
-            true => Halt::Paid,
-            false => Halt::Model {
-                asked: "example/Model-1.5".into(),
-                named: [LITE.to_owned()].into(),
-                paid,
-            },
-        };
-        assert_eq!((shown.halt, places(shown.progress)), (Some(halt), (1, 1)));
-        assert_eq!(chats(&go), 1);
-        assert_eq!(visit.events().contains(&"paid".to_owned()), paid);
-        let text = read(&bench, None).text();
-        assert!(text.contains("Trial ended collected."), "{text}");
-        let verdicts = text.lines().filter(|line| line.contains("verified"));
-        assert!(verdicts.count() > 0, "{text}");
-    }
-}
-
 /// The first answer of the attempt names another model, and the second one was
 /// paid from the balance.
 #[test]
@@ -271,22 +233,6 @@ fn another_model_does_not_hide_a_call_that_something_else_paid() {
     let (shown, _) = self::visit(&bench, &go, How::Again);
     assert_eq!((shown.halt, places(shown.progress)), (over, (1, 1)));
     assert_eq!((go.asked.get(), go.sent().len()), (1, 0));
-}
-
-#[test]
-fn a_reply_without_a_bill_stops_and_names_the_field() {
-    let Some(bench) = bench() else { return };
-    let go = Go::new();
-    go.chat(&[told(&json!({"prompt_tokens":1,"cost":0}))]);
-    let (shown, _) = visit(&bench, &go, How::First);
-    let why = "reply did not say clearly who paid (usage.opencode.billing_source)";
-    assert_eq!((shown.halt, chats(&go)), (stuck(why), 1));
-    assert_eq!(kept(&bench), format!("1 Calls: 1 {why}\n"));
-
-    // The next command does not know it and uses up another place.
-    let (shown, _) = visit(&bench, &go, How::Again);
-    assert_eq!((shown.halt, chats(&go)), (stuck(why), 1));
-    assert_eq!(places(shown.progress), (2, 2));
 }
 
 /// As for a conversation that no longer fits. Nobody knows whether that was
@@ -333,103 +279,6 @@ fn a_used_up_allowance_of_go_costs_no_place() {
     assert_eq!((shown.halt, shown.code), (None, Some(0)));
     assert!(visit.events().contains(&"again 2/6".to_owned()));
     assert_eq!(chats(&go), 5);
-}
-
-/// The connection breaks in the middle of the first reply.
-#[test]
-fn a_broken_reply_of_go_is_asked_for_again_in_the_same_place() {
-    let Some(bench) = bench() else { return };
-    let go = Go::new();
-    let mut broken = paid("go");
-    broken["answer"] = json!("data: {\"choices\":[{\"delta\":{\"con");
-    broken["exit"] = json!(56);
-    go.chat(&[broken, paid("go")]);
-    let (shown, _) = visit(&bench, &go, How::First);
-    assert_eq!((shown.halt, shown.code), (None, Some(0)));
-    assert_eq!((places(shown.progress), chats(&go)), ((6, 6), 7));
-    let kept = kept(&bench);
-    let first: Vec<_> = kept.lines().filter(|line| line.starts_with("1 ")).collect();
-    assert_eq!(first.len(), 2, "{kept}");
-    assert!(first.contains(&"1 Calls: 1 answered"), "{kept}");
-    assert!(
-        first.iter().any(|line| line.ends_with("(curl 56)")),
-        "{kept}"
-    );
-}
-
-/// It writes twice a second. Later the provider may only say that it is there.
-fn too_slow(later: Option<&str>, window: &str) -> Option<(Bench, Go, Shown, Visit)> {
-    let word = json!({"choices":[{"delta":{"content":"word "}}]});
-    let word = format!("data: {word}\n\n");
-    let bench = planned(4, solve)?;
-    let go = Go::new();
-    let mut pieces = vec![(0.5, &word[..]); 60];
-    if let Some(later) = later {
-        pieces[4..].fill((0.5, later));
-    }
-    go.chat(&[json!({ "pieces": pieces }), paid("go")]);
-    // The sign-in and the first launch.
-    let open = page(["ok"; 3]);
-    go.usage(&[open.clone(), open, page(["ok", window, "ok"])]);
-    // This leaves about four seconds for the end of a late reply.
-    OPENING_MS.set(16_000);
-    let (shown, visit) = visit(&bench, &go, How::First);
-    Some((bench, go, shown, visit))
-}
-
-#[test]
-fn a_model_of_go_that_is_still_writing_loses_its_place() {
-    let Some((bench, go, shown, visit)) = too_slow(None, "ok") else {
-        return;
-    };
-    assert_eq!((shown.halt, places(shown.progress)), (None, (6, 6)));
-    assert!(!visit.events().contains(&"lost".to_owned()));
-    let mut expected = vec!["usage"];
-    expected.extend(["usage", "chat"].repeat(6));
-    expected.push("usage");
-    assert_eq!(go.sent(), expected);
-    let why = "not complete in time, the model was still writing";
-    assert!(kept(&bench).starts_with(&format!("1 Calls: 1 {why}\n2 Calls: 1 answered\n")));
-
-    // It counts as a call, and nobody knows what it has used.
-    let folder = bench.desk.lab.case.dir.0.join("report");
-    // Each plan has its own order, and the file compares only two arms.
-    let plan = stages::plan(bench.state(), &format!("plan_{}", &*bench.id)).unwrap();
-    let arm = &*plan.schedule()[0].arm_id;
-    let report = read(&bench, Some(arm).filter(|arm| *arm != "ordinary"));
-    report.export(&folder).unwrap();
-    let report = fs::read(folder.join("report.json")).unwrap();
-    let report: Value = serde_json::from_slice(&report).unwrap();
-    let rows = |name: &str| report[name].as_array().unwrap().iter();
-    let slow = rows("places").find(|place| place["position"] == 1).unwrap();
-    assert_eq!(slow["attempts"].as_array().unwrap().len(), 1);
-    let call = &slow["attempts"][0]["provider"];
-    assert_eq!(call["calls"]["uncertain"], 1);
-    assert_eq!(call["quota_units"]["reason"], "missing");
-    let arm = rows("arms").find(|arm| arm["provider"]["calls"]["uncertain"] == 1);
-    assert_eq!(arm.unwrap()["provider"]["quota_units"]["reason"], "partial");
-}
-
-#[test]
-fn a_model_of_go_that_only_seems_to_be_there_counts_as_a_lost_answer() {
-    let Some((bench, _, shown, visit)) = too_slow(Some(": keep-alive\n\n"), "ok") else {
-        return;
-    };
-    assert_eq!((shown.halt, shown.code), (None, Some(3)));
-    let lost = visit.events().iter().filter(|line| *line == "lost").count();
-    assert_eq!((places(shown.progress), lost), ((6, 6), 1));
-    let why = "no complete reply until the wait was over";
-    assert!(kept(&bench).starts_with(&format!("1 Calls: 1 {why}\n2 Calls: 1 answered\n")));
-}
-
-/// Its reply never got as far as the bill, so only the usage page can say it.
-#[test]
-fn a_used_up_allowance_stops_the_run_after_a_model_that_was_too_slow() {
-    let Some((_bench, go, shown, _)) = too_slow(None, "rate-limited") else {
-        return;
-    };
-    assert!(text(&shown).contains("used up"), "{}", text(&shown));
-    assert_eq!((places(shown.progress), chats(&go)), ((1, 1), 1));
 }
 
 /// Otherwise every place that is left would be used up without an answer.

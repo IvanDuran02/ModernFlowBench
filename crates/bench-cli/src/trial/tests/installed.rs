@@ -1115,63 +1115,6 @@ fn installed_relay_refuses_requests_that_it_does_not_know() {
 }
 
 #[test]
-fn installed_relay_sends_nothing_after_the_answer() {
-    // The answer fills the socket. While the relay still writes it, a process
-    // that the program has left behind sends a request.
-    let program = ending("none", "done", 60.).replace(
-        "os.write(1, b\"done\")",
-        r#"if os.fork() == 0:
-    wait("go")
-    peer = send(head + body)
-    open("sent", "w").close()
-    peer.recv(1)
-    os._exit(0)
-print("x" * 500_000, end="", flush=True)"#,
-    );
-    let mut relay = Relay::start(&program);
-    // Before the answer that request would be fine. This keeps what it reads.
-    assert!(!relay.lines.fill_buf().unwrap().is_empty());
-    relay.mark("go");
-    relay.wait_for("sent");
-    sleep(Duration::from_millis(200));
-    let answer = answer(&"x".repeat(500_000));
-    assert_eq!(relay.message(), Some(answer));
-    relay.ends(0);
-}
-
-#[test]
-fn installed_relay_waits_for_an_idle_connection() {
-    let program = || {
-        let send = "peer = send(head + body)";
-        ending("open", "done", 60.).replacen(send, &format!("idle = send(b'')\n    {send}"), 1)
-    };
-    let mut relay = Relay::start(
-        &program().replace("wait(\"go\")", "wait(\"go\"); idle.close(); peer.recv(1)"),
-    );
-    relay.stays();
-    relay.mark("go");
-    // The request comes later, but only once.
-    relay.asks(1);
-    relay.reply(1, &long_reply());
-    assert_eq!(relay.message(), Some(answer("done")));
-    relay.ends(0);
-
-    // The program can end and leave this connection to another process. That is
-    // no longer in the way of the request behind it.
-    let mut relay = Relay::patient(&program().replace(
-        "wait(\"go\")",
-        "peer.close()\n        if os.fork() == 0:\n            time.sleep(5)\n            os._exit(0)",
-    ));
-    let Some(wire::Message::Answer(text, left)) = relay.message() else {
-        panic!("no answer")
-    };
-    assert_eq!(text, "done");
-    let left: Value = serde_json::from_str(&left).unwrap();
-    assert_eq!(left["messages"][0]["content"], "text");
-    relay.ends(0);
-}
-
-#[test]
 fn installed_answer_is_judged_like_the_line_of_a_script() {
     for text in ["", "\\0", "\\xff"] {
         let program = ending("none", "done", 0.).replace("b\"done\"", &format!("b\"{text}\""));

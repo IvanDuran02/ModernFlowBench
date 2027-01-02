@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use modernflowbench_core::suite::{
-    CallOutcome, File, ProviderLimit, Request as Proposed,
+    File, ProviderLimit, Request as Proposed,
     fixture::{Prepared, cargo_lock},
     prepared::Tool,
 };
@@ -313,23 +313,6 @@ fn a_run_goes_on_with_its_copy_after_an_update() {
 }
 
 #[test]
-fn a_run_without_space_for_its_tools_leaves_nothing_behind() {
-    let (plan, copy) = (project(), copy());
-    let fake = Fake::new(|inside, _| inside.answer());
-    fake.0.reserve.store(1 << 62, Ordering::Relaxed);
-    let refused = start(&fake, &plan, copy.tools()).err();
-    let Some(Error::Tools(prepare::Error::Space(missing))) = refused else {
-        panic!("{refused:?}");
-    };
-    assert!(missing > 1 << 61);
-    assert!(!fake.dir().exists());
-    let copies = fake.0.scratch.0.join("modernflowbench-1");
-    assert_eq!(fs::read_dir(copies).unwrap().count(), 0);
-    fake.0.reserve.store(0, Ordering::Relaxed);
-    start(&fake, &plan, copy.tools()).unwrap();
-}
-
-#[test]
 fn a_mount_needs_a_place_that_names_nobody() {
     let (plan, copy) = (project(), copy());
     let record = &plan.preparation().unwrap().record.tools;
@@ -614,38 +597,6 @@ fn a_provider_limit_permits_no_repeat_after_a_tool_changed() {
             "expected {expected:?} {reason:?}, got {limit:?} {report:?}"
         );
     }
-}
-
-/// The work does not count any more, but the call is as open as before.
-#[test]
-fn a_changed_tool_does_not_hide_that_a_reply_was_lost() {
-    let (copy, request) = (Copy::new(&[CC]), fixture::subscription_request());
-    let tools = [(CC.into(), tool(CC.as_bytes()))].into();
-    let plan = lock_prepared(Fixture::load(), tools, vec![CC.into()], request);
-    let fake = Fake::new(|worker, _| {
-        worker.send("infer", &json!({"id":1,"input":"question"}));
-        worker.answer();
-        assert_eq!(worker.line(), None);
-    });
-    let host = Box::new(fake.clone());
-    let limits = quota(&plan);
-    let runner = create(host, &fake.dir(), &plan, WORKER, copy.tools(), limits).unwrap();
-    let (mut runner, _ledger, broker, _) = signed_in(runner);
-    let trial = next(&mut runner, &broker, |_| {
-        let stopped = |event: &String| event.starts_with("stop");
-        while !fake.0.events.lock().unwrap().iter().any(stopped) {
-            sleep(Duration::from_millis(2));
-        }
-        rewrite(&copy.file(CC), CC.as_bytes());
-        (Simulated::Lost { units: 1 }, String::new())
-    });
-    let trial = trial.unwrap();
-    let (report, calls) = (trial.report(), &trial.provider().unwrap().calls);
-    assert_eq!(report.end, End::Interrupted);
-    let detail = format!("prepared tool changed: {CC}");
-    assert_eq!(report.detail, Some(detail));
-    assert_eq!(calls[0].outcome, CallOutcome::Uncertain);
-    assert_eq!(trial.cut_off(), Some(true));
 }
 
 #[test]

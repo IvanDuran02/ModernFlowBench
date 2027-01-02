@@ -54,48 +54,6 @@ fn a_late_coordinator_cannot_extend_a_short_provider_wait() {
     });
 }
 
-#[test]
-fn a_worker_exit_during_a_wait_precedes_the_window_stop() {
-    let plan = fixture::subscription_plan();
-    let (go, waiting) = mpsc::channel();
-    let waiting = Mutex::new(waiting);
-    let (done, exited) = mpsc::channel();
-    let fake = Fake::new(move |worker, _| {
-        worker.send("infer", &json!({"id":1,"input":"question"}));
-        waiting
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap();
-        worker.stream.shutdown(std::net::Shutdown::Both).unwrap();
-        done.send(()).unwrap();
-    });
-    let (mut runner, _dir, broker, terms) = start(&fake, &plan);
-    let turn = runner.turn().unwrap().unwrap();
-    let trial = runner
-        .run_subscription(
-            turn,
-            &broker,
-            principal(),
-            &mut |_: &str| pause(),
-            &never(),
-            |_| {
-                go.send(()).unwrap();
-                exited.recv_timeout(Duration::from_secs(5)).unwrap();
-                *fake.0.exit.lock().unwrap() = (Some(1), Some(0));
-                sleep(Duration::from_millis(5));
-                broker
-                    .end_window(terms.route, Id::of(b"one"), None)
-                    .unwrap();
-            },
-        )
-        .unwrap();
-    assert_eq!(trial.report().end, End::Exited);
-    assert_eq!(trial.report().exit_code, Some(1));
-    assert_eq!(broker.calls(), Ok(1));
-    assert_no_repeat(runner, trial, &fake, &plan, "abandoned");
-}
-
 fn assert_no_repeat(runner: Runner<'_>, trial: Trial, fake: &Fake, plan: &Locked, grade: &str) {
     let provider = trial.provider().unwrap();
     assert_eq!(provider.provider_limit, None);

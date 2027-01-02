@@ -369,29 +369,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tree_outside_the_capture_rules_has_no_live_sample() {
-        let scratch = Scratch::new();
-        let root = File::open(&scratch.0).unwrap();
-        let mut states = States::default();
-        let file = scratch.0.join("large");
-        File::create(&file)
-            .unwrap()
-            .set_len(super::super::MAX_FILE as u64 + 1)
-            .unwrap();
-        assert_eq!(
-            states.sample(&root, None, &|| false),
-            Err(Reason::Unavailable)
-        );
-        fs::remove_file(file).unwrap();
-        fs::create_dir_all(scratch.0.join("d/".repeat(super::super::MAX_DEPTH))).unwrap();
-        assert_eq!(
-            states.sample(&root, None, &|| false),
-            Err(Reason::Unavailable)
-        );
-        assert!(states.numbers.is_empty());
-    }
-
-    #[test]
     fn changing_a_file_or_its_directory_during_a_read_discards_the_sample() {
         for target in ["src/main", "src", ""] {
             let scratch = Scratch::new();

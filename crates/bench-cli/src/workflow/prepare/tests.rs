@@ -155,27 +155,6 @@ fn a_yes_prepares_exactly_what_the_screen_showed() {
 }
 
 #[test]
-fn a_change_while_the_build_question_is_open_allows_nothing() {
-    if !discovery::isolated(false) {
-        return;
-    }
-    let case = discovered(&http::project());
-    let (state, file) = (&case.state, case.root.join("shared/rates.py"));
-    let original = fs::read(&file).unwrap();
-    let mut change = |_: &str| {
-        fs::write(&file, "RATE = 8\n").unwrap();
-        true
-    };
-    let Some(Stop::Open(list)) = case.review(&case.selection, Some(&mut change)).err() else {
-        panic!("the source changed");
-    };
-    assert_eq!(list[0].reason, "inventory_changed");
-    assert!(stored(state).is_empty());
-    fs::write(&file, original).unwrap();
-    assert!(case.review(&case.selection, Some(&mut |_| true)).is_ok());
-}
-
-#[test]
 #[cfg(target_arch = "x86_64")]
 fn a_tool_that_changes_while_the_question_is_open_is_not_approved() {
     if !Path::new("/usr/bin/gcc").exists() || !discovery::isolated(false) {

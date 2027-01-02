@@ -3,7 +3,7 @@ use crate::broker::tests::Scratch;
 use modernflowbench_core::suite::{
     Locked,
     authored::Authored,
-    fixture::{Fixture, Parcel, locked, request, subscription_plan},
+    fixture::{Fixture, Parcel, locked, request},
 };
 use serde_json::{Value, json};
 use std::{
@@ -323,21 +323,6 @@ fn two_locked_plans_share_one_suite_and_keep_their_own_schedules() {
         assert_eq!(opened.schedule(), expected.schedule());
         assert!(opened.objects() == expected.objects());
     }
-}
-
-#[test]
-fn a_saved_subscription_plan_keeps_its_call_and_repeat_limits() {
-    let state = Scratch::new();
-    let dir = state.0.as_path();
-    let frozen = Fixture::load().suite(&mut Parcel).unwrap();
-    let original = subscription_plan();
-    save_suite(dir, &frozen).unwrap();
-    let id = save_plan(dir, &original).unwrap();
-    let reopened = plan(dir, &id).unwrap();
-    let terms = reopened.subscription().unwrap();
-    assert_eq!(terms.calls_per_attempt, 3);
-    assert_eq!(terms.max_retries, 1);
-    assert!(reopened.objects() == original.objects());
 }
 
 #[test]

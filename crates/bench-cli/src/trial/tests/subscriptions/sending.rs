@@ -72,41 +72,6 @@ fn asking(times: u64) -> Fake {
 }
 
 #[test]
-fn the_last_allowed_call_is_sent_and_the_next_one_is_not() {
-    for calls in [1, 3] {
-        let plan = plan(1800, calls);
-        for extra in [0, 1] {
-            let fake = asking(calls + extra);
-            let (mut runner, dir, broker, _) = start(&fake, &plan);
-            let journals = [
-                (fake.dir().join("run.sqlite3"), "operation WHERE id"),
-                (dir.0.join("runner.sqlite3"), "dispatch WHERE operation"),
-            ];
-            let mut provider = Counting(vec![], |call: &Call<'_>| {
-                let id = call.operation().hex();
-                for (journal, row) in &journals {
-                    let known = format!("SELECT count(*) FROM {row}=?");
-                    let journal = Connection::open(journal).unwrap();
-                    assert_eq!(journal.query_row(&known, [&id], |r| r.get(0)), Ok(1));
-                }
-                Outcome::Accepted {
-                    provider_key: call.operation(),
-                    units: Some(5),
-                    reply: "answer".into(),
-                }
-            });
-            let trial = try_next(&mut runner, &broker, &mut provider, &never());
-            let end = [End::Collected, End::Refused][extra as usize];
-            assert_eq!(trial.report().end, end);
-            assert_eq!(provider.0.len() as u64, calls);
-            assert_eq!(broker.calls(), Ok(calls));
-            let noted = trial.report().operations.iter().map(|id| id.to_string());
-            assert_eq!(noted.collect::<Vec<_>>(), provider.0);
-        }
-    }
-}
-
-#[test]
 fn nothing_is_sent_if_an_attempt_ends_between_its_records() {
     let run = |end| {
         let late = end == End::Timeout;

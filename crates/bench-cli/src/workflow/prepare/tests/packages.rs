@@ -233,6 +233,23 @@ fn an_archive_that_cannot_be_unpacked_is_named() {
 }
 
 #[test]
+fn nobody_is_asked_when_the_private_copies_are_damaged() {
+    let Some(mut case) = library(&archives()) else {
+        return;
+    };
+    let folder = crates(&case.dir, "crates", &archives());
+    case.selection.packages = Some(folder.clone());
+    case.build();
+    // Nothing could be stored after an answer.
+    let database = case.state.join("packages").join("packages.sqlite3");
+    fs::write(database, "damaged").unwrap();
+    for folder in [None, Some(folder)] {
+        case.selection.packages = folder;
+        assert_eq!(case.problem(Some(&mut never)), Problem::Copies);
+    }
+}
+
+#[test]
 fn a_project_without_packages_takes_none() {
     let none = BTreeMap::new();
     let Some(mut case) = library(&none) else {

@@ -612,4 +612,17 @@ mod tests {
         assert_eq!(answer(&Problem::Large).1, "unsupported");
         assert_eq!(answer(&Problem::Busy).1, "busy");
     }
+
+    #[test]
+    fn an_agent_hears_only_of_packages_that_are_there() {
+        let lent = |names: &[&str]| lent(&crate::prepare::tests::packages::archives(names));
+        assert_eq!(lent(&[]), Vec::<String>::new());
+        let one = &lent(&["rate-1.0.0"])[0];
+        assert!(one.starts_with("The registry package of"), "{one}");
+        let expected = [
+            "The 2 registry packages of the prepared project, read-only.",
+            "An agent has no network, so it cannot add others.",
+        ];
+        assert_eq!(lent(&["rate-1.0.0", "zone-0.2.1"]), expected);
+    }
 }

@@ -105,10 +105,6 @@ struct Model {
     breaks: Vec<usize>,
     /// Without a connection, the calls with these numbers never leave.
     unsent: Vec<usize>,
-    /// At this call the model is still at work when the time runs out.
-    slow: Option<usize>,
-    /// At these calls there is still no connection when the time runs out.
-    unconnected: Vec<usize>,
     /// Nothing comes back before the agent is done, and only the bill is
     /// missing.
     after: bool,
@@ -142,17 +138,6 @@ impl broker::Provider for Model {
         if self.unsent.contains(&(self.calls + 1)) {
             self.calls += 1;
             return Outcome::Unsent;
-        }
-        let slow = self.slow == Some(self.calls + 1);
-        if slow || self.unconnected.contains(&(self.calls + 1)) {
-            self.calls += 1;
-            while call.left().is_some_and(|left| !left.send.is_zero()) {
-                sleep(Duration::from_millis(10));
-            }
-            return match slow {
-                true => Outcome::Late,
-                false => Outcome::NoTime,
-            };
         }
         broker::Provider::send(&mut |input: &str| self.reply(input), input, call)
     }
@@ -246,8 +231,6 @@ impl Visit {
                 reply: Box::new(accepted),
                 breaks: vec![],
                 unsent: vec![],
-                slow: None,
-                unconnected: vec![],
                 after: false,
                 told: Rc::default(),
                 stuck: None,
@@ -869,6 +852,28 @@ fn an_approval_that_somebody_took_back_sends_nothing() {
     let shown = bench.go(How::First, &mut visit).unwrap();
     assert_eq!(shown.halt, Some(Halt::Withdrawn));
     assert_eq!((places(shown.progress), visit.model.calls), ((1, 1), 1));
+}
+
+#[test]
+fn a_frozen_account_is_no_question_of_the_sign_in() {
+    let Some(bench) = Bench::new() else { return };
+    let mut visit = Visit::saying(true);
+    // The second reply has the name of the first one.
+    visit.model.reply = Box::new(|n| {
+        let (_, text) = accepted(n);
+        let provider_key = Id::of(b"always the same");
+        (
+            Simulated::Demand {
+                provider_key,
+                units: 1,
+            },
+            text,
+        )
+    });
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    let text = text(&shown);
+    assert!(text.contains("contradict the approval"), "{text}");
+    assert_eq!((places(shown.progress), visit.model.calls), ((2, 2), 2));
 }
 
 #[test]

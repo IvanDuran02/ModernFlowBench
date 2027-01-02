@@ -794,13 +794,23 @@ assert jobs["setup"] == {
 }, "include setup unless every merge has run it"
 setup = yaml.load((ROOT / ".github/workflows/setup.yml").read_text(), Loader=yaml.BaseLoader)
 assert setup["on"] == {"push": {"branches": ["main"]}, "workflow_call": ""}, "run setup on every merge"
-assert "concurrency" not in setup, "never coalesce setup"
-for job, command in [("setup", "./setup --without-tests"), ("tests", "cargo test --locked --workspace")]:
-    job = setup["jobs"].pop(job)
-    assert not {"concurrency", "if", "needs", "continue-on-error"} & set(job), "both jobs run on every merge"
-    found = [set(step) for step in job["steps"] if step.get("run") == command]
-    assert found == [{"name", "env", "run"}], f"{command} must run and its failure must count"
-assert not setup["jobs"], "setup is these two jobs"
+# Nothing here may skip a check or forgive its failure: no condition, no other shell, no default.
+assert set(setup) == {"name", "on", "permissions", "jobs"}, "never coalesce setup or change its shell"
+toolchain = "rustup toolchain install stable --profile minimal"
+commands = {
+    "setup": [f"{toolchain} --component rustfmt,clippy", "./setup --without-tests",
+              ".venv/bin/python -I scripts/check-preflight.py --large",
+              'mkdir ModernFlowBench\nif bash < "$GITHUB_WORKSPACE/setup" 2>setup-error; then\n  exit 1\nfi\n'
+              "grep -F 'ModernFlowBench already exists' setup-error\n"],
+    "tests": [toolchain, "cargo test --locked --workspace",
+              "cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact"],
+}
+assert set(setup["jobs"]) == set(commands), "setup is these two jobs"
+for name, job in setup["jobs"].items():
+    assert set(job) == {"name", "runs-on", "timeout-minutes", "steps"}, "both jobs run on every merge"
+    assert [step["run"] for step in job["steps"] if "run" in step] == commands[name], f"{name} must run every check"
+    for step in job["steps"]:
+        assert set(step) <= {"uses", "with", "name", "env", "working-directory", "run"}, "a failure must count"
 # The shares run only what they need, so a test that fails beside others shows up only here.
 # Compare whole lines. One that is commented out or ignores a failure checks nothing.
 steps = {line.strip() for file in ("setup", "scripts/check-suite.py")
@@ -812,18 +822,26 @@ assert needed <= steps, f"setup must run {needed - steps}"
 for script in sorted({case[4] for case in cases if case[4].endswith(".py")} - {"check-verifier.py"}):
     lines = {f"{python}{script}", f'{python}{script} "${{CARGO_TARGET_DIR:-target}}/release/bench"'}
     assert not lines.isdisjoint(steps), f"setup must run {script}"
+script = (ROOT / "setup").read_text()
+assert "\nset -euo pipefail\n" in script, "the first failure ends setup"
+checks = script.split("    prepare_python\n")[1].split("    local checks=")[0].splitlines()
+spec = '    PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh'
+assert checks[:2] == ['    ./scripts/check-rust.sh "$@"', spec], "setup checks the code and the specification"
+for line in checks[2:]:
+    assert re.fullmatch(r' {4}\.venv/bin/python3 -I scripts/check-[a-z-]+\.py( --check-catalog| "[^"]+")?', line), (
+        f"setup only runs checks here and never ends early: {line}")
 with tempfile.TemporaryDirectory() as directory:
     cargo = Path(directory, "cargo")
     cargo.write_text('#!/bin/sh\necho "$@" >> "$CALLS"\n[ "$1" != "$BROKEN" ]\n')
     cargo.chmod(0o700)
     rust = ["fmt --all -- --check", "clippy --locked --workspace --all-targets --all-features -- -D warnings",
             "test --locked --workspace", "build --locked --workspace --release"]
-    for option, expected in [([], rust), (["--without-tests"], rust[:2] + rust[3:])]:
+    for option, expected in [([], rust), (["--without-tests"], rust[:2] + rust[3:]), (["--without-tests-too"], rust)]:
         for broken in [None, *expected]:
             calls = Path(directory, "calls")
             calls.write_text("")
             result = subprocess.run(["bash", "scripts/check-rust.sh", *option], cwd=ROOT, timeout=15, env={
-                "PATH": directory + ":/usr/bin:/bin", "CALLS": str(calls), "BROKEN": (broken or "nothing").split()[0]})
+                "PATH": directory + ":/usr/bin:/bin", "CI": "true", "CALLS": str(calls), "BROKEN": (broken or "nothing").split()[0]})
             assert (result.returncode == 0) == (broken is None), f"a failure of {broken} must count"
             last = expected.index(broken) + 1 if broken else None
             assert calls.read_text().splitlines() == expected[:last], "only the tests are left out, and only if asked"
@@ -844,7 +862,7 @@ assert jobs["shards"]["if"] == "needs.selection.outputs.shards != '[]'", "skip o
 assert jobs["shards"]["strategy"]["matrix"]["shard"] == (
     "${{ fromJSON(needs.selection.outputs.shards) }}"
 ), "start only the selected jobs"
-assert jobs["shards"]["timeout-minutes"] == 90, "keep the time limit per share"
+assert jobs["shards"]["timeout-minutes"] == 120, "keep the time limit per share"
 check = jobs["shards"]["steps"][-1]
 assert check["id"] == "check" and check["run"] == (
     ".venv/bin/python -I scripts/check-mutations.py --shard ${{ matrix.shard }}"

@@ -43,8 +43,8 @@ jobs:
     if: needs.selection.outputs.shards != '[]'
     name: Known mistakes, share ${{ matrix.shard }}
     runs-on: ubuntu-24.04
-    # The slowest share of a full run has taken 55, and the list grows.
-    timeout-minutes: 90
+    # The slowest share of a full run has taken 77, and the list grows.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:

@@ -874,6 +874,21 @@ fn a_frozen_account_is_no_question_of_the_sign_in() {
     let text = text(&shown);
     assert!(text.contains("contradict the approval"), "{text}");
     assert_eq!((places(shown.progress), visit.model.calls), ((2, 2), 2));
+    // The second call was made, so it never counts as refused or unsent.
+    let db = rusqlite::Connection::open(bench.dir().join("run.sqlite3")).unwrap();
+    let last = "SELECT receipt FROM provider_call ORDER BY rowid DESC";
+    let call: Vec<u8> = db.query_row(last, [], |row| row.get(0)).unwrap();
+    let call: Value = serde_json::from_slice(&call).unwrap();
+    assert_eq!(call["outcome"], "uncertain");
+
+    // Not even a new window helps.
+    let mut visit = Visit::alone();
+    visit.model.window = 2;
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    let text = self::text(&shown);
+    assert!(text.contains("contradict the approval"), "{text}");
+    assert!(text.contains("Nothing more is sent on this account."));
+    assert_eq!((places(shown.progress), visit.model.calls), ((2, 2), 0));
 }
 
 #[test]
